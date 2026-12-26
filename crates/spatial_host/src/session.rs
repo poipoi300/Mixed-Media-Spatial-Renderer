@@ -289,6 +289,8 @@ enum Command {
     SourceApproval(SourceApprovalSubmit, Sender<Result<()>>),
     Action(Value),
     Inspect(CatalogSnapshotParams, Sender<Result<CatalogSnapshot>>),
+    SetDwellManualDebounce(Duration, Sender<Result<()>>),
+    DwellPluginState(String, Sender<Result<(bool, usize)>>),
     HostUnproject {
         plugin_id: String,
         worker_gen: u64,
@@ -650,6 +652,24 @@ impl Sessions {
 
     pub(crate) fn discovery(&self) -> &Arc<Discovery> {
         &self.manager.discovery
+    }
+    pub(crate) fn set_dwell_manual_debounce(&self, id: &str, debounce: Duration) -> Result<()> {
+        let handle = self.handle(id)?;
+        let (tx, rx) = mpsc::channel();
+        handle
+            .tx
+            .send(Command::SetDwellManualDebounce(debounce, tx))
+            .map_err(|_| SessionExpired(id.into()))?;
+        wait_for_command(rx, id, COMMAND_TIMEOUT)
+    }
+    pub(crate) fn dwell_plugin_state(&self, id: &str, plugin_id: &str) -> Result<(bool, usize)> {
+        let handle = self.handle(id)?;
+        let (tx, rx) = mpsc::channel();
+        handle
+            .tx
+            .send(Command::DwellPluginState(plugin_id.to_owned(), tx))
+            .map_err(|_| SessionExpired(id.into()))?;
+        wait_for_command(rx, id, COMMAND_TIMEOUT)
     }
     pub(crate) fn discovery_catalog(
         &self,
@@ -1676,6 +1696,13 @@ impl Worker {
                         .catalog
                         .inspection_page(&self.stream.id, &params),
                 );
+            }
+            Command::SetDwellManualDebounce(debounce, reply) => {
+                self.pipeline.set_dwell_manual_debounce(debounce);
+                let _ = reply.send(Ok(()));
+            }
+            Command::DwellPluginState(plugin_id, reply) => {
+                let _ = reply.send(Ok(self.pipeline.dwell_plugin_state(&plugin_id)));
             }
             Command::HostUnproject {
                 plugin_id,
@@ -2712,13 +2739,17 @@ mod tests {
                     identity,
                     Box::new(move || {
                         publishing.send(()).unwrap();
-                        blocked.recv_timeout(COMMAND_TIMEOUT).unwrap();
+                        blocked
+                            .recv_timeout(spatial_test_support::HANG_LIMIT)
+                            .unwrap();
                         std::fs::write(destination, b"image")?;
                         Ok(())
                     }),
                 )
             });
-            entered.recv_timeout(COMMAND_TIMEOUT).unwrap();
+            entered
+                .recv_timeout(spatial_test_support::HANG_LIMIT)
+                .unwrap();
             assert!(sessions.manager.shutting_down.try_write().is_err());
             let stop = scope.spawn(|| sessions.shutdown());
             resume.send(()).unwrap();

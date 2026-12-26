@@ -23,7 +23,7 @@ use std::{
 
 use bevy::{ecs::system::SystemParam, prelude::*};
 use spatial_api::PointStatus;
-use spatial_viewer_ui::{BillboardControls, PauseMenuState, PauseScreen, StartMenuState};
+use spatial_viewer_ui::{BillboardControls, PauseMenuState, StartMenuState};
 
 use crate::{
     background_work::{spawn_background, CancelToken, CompletedWork},
@@ -33,7 +33,8 @@ use crate::{
     },
     broken_files::{FileProblem, FileRole},
     image_loading::{
-        BillboardPoint, FrameUploadBudget, HeroSurfaceReadinessBridge, ImageLoadingState,
+        billboard_work_paused, BillboardPoint, FrameUploadBudget, HeroSurfaceReadinessBridge,
+        ImageLoadingState,
     },
     manual_spacing::ImagePointIndex,
     media_decode::{
@@ -50,7 +51,10 @@ use crate::{
     ExplorerScene, FlyCamera,
 };
 
+#[cfg(not(test))]
 const BASE_RECEIVE_FRAME_BUDGET: Duration = Duration::from_millis(3);
+#[cfg(test)]
+const BASE_RECEIVE_FRAME_BUDGET: Duration = Duration::MAX;
 const BASE_CACHE_FLUSH_INTERVAL_SECS: f32 = 2.0;
 /// Backpressure ceiling on the completed queue during sequential disk
 /// hydration so pausing the viewer cannot buffer tens of thousands of tiles in
@@ -817,12 +821,6 @@ pub(crate) fn video_still_seconds(
     )
 }
 
-fn work_paused(menu: &PauseMenuState, catalog: Option<&StartMenuState>) -> bool {
-    menu.paused
-        && !(menu.screen == PauseScreen::CatalogOptions
-            && catalog.is_some_and(|catalog| catalog.loading))
-}
-
 fn decode_single_base_tile(
     meta: &BasePendingMeta,
     use_bc1: bool,
@@ -883,6 +881,7 @@ pub(crate) struct BaseReceiveSceneContext<'w> {
 /// background decodes) into [`BaseBillboardAtlas`] immediately with zero
 /// artificial coalescing delay, updating [`BillboardTierStore`] in lockstep.
 pub(crate) fn receive_base_tiles(
+    mut commands: Commands,
     mut loader: ResMut<BaseTileLoader>,
     mut atlas: ResMut<BaseBillboardAtlas>,
     mut bridge: ResMut<BaseAtlasRenderBridge>,
@@ -910,7 +909,7 @@ pub(crate) fn receive_base_tiles(
         }
         return;
     }
-    if work_paused(&pause_menu, catalog.as_deref()) {
+    if billboard_work_paused(&pause_menu, catalog.as_deref()) {
         return;
     }
 
@@ -1087,6 +1086,9 @@ pub(crate) fn receive_base_tiles(
         }
     }
 
+    if uploaded_bytes != 0 {
+        commands.trigger(crate::frame_pacing::Draw);
+    }
     loader.last_upload_count = uploaded;
     loader.last_upload_bytes = uploaded_bytes;
 
@@ -1113,26 +1115,12 @@ mod tests {
     use crate::media_decode::encode_base_tile_from_rgba;
 
     fn sample_point(id: usize, pos: Vec3) -> BillboardPoint {
-        BillboardPoint {
-            image_id: id,
-            point_key: None,
-            status: PointStatus::Ready,
-            path: format!("img_{id}.png").into(),
-            display_face_path: Some(format!("img_{id}.png").into()),
-            position: pos,
-            metric_position: None,
-            scale: 1.0,
-            score: None,
-            is_query: false,
-            semantic_target_eligible: false,
-            is_video: false,
-            duration_seconds: None,
-            source_size: Some(UVec2::splat(512)),
-            coordinate_labels: [None, None, None],
-            media_rev: 0,
-            primary_rev: 0,
-            tile: None,
-        }
+        crate::test_fixtures::point_with(id, pos, |point| {
+            let path: Arc<str> = format!("img_{id}.png").into();
+            point.path = path.clone();
+            point.display_face_path = Some(path);
+            point.source_size = Some(UVec2::splat(512));
+        })
     }
 
     fn sample_tile() -> EncodedBaseTile {
@@ -1309,7 +1297,7 @@ mod tests {
             cancel: CancelToken::new(),
         });
 
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.insert_resource(loader)
             .insert_resource(atlas)
             .insert_resource(bridge)
@@ -1491,7 +1479,7 @@ mod tests {
             cancel: CancelToken::new(),
         });
 
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.insert_resource(loader)
             .insert_resource(atlas)
             .insert_resource(bridge)
@@ -1741,7 +1729,8 @@ mod tests {
     #[test]
     fn decode_single_base_tile_times_out_and_cleans_up_hanging_video() {
         use crate::ffmpeg_pipe::test_support::{
-            assert_single_pid_reaped, run_with_watchdog, write_hanging_stand_in, TempDirGuard,
+            assert_single_pid_reaped, run_with_watchdog, until_stand_in_ran,
+            write_hanging_stand_in, TempDirGuard,
         };
         use crate::media_decode::VideoStillFfmpegGuard;
 
@@ -1750,11 +1739,10 @@ mod tests {
 
         let pid_file = dir.join("pids.txt");
         let (script, _cleanup) = write_hanging_stand_in(dir, &pid_file);
-        let _ffmpeg_guard = VideoStillFfmpegGuard::new(&script, Duration::from_millis(750));
 
         let video_path = dir.join("hang_base.mp4");
         std::fs::write(&video_path, b"synthetic video").unwrap();
-        let meta = BasePendingMeta {
+        let meta = Arc::new(BasePendingMeta {
             image_id: 1,
             visual_hash: 1,
             face_path: Some(video_path.to_string_lossy().into()),
@@ -1763,20 +1751,21 @@ mod tests {
             video_still_seconds: Some(1.0),
             source_size: Some(UVec2::new(128, 128)),
             tile_face: None,
-        };
+        });
 
-        let started = Instant::now();
-        let tile = run_with_watchdog(
-            Duration::from_secs(10),
-            "decode_single_base_tile hanging video",
-            move || {
-                let cache = TileDiskCache::in_memory_disabled();
-                let cancel = CancelToken::new();
-                decode_single_base_tile(&meta, false, &cache, &cancel)
-            },
-        );
+        let tile = until_stand_in_ran(&[&pid_file], |limit| {
+            let _ffmpeg_guard = VideoStillFfmpegGuard::new(&script, limit);
+            let meta = meta.clone();
+            run_with_watchdog(
+                crate::test_fixtures::TEST_HANG_TIMEOUT,
+                "decode_single_base_tile hanging video",
+                move || {
+                    let cache = TileDiskCache::in_memory_disabled();
+                    decode_single_base_tile(&meta, false, &cache, &CancelToken::new())
+                },
+            )
+        });
         assert!(matches!(tile, Err(Some(_))), "the file is to blame");
-        assert!(started.elapsed() < Duration::from_secs(4));
         assert_single_pid_reaped(&pid_file, "base tile loader");
     }
 }

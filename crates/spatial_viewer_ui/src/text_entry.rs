@@ -11,8 +11,11 @@
 use bevy::prelude::*;
 use bevy::ui::FocusPolicy;
 
+use crate::hud_style::{chassis_drop_shadow, Chassis, TextRole};
+use crate::input_bindings::UiPointerInput;
+use crate::menu_style::{MenuInk, MenuText};
 use crate::text_edit::{TextEditBuffer, TextKeyOutcome, TextShortcutInput};
-use crate::text_field_view::{spawn_text_field_viewport, TextFieldBinding};
+use crate::text_field_view::{spawn_text_field, TextField, TextFieldBinding};
 
 /// Enough for any name or filter; addresses get [`MAX_LONG_CHARS`].
 const MAX_CHARS: usize = 80;
@@ -42,7 +45,7 @@ pub enum TextEntryTarget {
     /// The controls sheet's filter. The text applies as it is typed; Enter
     /// ends the edit.
     ControlsFilter,
-    /// A text field of the source form on the catalog options screen. The
+    /// A text field of the source form on the Sources page. The
     /// text applies as it is typed; Enter hands it over and ends the edit.
     SourceField,
     /// A text setting in a plugin's settings form. Enter hands the text
@@ -57,6 +60,9 @@ pub enum TextEntryTarget {
     /// A command to launch inside the built-in Wayland session on the Windows
     /// pause screen. Enter submits and launches it.
     SessionCommand,
+    /// The UI size on the General page. Enter, Tab and an outside click hand it
+    /// over and end the edit.
+    UiSize,
     /// One of the six semantic target axis pole fields (`0..6`: X−, X+, Y−, Y+,
     /// Z−, Z+) on the Discover screen. Enter commits while keeping focus, an
     /// outside click commits on blur, Tab / Shift+Tab cycles through `0..6`
@@ -136,6 +142,7 @@ impl TextEntryTarget {
             | Self::PluginSpec
             | Self::PluginSurface
             | Self::SessionCommand
+            | Self::UiSize
             | Self::DiscoveryQuery => true,
             Self::Search | Self::TargetPole(_) => false,
         }
@@ -151,6 +158,7 @@ impl TextEntryTarget {
             | Self::PluginSpec
             | Self::PluginSurface
             | Self::SessionCommand
+            | Self::UiSize
             | Self::TargetPole(_)
             | Self::DiscoveryQuery => true,
             Self::ControlsFilter => false,
@@ -160,7 +168,7 @@ impl TextEntryTarget {
     /// Whether a pointer press outside this field's box commits its draft
     /// instead of cancelling it (Escape remains the cancel path).
     fn commits_on_blur(self) -> bool {
-        matches!(self, Self::TargetPole(_))
+        matches!(self, Self::TargetPole(_) | Self::UiSize)
     }
 
     fn max_chars(self) -> usize {
@@ -169,7 +177,7 @@ impl TextEntryTarget {
             Self::PluginField | Self::SourceField => MAX_PLUGIN_CHARS,
             Self::PluginSurface => MAX_PLUGIN_SURFACE_CHARS,
             Self::TargetPole(_) => MAX_TARGET_POLE_CHARS,
-            Self::FolderName | Self::Search | Self::ControlsFilter => MAX_CHARS,
+            Self::FolderName | Self::Search | Self::ControlsFilter | Self::UiSize => MAX_CHARS,
         }
     }
 }
@@ -277,6 +285,39 @@ impl TextEntry {
         } else {
             self.cancel();
             None
+        }
+    }
+
+    /// Whether Tab leaves the box for the next control: not one that has its
+    /// own use for Tab or is not on a menu.
+    pub(crate) fn is_left_with_tab(&self) -> bool {
+        self.editing.is_some_and(|target| match target {
+            TextEntryTarget::SourceField
+            | TextEntryTarget::PluginField
+            | TextEntryTarget::PluginSpec
+            | TextEntryTarget::ControlsFilter
+            | TextEntryTarget::SessionCommand
+            | TextEntryTarget::UiSize
+            | TextEntryTarget::DiscoveryQuery => true,
+            TextEntryTarget::FolderName
+            | TextEntryTarget::Search
+            | TextEntryTarget::PluginSurface
+            | TextEntryTarget::TargetPole(_) => false,
+        })
+    }
+
+    /// Ends the edit because Tab goes on to the next control, and keeps what
+    /// was typed without starting what Enter would. A box whose text applies
+    /// as it is typed has handed it over already.
+    pub(crate) fn leave_with_tab(&mut self) {
+        match self.editing {
+            Some(
+                TextEntryTarget::PluginField
+                | TextEntryTarget::PluginSpec
+                | TextEntryTarget::UiSize,
+            ) => self.submit(),
+            _ if self.is_left_with_tab() => self.cancel(),
+            _ => {}
         }
     }
 
@@ -454,7 +495,7 @@ pub fn handle_text_entry_keyboard(
     mut entry: ResMut<TextEntry>,
     mut active_plugin: Option<ResMut<ActivePluginTextInput>>,
     mut text_input: TextShortcutInput,
-    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    pointer: UiPointerInput,
     boxes: Query<(&Interaction, &TextEntryBox)>,
     plugin_boxes: Query<(&Interaction, &PluginTextEntryBox)>,
 ) {
@@ -467,9 +508,7 @@ pub fn handle_text_entry_keyboard(
         text_input.observe_inactive(&events);
         return;
     };
-    let pressed = [MouseButton::Left, MouseButton::Right]
-        .into_iter()
-        .any(|button| mouse_buttons.just_pressed(button));
+    let pressed = pointer.primary_just_pressed() || pointer.secondary_just_pressed();
     let on_box = if editing == TextEntryTarget::PluginSurface {
         match active_plugin.as_deref().and_then(|owner| owner.0.as_ref()) {
             Some((module_key, node_id)) if !plugin_boxes.is_empty() => {
@@ -527,7 +566,6 @@ pub enum RenamePromptPart {
     Text,
 }
 
-#[allow(clippy::disallowed_methods)]
 pub(crate) fn spawn_rename_prompt(parent: &mut ChildSpawnerCommands) {
     parent
         .spawn((
@@ -541,12 +579,10 @@ pub(crate) fn spawn_rename_prompt(parent: &mut ChildSpawnerCommands) {
                 padding: UiRect::all(Val::Px(14.0)),
                 flex_direction: FlexDirection::Column,
                 row_gap: Val::Px(8.0),
-                border: UiRect::all(Val::Px(1.0)),
-                border_radius: BorderRadius::all(Val::Px(8.0)),
                 ..default()
             },
-            BorderColor::all(Color::srgba(0.78, 0.84, 0.92, 0.60)),
-            BackgroundColor(Color::srgba(0.035, 0.040, 0.052, 0.97)),
+            Chassis::panel(),
+            chassis_drop_shadow(),
             ZIndex(PROMPT_Z_INDEX),
             Interaction::default(),
             FocusPolicy::Block,
@@ -556,42 +592,20 @@ pub(crate) fn spawn_rename_prompt(parent: &mut ChildSpawnerCommands) {
         .with_children(|prompt| {
             prompt.spawn((
                 Text::new("Rename folder"),
-                crate::menu_style::MenuText::font_only(crate::hud_style::TextRole::Title),
-                TextColor(Color::srgb(0.96, 0.97, 0.99)),
+                MenuText::new(TextRole::Title, MenuInk::PRIMARY),
             ));
-            prompt
-                .spawn((
-                    Node {
-                        width: Val::Percent(100.0),
-                        min_height: Val::Px(30.0),
-                        padding: UiRect::horizontal(Val::Px(8.0)),
-                        align_items: AlignItems::Center,
-                        overflow: Overflow::clip(),
-                        border: UiRect::all(Val::Px(1.0)),
-                        border_radius: BorderRadius::all(Val::Px(6.0)),
-                        ..default()
-                    },
-                    BorderColor::all(Color::srgb(0.22, 0.68, 1.0)),
-                    BackgroundColor(Color::srgba(0.06, 0.07, 0.09, 0.95)),
-                ))
-                .with_children(|well| {
-                    spawn_text_field_viewport(
-                        well,
-                        TextFieldBinding::Entry(TextEntryTarget::FolderName),
-                        (
-                            Text::new(""),
-                            crate::menu_style::MenuText::font_only(
-                                crate::hud_style::TextRole::Body,
-                            ),
-                            TextColor(Color::srgb(0.94, 0.96, 0.98)),
-                            RenamePromptPart::Text,
-                        ),
-                    );
-                });
+            spawn_text_field(
+                prompt,
+                TextField::new(
+                    TextFieldBinding::Entry(TextEntryTarget::FolderName),
+                    "Default name",
+                ),
+                (),
+                RenamePromptPart::Text,
+            );
             prompt.spawn((
                 Text::new("Enter to save, Esc to cancel. Empty restores the default name."),
-                crate::menu_style::MenuText::font_only(crate::hud_style::TextRole::Control),
-                TextColor(Color::srgba(0.70, 0.76, 0.84, 0.85)),
+                MenuText::new(TextRole::Control, MenuInk::SECONDARY),
             ));
         });
 }

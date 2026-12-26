@@ -218,6 +218,38 @@ class WorktreeSdkResolutionTests(unittest.TestCase):
             status = _git(wt_root, "status", "--porcelain")
             self.assertEqual(status.stdout.strip(), "")
 
+    def test_normal_linux_build_leaves_rustflags_unset(self) -> None:
+        env = launch_viewer.build_cargo_env(
+            base_env={},
+            platform="linux",
+            which_fn=lambda name: "/usr/bin/mold" if name == "mold" else None,
+        )
+        self.assertNotIn("RUSTFLAGS", env)
+        self.assertNotIn("CARGO_ENCODED_RUSTFLAGS", env)
+
+    def test_recast_linux_build_sets_only_partial_relro(self) -> None:
+        env = launch_viewer.build_cargo_env(
+            base_env={},
+            platform="linux",
+            which_fn=lambda name: "/usr/bin/mold" if name == "mold" else None,
+            recast=True,
+        )
+        self.assertEqual(
+            env.get("RUSTFLAGS"),
+            "-C link-arg=-fuse-ld=mold -C split-debuginfo=unpacked -C relro-level=partial",
+        )
+        self.assertNotIn("-lstdc++", env["RUSTFLAGS"])
+
+        encoded = launch_viewer.build_cargo_env(
+            base_env={"CARGO_ENCODED_RUSTFLAGS": "-C\x1flink-arg=-fuse-ld=mold"},
+            platform="linux",
+            recast=True,
+        )
+        self.assertEqual(
+            encoded.get("CARGO_ENCODED_RUSTFLAGS"),
+            "-C\x1flink-arg=-fuse-ld=mold\x1f-C\x1frelro-level=partial",
+        )
+
 
 class BuildOnlyTests(unittest.TestCase):
     def test_builds_what_a_launch_does_and_starts_nothing(self) -> None:

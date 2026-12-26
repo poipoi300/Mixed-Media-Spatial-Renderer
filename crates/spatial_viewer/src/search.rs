@@ -13,9 +13,11 @@ use std::sync::Arc;
 
 use bevy::prelude::*;
 use spatial_api::ProjectionPage;
-use spatial_viewer_ui::{SearchControls, SearchRequest, StartMenuState};
+use spatial_viewer_ui::{CameraMode, SearchControls, SearchRequest, StartMenuState};
 
-use crate::fit_view::{billboard_view_corners, fly_to_fit, folder_corners, CameraFlight};
+use crate::fit_view::{
+    billboard_view_corners, fitted_view, fly_to_fit, folder_corners, CameraFlight,
+};
 use crate::folders::{FolderKey, FolderScene, FolderViewState};
 use crate::image_morph::ImageMorph;
 use crate::manual_spacing::SelectionState;
@@ -24,7 +26,7 @@ use crate::{ExplorerScene, FlyCamera};
 
 /// Something whose name holds the query.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Match {
+pub(crate) enum Match {
     Folder(FolderKey),
     Image {
         id: usize,
@@ -48,6 +50,17 @@ pub(crate) struct SearchState {
 }
 
 impl SearchState {
+    /// A search that found the pictures and folders of `matches`, on the one
+    /// numbered `at`.
+    #[cfg(test)]
+    pub(crate) fn found(matches: Vec<Match>, at: Option<usize>) -> Self {
+        Self {
+            matches,
+            at,
+            ..default()
+        }
+    }
+
     /// Takes `matches` for the same query, keeping its place among them.
     fn refresh(&mut self, matches: Vec<Match>) {
         if let Some(at) = self.at.filter(|_| !self.at_is_gone) {
@@ -60,7 +73,12 @@ impl SearchState {
         self.matches = matches;
     }
 
-    fn current(&self) -> Option<usize> {
+    pub(crate) fn matches(&self) -> &[Match] {
+        &self.matches
+    }
+
+    /// Which of the matches the view is on.
+    pub(crate) fn current(&self) -> Option<usize> {
         self.at.filter(|_| !self.at_is_gone)
     }
 
@@ -187,6 +205,7 @@ pub(crate) fn run_search(
     mut folder_view: ResMut<FolderViewState>,
     mut flight: ResMut<CameraFlight>,
     camera: Query<(&Transform, &Projection), With<FlyCamera>>,
+    mode: Res<CameraMode>,
 ) {
     let found_for = (controls.query().to_owned(), scene.folder_generation);
     // Full size in the scene, so neither hidden nor a closed folder's
@@ -267,6 +286,7 @@ pub(crate) fn run_search(
             &mut selection,
             now_seconds,
             camera,
+            *mode,
         ),
         Match::Folder(key) => focus_folder(
             key,
@@ -276,6 +296,7 @@ pub(crate) fn run_search(
             &mut selection,
             now_seconds,
             camera,
+            *mode,
         ),
     };
     if focused {
@@ -292,6 +313,7 @@ fn focus_folder(
     selection: &mut SelectionState,
     now_seconds: f32,
     camera: Option<(&Transform, &Projection)>,
+    mode: CameraMode,
 ) -> bool {
     let Some(index) = scene.folders.index_of(key) else {
         return true;
@@ -314,6 +336,7 @@ fn focus_folder(
         perspective,
         &folder_corners(folder.center, folder.size),
         scene.billboard_world_size,
+        mode,
     );
     selection.select_only_folder(key.clone());
     true
@@ -346,6 +369,7 @@ pub(crate) fn focus_match(
     selection: &mut SelectionState,
     now_seconds: f32,
     camera: Option<(&Transform, &Projection)>,
+    mode: CameraMode,
 ) -> bool {
     let Some(point) = scene
         .image_points
@@ -369,13 +393,14 @@ pub(crate) fn focus_match(
     };
     let half = Vec2::splat(scene.billboard_world_size * 0.5);
     let place = morph.place_of(point);
-    let corners = billboard_view_corners(place, camera_transform.rotation, half);
+    let corners = billboard_view_corners(place, fitted_view(camera_transform, mode).rotation, half);
     fly_to_fit(
         flight,
         camera_transform,
         perspective,
         &corners,
         scene.billboard_world_size,
+        mode,
     );
     selection.select_only_images([image_id]);
     true
@@ -512,7 +537,7 @@ mod tests {
     #[test]
     fn a_folder_match_is_fitted_and_selected_without_opening() {
         use crate::folders::{lay_out_points, ManualArrangement};
-        let mut scene = crate::tests::test_scene();
+        let mut scene = crate::test_fixtures::empty_scene();
         scene.projection =
             crate::catalog_load::tests::test_snapshot(&[(1, [0.0; 3]), (2, [1.0; 3])], true)
                 .projection
@@ -550,6 +575,7 @@ mod tests {
             &mut selection,
             0.0,
             Some((&camera.0, &camera.1)),
+            CameraMode::default(),
         ));
         assert!(flight.is_active() && selection.is_folder_selected(&key));
         assert!(!folders.is_open(&key));
@@ -557,7 +583,7 @@ mod tests {
 
     #[test]
     fn focus_match_clears_unfocusable_targets_instead_of_spinning() {
-        let scene = crate::tests::test_scene();
+        let scene = crate::test_fixtures::empty_scene();
         let mut folders = FolderViewState::default();
         let mut flight = CameraFlight::default();
         let mut selection = SelectionState::default();
@@ -571,6 +597,7 @@ mod tests {
             &mut selection,
             0.0,
             None,
+            CameraMode::default(),
         ));
     }
 }

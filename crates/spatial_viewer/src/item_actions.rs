@@ -1899,7 +1899,7 @@ mod tests {
             }
         });
         let settle = |actions: &mut ItemActions, now: Instant| {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + crate::test_fixtures::TEST_HANG_TIMEOUT;
             while matches!(actions.state, CatalogState::Loading(_)) {
                 assert!(Instant::now() < deadline, "no catalog reply");
                 std::thread::sleep(Duration::from_millis(5));

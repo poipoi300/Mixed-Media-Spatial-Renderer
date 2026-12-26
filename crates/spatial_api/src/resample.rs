@@ -35,6 +35,52 @@ pub fn linear_f32_to_srgb_u8(l: f32) -> u8 {
     (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8
 }
 
+// Split the linear range at the exponent and top seven mantissa bits.
+// Each bucket covers less than one sRGB code (the largest change is at
+// white, ~112 codes per unit times a bucket width of 1/256). Find the
+// actual rounding boundary with the original transfer function, so the
+// hot loop only needs one table read and a comparison.
+struct SrgbEncoder {
+    buckets: [(u8, f32); 13 * 128 + 1],
+}
+
+impl SrgbEncoder {
+    // 2^-13 still rounds to black.
+    const BLACK: f32 = 1.0 / 8192.0;
+    const FIRST: u32 = Self::BLACK.to_bits() >> 16;
+
+    fn shared() -> &'static Self {
+        static ENCODER: OnceLock<SrgbEncoder> = OnceLock::new();
+        ENCODER.get_or_init(|| Self {
+            buckets: std::array::from_fn(|i| {
+                let mut low = (Self::FIRST + i as u32) << 16;
+                let mut high = low + 0xffff;
+                let base = linear_f32_to_srgb_u8(f32::from_bits(low));
+                if linear_f32_to_srgb_u8(f32::from_bits(high)) == base {
+                    return (base, f32::INFINITY);
+                }
+                while low + 1 < high {
+                    let mid = (low + high) / 2;
+                    if linear_f32_to_srgb_u8(f32::from_bits(mid)) == base {
+                        low = mid;
+                    } else {
+                        high = mid;
+                    }
+                }
+                (base, f32::from_bits(high))
+            }),
+        })
+    }
+
+    #[inline]
+    fn encode(&self, linear: f32) -> u8 {
+        let value = linear.clamp(Self::BLACK, 1.0);
+        let index = (value.to_bits() >> 16) - Self::FIRST;
+        let (base, threshold) = self.buckets[index as usize];
+        base + u8::from(value >= threshold)
+    }
+}
+
 /// Cached 256-entry 8-bit sRGB to linear-light lookup table.
 #[inline]
 pub fn srgb_u8_to_linear_lut() -> &'static [f32; 256] {
@@ -99,6 +145,7 @@ struct TapSpan {
 }
 
 struct FilterTable {
+    src_len: u32,
     spans: Vec<TapSpan>,
     weights: Vec<f32>,
     max_span_len: usize,
@@ -170,6 +217,7 @@ fn build_filter_table(src_len: u32, dst_len: u32) -> FilterTable {
     }
 
     FilterTable {
+        src_len,
         spans,
         weights,
         max_span_len,
@@ -220,31 +268,166 @@ where
     F: FnMut(u32, &mut [[f32; 4]]) -> Result<(), E>,
 {
     let mut err: Option<E> = None;
-    downsample_rows_linear_antiring_dyn(src_w, src_h, dst_w, dst_h, out, &mut |sy, buf| {
-        match read_row(sy, buf) {
+    let (horiz, vert) = filters(src_w, src_h, dst_w, dst_h, out.len());
+    render_band(
+        &horiz,
+        &vert,
+        0,
+        out,
+        &mut |sy, buf| match read_row(sy, buf) {
             Ok(()) => true,
             Err(e) => {
                 err = Some(e);
                 false
             }
-        }
-    });
+        },
+    );
     match err {
         Some(e) => Err(e),
         None => Ok(()),
     }
 }
 
-/// Non-generic core of the separable 2-pass Lanczos3 resampler so callers do
-/// not monomorphize the pixel loops into unoptimized test binaries.
-fn downsample_rows_linear_antiring_dyn(
+type Pixel = [f32; 4];
+
+#[inline]
+fn accumulate(sum: &mut Pixel, pixel: Pixel, weight: f32) {
+    for c in 0..4 {
+        sum[c] += pixel[c] * weight;
+    }
+}
+
+// The row contract guarantees finite samples. Comparisons let LLVM use
+// packed min/max without having to preserve NaN handling for every tap.
+#[inline]
+fn minimum(a: Pixel, b: Pixel) -> Pixel {
+    std::array::from_fn(|i| if a[i] < b[i] { a[i] } else { b[i] })
+}
+
+#[inline]
+fn maximum(a: Pixel, b: Pixel) -> Pixel {
+    std::array::from_fn(|i| if a[i] > b[i] { a[i] } else { b[i] })
+}
+
+#[inline]
+fn horizontal(src: &[Pixel], weights: &[f32], span: &TapSpan) -> Pixel {
+    let mut sum = [0.0; 4];
+    for (&pixel, &weight) in src.iter().zip(weights) {
+        accumulate(&mut sum, pixel, weight);
+    }
+    clamp_main(src, span, sum)
+}
+
+#[inline]
+fn clamp_main(src: &[Pixel], span: &TapSpan, sum: Pixel) -> Pixel {
+    let main = &src[span.main_start as usize..span.main_end as usize];
+    let mut lo = main[0];
+    let mut hi = main[0];
+    for &pixel in &main[1..] {
+        lo = minimum(lo, pixel);
+        hi = maximum(hi, pixel);
+    }
+    maximum(lo, minimum(hi, sum))
+}
+
+// Interior 2:1 spans have 14 taps. The two outer weights are zero,
+// and the four central samples define the anti-ringing bounds. Keep
+// the original addition order even though the weights are symmetric.
+#[inline(always)]
+fn half(weights: &[f32; 12], sample: impl Fn(usize) -> Pixel) -> Pixel {
+    let mut sum = [0.0; 4];
+    for (i, &weight) in weights.iter().enumerate() {
+        accumulate(&mut sum, sample(i), weight);
+    }
+    let lo = minimum(minimum(sample(4), sample(5)), minimum(sample(6), sample(7)));
+    let hi = maximum(maximum(sample(4), sample(5)), maximum(sample(6), sample(7)));
+    maximum(lo, minimum(hi, sum))
+}
+
+impl FilterTable {
+    fn weights_for(&self, span: &TapSpan) -> &[f32] {
+        &self.weights[span.weight_offset..span.weight_offset + span.len as usize]
+    }
+
+    fn horizontal_row(&self, src: &[Pixel], dst: &mut [Pixel]) {
+        if src.len() == dst.len() {
+            dst.copy_from_slice(src);
+            return;
+        }
+        let general = |out: &mut [Pixel], spans: &[TapSpan]| {
+            for (pixel, span) in out.iter_mut().zip(spans) {
+                let samples = &src[span.start as usize..(span.start + span.len) as usize];
+                *pixel = horizontal(samples, self.weights_for(span), span);
+            }
+        };
+        // For integer reductions, only the three pixels at either edge
+        // can have clipped support. All interior weights are identical.
+        let scale = src.len() / dst.len();
+        if !src.len().is_multiple_of(dst.len()) || dst.len() < 7 || (scale != 2 && scale < 8) {
+            return general(dst, &self.spans);
+        }
+        let end = dst.len() - 3;
+        general(&mut dst[..3], &self.spans[..3]);
+        general(&mut dst[end..], &self.spans[end..]);
+        if scale != 2 {
+            // Interleave four long sums to hide addition latency, retaining
+            // tap order within each output.
+            let span = &self.spans[3];
+            let weights = self.weights_for(span);
+            let tail = 3 + (end - 3) / 4 * 4;
+            general(&mut dst[tail..end], &self.spans[tail..end]);
+            for (chunk, spans) in dst[3..tail]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(self.spans[3..tail].as_chunks::<4>().0)
+            {
+                let windows: [_; 4] = std::array::from_fn(|i| {
+                    let start = spans[i].start as usize;
+                    &src[start..start + weights.len()]
+                });
+                let mut sums = [[0.; 4]; 4];
+                for (i, &weight) in weights.iter().enumerate() {
+                    for j in 0..4 {
+                        accumulate(&mut sums[j], windows[j][i], weight);
+                    }
+                }
+                for j in 0..4 {
+                    chunk[j] = clamp_main(windows[j], span, sums[j]);
+                }
+            }
+            return;
+        }
+        let weights = self.weights_for(&self.spans[3])[1..13].try_into().unwrap();
+        for (pixel, samples) in dst[3..end].iter_mut().zip(src[1..].windows(12).step_by(2)) {
+            *pixel = half(weights, |i| samples[i]);
+        }
+    }
+}
+
+#[inline]
+fn encode_pixel(encoder: &SrgbEncoder, pixel: Pixel) -> [u8; 4] {
+    let [r, g, b, a] = pixel;
+    let a = a.clamp(0.0, 1.0);
+    if a <= 1e-6 {
+        return [0; 4];
+    }
+    let inv = 1.0 / a;
+    [
+        encoder.encode(r * inv),
+        encoder.encode(g * inv),
+        encoder.encode(b * inv),
+        (a * 255.0 + 0.5) as u8,
+    ]
+}
+
+fn filters(
     src_w: u32,
     src_h: u32,
     dst_w: u32,
     dst_h: u32,
-    out: &mut [u8],
-    read_row: &mut dyn FnMut(u32, &mut [[f32; 4]]) -> bool,
-) {
+    out_len: usize,
+) -> (FilterTable, FilterTable) {
     let src_w = src_w.max(1);
     let src_h = src_h.max(1);
     let dst_w = dst_w.max(1);
@@ -252,26 +435,42 @@ fn downsample_rows_linear_antiring_dyn(
     let dst_w_usize = dst_w as usize;
     let expected_out = dst_w_usize.saturating_mul(dst_h as usize).saturating_mul(4);
     assert_eq!(
-        out.len(),
-        expected_out,
+        out_len, expected_out,
         "destination RGBA buffer size mismatch: {} != {}",
-        out.len(),
-        expected_out
+        out_len, expected_out
     );
 
     let horiz = build_filter_table(src_w, dst_w);
     let vert = build_filter_table(src_h, dst_h);
 
+    (horiz, vert)
+}
+
+/// Bands share the full image's coefficients. Only the rolling buffers are
+/// private. Start at the first contributing source row, including overlap
+/// with the preceding band, so a band boundary never acts as an image edge.
+fn render_band(
+    horiz: &FilterTable,
+    vert: &FilterTable,
+    first: usize,
+    out: &mut [u8],
+    read_row: &mut dyn FnMut(u32, &mut [Pixel]) -> bool,
+) {
+    let dst_w_usize = horiz.spans.len();
     let ring_len = vert.max_span_len + 1;
     let mut ring = vec![[0.0f32; 4]; ring_len * dst_w_usize];
-    let mut src_row = vec![[0.0f32; 4]; src_w as usize];
+    let mut src_row = vec![[0.0f32; 4]; horiz.src_len as usize];
     let mut acc = vec![[0.0f32; 4]; dst_w_usize];
     let mut lo = vec![[f32::INFINITY; 4]; dst_w_usize];
     let mut hi = vec![[f32::NEG_INFINITY; 4]; dst_w_usize];
 
-    let mut loaded_until = 0u32;
+    let encoder = SrgbEncoder::shared();
+    let mut loaded_until = vert.spans[first].start;
 
-    for (dy, v_span) in vert.spans.iter().enumerate() {
+    for (v_span, out_row) in vert.spans[first..]
+        .iter()
+        .zip(out.chunks_exact_mut(dst_w_usize * 4))
+    {
         let last_needed = v_span.start + v_span.len - 1;
         while loaded_until <= last_needed {
             if !read_row(loaded_until, &mut src_row) {
@@ -279,46 +478,27 @@ fn downsample_rows_linear_antiring_dyn(
             }
             let slot = (loaded_until as usize) % ring_len;
             let dst_row = &mut ring[slot * dst_w_usize..(slot + 1) * dst_w_usize];
-            if src_w == dst_w {
-                dst_row.copy_from_slice(&src_row);
-            } else {
-                for (dx, h_span) in horiz.spans.iter().enumerate() {
-                    let h_weights = &horiz.weights
-                        [h_span.weight_offset..h_span.weight_offset + h_span.len as usize];
-                    let src_slice =
-                        &src_row[h_span.start as usize..(h_span.start + h_span.len) as usize];
-                    let mut sum = [0.0f32; 4];
-                    for (px, &w) in src_slice.iter().zip(h_weights.iter()) {
-                        sum[0] += px[0] * w;
-                        sum[1] += px[1] * w;
-                        sum[2] += px[2] * w;
-                        sum[3] += px[3] * w;
-                    }
-                    let mut min_v = [f32::INFINITY; 4];
-                    let mut max_v = [f32::NEG_INFINITY; 4];
-                    for px in &src_slice[h_span.main_start as usize..h_span.main_end as usize] {
-                        for c in 0..4 {
-                            min_v[c] = min_v[c].min(px[c]);
-                            max_v[c] = max_v[c].max(px[c]);
-                        }
-                    }
-                    dst_row[dx] = [
-                        sum[0].clamp(min_v[0], max_v[0]),
-                        sum[1].clamp(min_v[1], max_v[1]),
-                        sum[2].clamp(min_v[2], max_v[2]),
-                        sum[3].clamp(min_v[3], max_v[3]),
-                    ];
-                }
-            }
+            horiz.horizontal_row(&src_row, dst_row);
             loaded_until += 1;
         }
 
+        let v_weights = vert.weights_for(v_span);
+        if vert.src_len as usize == 2 * vert.spans.len() && v_span.len == 14 {
+            let weights = v_weights[1..13].try_into().unwrap();
+            let rows: [_; 12] = std::array::from_fn(|i| {
+                let slot = (v_span.start as usize + 1 + i) % ring_len;
+                &ring[slot * dst_w_usize..(slot + 1) * dst_w_usize]
+            });
+            for (dx, pixel) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let filtered = half(weights, |i| rows[i][dx]);
+                pixel.copy_from_slice(&encode_pixel(encoder, filtered));
+            }
+            continue;
+        }
         acc.fill([0.0f32; 4]);
         lo.fill([f32::INFINITY; 4]);
         hi.fill([f32::NEG_INFINITY; 4]);
 
-        let v_weights =
-            &vert.weights[v_span.weight_offset..v_span.weight_offset + v_span.len as usize];
         for (rel, &wy) in v_weights.iter().enumerate() {
             let sy = v_span.start + rel as u32;
             let slot = (sy as usize) % ring_len;
@@ -327,42 +507,21 @@ fn downsample_rows_linear_antiring_dyn(
             if in_main {
                 for dx in 0..dst_w_usize {
                     let px = row[dx];
-                    let a = &mut acc[dx];
-                    let mn = &mut lo[dx];
-                    let mx = &mut hi[dx];
-                    for c in 0..4 {
-                        a[c] += px[c] * wy;
-                        mn[c] = mn[c].min(px[c]);
-                        mx[c] = mx[c].max(px[c]);
-                    }
+                    accumulate(&mut acc[dx], px, wy);
+                    lo[dx] = minimum(lo[dx], px);
+                    hi[dx] = maximum(hi[dx], px);
                 }
             } else {
-                for dx in 0..dst_w_usize {
-                    let px = row[dx];
-                    let a = &mut acc[dx];
-                    for c in 0..4 {
-                        a[c] += px[c] * wy;
-                    }
+                for (sum, &px) in acc.iter_mut().zip(row) {
+                    accumulate(sum, px, wy);
                 }
             }
         }
-
-        let out_row = &mut out[dy * dst_w_usize * 4..(dy + 1) * dst_w_usize * 4];
-        for dx in 0..dst_w_usize {
-            let clamped_a = acc[dx][3].clamp(lo[dx][3], hi[dx][3]).clamp(0.0, 1.0);
-            let o = dx * 4;
-            if clamped_a > 1e-6 {
-                let pr = acc[dx][0].clamp(lo[dx][0], hi[dx][0]);
-                let pg = acc[dx][1].clamp(lo[dx][1], hi[dx][1]);
-                let pb = acc[dx][2].clamp(lo[dx][2], hi[dx][2]);
-                let inv_a = 1.0 / clamped_a;
-                out_row[o] = linear_f32_to_srgb_u8(pr * inv_a);
-                out_row[o + 1] = linear_f32_to_srgb_u8(pg * inv_a);
-                out_row[o + 2] = linear_f32_to_srgb_u8(pb * inv_a);
-                out_row[o + 3] = (clamped_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-            } else {
-                out_row[o..o + 4].fill(0);
-            }
+        for (dx, pixel) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            pixel.copy_from_slice(&encode_pixel(
+                encoder,
+                maximum(lo[dx], minimum(hi[dx], acc[dx])),
+            ));
         }
     }
 }
@@ -457,6 +616,23 @@ pub fn downsample_rgba8_linear_antiring_into(
     dst_h: u32,
     out: &mut [u8],
 ) {
+    downsample_rgba8_linear_antiring_parallel_into(src, src_w, src_h, dst_w, dst_h, out, 1);
+}
+
+/// Like [`downsample_rgba8_linear_antiring_into`], using at most `threads`
+/// threads including the caller. Zero and one run entirely on the caller.
+/// Use this for individual frames when spare cores are available. Each
+/// worker needs at most [`resample_ring_scratch_bytes`] of rolling scratch.
+/// The filter tables and caller-provided source and output are shared.
+pub fn downsample_rgba8_linear_antiring_parallel_into(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    out: &mut [u8],
+    threads: usize,
+) {
     let expected = (src_w as usize)
         .saturating_mul(src_h as usize)
         .saturating_mul(4);
@@ -473,17 +649,37 @@ pub fn downsample_rgba8_linear_antiring_into(
     }
     let lut = srgb_u8_to_linear_lut();
     let stride = src_w as usize * 4;
-    downsample_rows_linear_antiring_into(src_w, src_h, dst_w, dst_h, out, |sy, buf| {
-        let row = &src[sy as usize * stride..(sy as usize + 1) * stride];
-        for (dst_px, px) in buf.iter_mut().zip(row.chunks_exact(4)) {
-            let a = f32::from(px[3]) * (1.0 / 255.0);
-            *dst_px = [
-                lut[px[0] as usize] * a,
-                lut[px[1] as usize] * a,
-                lut[px[2] as usize] * a,
-                a,
-            ];
+    let (horiz, vert) = filters(src_w, src_h, dst_w, dst_h, out.len());
+    let render = |first: usize, band: &mut [u8]| {
+        render_band(&horiz, &vert, first, band, &mut |sy, buf| {
+            let row = &src[sy as usize * stride..(sy as usize + 1) * stride];
+            for (dst_px, px) in buf.iter_mut().zip(row.as_chunks::<4>().0) {
+                let a = f32::from(px[3]) * (1.0 / 255.0);
+                *dst_px = [
+                    lut[px[0] as usize] * a,
+                    lut[px[1] as usize] * a,
+                    lut[px[2] as usize] * a,
+                    a,
+                ];
+            }
+            true
+        });
+    };
+    // Avoid spending more work on overlapping taps than on short bands.
+    let height = vert.spans.len();
+    let workers = threads.min(height / 16);
+    if workers <= 1 {
+        return render(0, out);
+    }
+    let rows = height.div_ceil(workers);
+    let bytes = rows * horiz.spans.len() * 4;
+    std::thread::scope(|scope| {
+        let (first, rest) = out.split_at_mut(bytes);
+        for (i, band) in rest.chunks_mut(bytes).enumerate() {
+            let render = &render;
+            scope.spawn(move || render((i + 1) * rows, band));
         }
+        render(0, first);
     });
 }
 
@@ -541,7 +737,7 @@ mod tests {
                 }
             }
             let down = downsample_rgba8_linear_antiring(&src, src_w, src_w, dst_w, dst_w);
-            for px in down.chunks_exact(4) {
+            for px in down.as_chunks::<4>().0 {
                 if px[3] > 0 {
                     assert!(
                         px[2] <= 1,
@@ -564,7 +760,7 @@ mod tests {
             }
         }
         let down = downsample_rgba8_linear_antiring(&src, w, h, 100, 25);
-        for px in down.chunks_exact(4) {
+        for px in down.as_chunks::<4>().0 {
             assert!(
                 (40..=220).contains(&px[0]),
                 "anti-ringed Lanczos3 must never undershoot below 40 or overshoot above 220, got {}",
@@ -588,8 +784,8 @@ mod tests {
         }
         let down = downsample_rgba8_linear_antiring(&src, w, h, 199, 32);
         let row = &down[16 * 199 * 4..17 * 199 * 4];
-        let min_v = row.chunks_exact(4).map(|p| p[0]).min().unwrap();
-        let max_v = row.chunks_exact(4).map(|p| p[0]).max().unwrap();
+        let min_v = row.as_chunks::<4>().0.iter().map(|p| p[0]).min().unwrap();
+        let max_v = row.as_chunks::<4>().0.iter().map(|p| p[0]).max().unwrap();
         assert!(
             max_v - min_v > 180,
             "fine stripe contrast must stay sharp across odd downscale ratios: min={min_v}, max={max_v}"
@@ -603,3 +799,9 @@ mod tests {
         assert_eq!(out, src);
     }
 }
+
+#[cfg(test)]
+mod comparison;
+
+#[cfg(test)]
+mod reference;

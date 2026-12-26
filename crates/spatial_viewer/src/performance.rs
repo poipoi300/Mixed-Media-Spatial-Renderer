@@ -277,7 +277,7 @@ fn load_config(path: &Path) -> Result<HarnessConfig, String> {
 }
 
 #[derive(Resource)]
-struct PerformanceHarness {
+pub(crate) struct PerformanceHarness {
     config: HarnessConfig,
     output: BufWriter<File>,
     started: Instant,
@@ -956,10 +956,7 @@ fn drive_timeline(
                     };
                     transform.translation = scene.bounds.center;
                     transform.look_to(facing.direction(), Vec3::Y);
-                    let (yaw, pitch) = crate::yaw_pitch_from_rotation(transform.rotation);
-                    fly_camera.yaw = yaw;
-                    fly_camera.pitch = pitch;
-                    fly_camera.velocity = Vec3::ZERO;
+                    fly_camera.placed();
                     action.status = ActionStatus::Checking {
                         deadline: elapsed + grace,
                         baseline: None,
@@ -1143,9 +1140,7 @@ fn place_patrol_camera(
     path: &PatrolPath,
     progress: f32,
 ) {
-    fly_camera.yaw = 0.0;
-    fly_camera.pitch = 0.0;
-    fly_camera.velocity = Vec3::ZERO;
+    fly_camera.placed();
     transform.translation = path.position(progress);
     transform.rotation = Quat::IDENTITY;
 }
@@ -1653,7 +1648,6 @@ fn percentile(sorted: &[f64], percentile: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy::window::PrimaryWindow;
 
     #[test]
     fn first_texture_accepts_each_resident_tier_but_not_pending_work() {
@@ -1863,16 +1857,10 @@ mod tests {
         let not_due = scheduled(500.0, ActionKind::ReprojectAxes);
         harness.actions = vec![done, waiting_since_the_start, checking, not_due];
 
-        let mut app = App::new();
-        app.world_mut().spawn((
-            Window {
-                resolution: (1600u32, 1000u32).into(),
-                ..default()
-            },
-            PrimaryWindow,
-        ));
+        let mut app = crate::test_fixtures::bare_app();
+        crate::test_fixtures::spawn_primary_window(app.world_mut(), UVec2::new(1600, 1000), None);
         app.insert_resource(harness)
-            .insert_resource(crate::tests::test_scene())
+            .insert_resource(crate::test_fixtures::empty_scene())
             .init_resource::<FrameStageProbe>()
             .init_resource::<ButtonInput<KeyCode>>()
             .init_resource::<ControlBindings>()

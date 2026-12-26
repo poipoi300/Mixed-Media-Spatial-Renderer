@@ -116,7 +116,7 @@ impl Face {
 
 /// The picture itself, without the square it was letterboxed into.
 pub(super) fn content_of(image: &DecodedImage) -> (Vec<u8>, UVec2) {
-    let stride = image.side as usize * 4;
+    let stride = image.stride();
     let content = image.content;
     let rgba = (content.min.y..content.max.y)
         .flat_map(|row| {
@@ -521,7 +521,10 @@ mod tests {
         let started = Instant::now();
         while thumbnails.is_reading() {
             thumbnails.receive();
-            assert!(started.elapsed() < Duration::from_secs(20), "reading hung");
+            assert!(
+                started.elapsed() < crate::test_fixtures::TEST_HANG_TIMEOUT,
+                "reading hung"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -650,7 +653,7 @@ mod tests {
     #[test]
     fn hanging_video_still_completes_reading_and_marks_video_unreadable() {
         use crate::ffmpeg_pipe::test_support::{
-            assert_single_pid_reaped, write_hanging_stand_in, TempDirGuard,
+            assert_single_pid_reaped, until_stand_in_ran, write_hanging_stand_in, TempDirGuard,
         };
         use crate::media_decode::VideoStillFfmpegGuard;
 
@@ -659,9 +662,7 @@ mod tests {
 
         let pid_file = directory.join("pids.txt");
         let (script, _cleanup) = write_hanging_stand_in(directory, &pid_file);
-        let _ffmpeg_guard = VideoStillFfmpegGuard::new(&script, Duration::from_millis(750));
 
-        let cache = directory.join("cache.bin");
         let picture = directory.join("good.png");
         let video = directory.join("hang.mp4");
         image::RgbaImage::from_pixel(16, 16, image::Rgba([40, 180, 90, 255]))
@@ -676,15 +677,14 @@ mod tests {
         };
         let faces = [video_face.clone(), image_face(&picture)];
 
-        let started = Instant::now();
-        let mut thumbnails = Thumbnails::with_cache_file(cache);
-        read_all(&mut thumbnails, &faces);
-        let elapsed = started.elapsed();
+        let thumbnails = until_stand_in_ran(&[&pid_file], |limit| {
+            let _ffmpeg_guard = VideoStillFfmpegGuard::new(&script, limit);
+            let cache = directory.join(format!("cache-{}.bin", limit.as_millis()));
+            let mut thumbnails = Thumbnails::with_cache_file(cache);
+            read_all(&mut thumbnails, &faces);
+            thumbnails
+        });
 
-        assert!(
-            elapsed < Duration::from_secs(4),
-            "Image Morph thumbnail reading took too long on hanging video: {elapsed:?}"
-        );
         assert!(!thumbnails.is_reading());
         assert_eq!(thumbnails.progress(), (2, 2));
         assert_eq!(

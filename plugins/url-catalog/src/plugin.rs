@@ -1330,7 +1330,7 @@ mod parity_tests {
                     },
                     page_number: None,
                 })));
-                wait.recv_timeout(Duration::from_secs(5))
+                wait.recv_timeout(spatial_test_support::HANG_LIMIT)
                     .map_err(|_| FetchError::Cancelled)?;
                 Ok(FetchedCatalog {
                     catalog: UrlCatalog::default(),

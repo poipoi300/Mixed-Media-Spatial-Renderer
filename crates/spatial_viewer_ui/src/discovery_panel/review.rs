@@ -21,21 +21,24 @@ use crate::choice_control::{
 };
 use crate::context_menu::{ContextMenu, ContextMenuItem, ContextMenuModel, ContextMenuSection};
 use crate::ellipsize::{ellipsize_for_fonts, measure_text_width_with_fonts, EllipsisMode};
+use crate::focus::{MenuFocus, OwnKeys, RingInside};
 use crate::hover_tip::HoverTip;
 use crate::hud_style::{
     floating_drop_shadow, ui_color, Chassis, EngravedLabel, HudAccent, HudFonts, HudIcon, HudKey,
-    HudKeyLabel, HudSegmented, HudTheme, HudToggle, LabelInk, LampAnimation, LampTone, StatusLamp,
-    TextRole,
+    HudKeyLabel, HudSegmented, HudTheme, HudToggle, LampAnimation, LampTone, StatusLamp, TextRole,
 };
-use crate::input_bindings::{Action, ControlInput, UiPointerInput};
+use crate::input_bindings::{Action, ControlInput, InputTime, UiPointerInput};
+use crate::kit::{
+    fixed_choice, section_label, spawn_dropdown_key, switch, track_node, KeySize, SwitchSize,
+};
 use crate::menu_style::{
     key_node, slider_drag_fraction, spawn_chip_with, spawn_inline_slider_track, spawn_key,
     spawn_menu_body, spawn_segmented, spawn_segmented_with, ActiveMenuSlider, FocusRing, MenuInk,
-    MenuScrollBody, MenuSlider, MenuText, SMALL_KEY_HEIGHT, TOGGLE_SIZE,
+    MenuScrollBody, MenuSlider, MenuText, SMALL_KEY_HEIGHT,
 };
 use crate::set;
 use crate::tile_grid::{pool_item_for_slot, TileGrid, TileVirtualWindow};
-use crate::{display_if, PauseMenuState, PauseScreen, ViewerUiButton};
+use crate::{display_if, PauseMenuState, ViewerUiButton};
 
 const TILE_GAP_PX: f32 = 8.0;
 const GRID_PAD_PX: f32 = 10.0;
@@ -46,7 +49,7 @@ const FALLBACK_CONFIRM_SECS: f64 = 4.0;
 const MAX_PILLS_PER_TILE: usize = 3;
 /// Maximum interval between two clicks on the same Review tile to count as a
 /// double-click and pop the item out in front of the camera.
-const REVIEW_DOUBLE_CLICK_SECONDS: f64 = 0.5;
+pub const DOUBLE_CLICK_SECONDS: f64 = 0.5;
 
 // ---------------------------------------------------------------------------
 // Markers
@@ -202,11 +205,9 @@ pub struct ReviewDestTwoSegment(pub usize);
 #[derive(Component)]
 pub struct ReviewDestTwoLabel(pub usize);
 
+/// The only destination there is, as plain text.
 #[derive(Component)]
-pub struct ReviewDestSingleRow;
-
-#[derive(Component)]
-pub struct ReviewDestSingleLabel;
+pub struct ReviewDestSingle;
 
 #[derive(Component)]
 pub struct ReviewDestEmptyWell;
@@ -306,7 +307,7 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
         })
         .with_children(|bar| {
             bar.spawn((
-                EngravedLabel::new("0 waiting").with_ink(LabelInk::Header),
+                section_label("0 waiting"),
                 ReviewWaitingCount,
             ));
             bar.spawn((
@@ -357,18 +358,11 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
                     MenuText::new(TextRole::Control, MenuInk::SECONDARY),
                 ));
                 dup.spawn((
-                    Button,
-                    Node {
-                        width: Val::Px(TOGGLE_SIZE.x),
-                        height: Val::Px(TOGGLE_SIZE.y),
-                        flex_shrink: 0.0,
-                        ..default()
-                    },
-                    HudToggle {
+                    switch(SwitchSize::Page, HudToggle {
                         on: false,
                         accent: HudAccent::Search,
                         disabled: false,
-                    },
+                    }),
                     FocusRing::default(),
                     ReviewHideDupToggle,
                 ));
@@ -422,7 +416,7 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
             ReviewGridViewport,
         ))
         .with_children(|wrap| {
-            spawn_menu_body(wrap, PauseScreen::Discover, |scroll| {
+            spawn_menu_body(wrap, MenuScrollBody::Discover, |scroll| {
                 scroll.spawn((
                     Node {
                         width: Val::Percent(100.0),
@@ -441,6 +435,9 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
                         ..default()
                     },
                     ReviewGridRowsHost,
+                    // The arrows go from picture to picture.
+                    OwnKeys,
+                    RingInside,
                 ));
                 scroll.spawn((
                     Node {
@@ -468,8 +465,7 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
                     ))
                     .with_children(|empty| {
                         empty.spawn((
-                            EngravedLabel::new("Nothing waiting for review")
-                                .with_ink(LabelInk::Header),
+                            section_label("Nothing waiting for review"),
                             ReviewEmptyHeading,
                         ));
                         empty.spawn((
@@ -823,42 +819,18 @@ pub(crate) fn spawn_footer(foot: &mut ChildSpawnerCommands) {
             MenuText::new(TextRole::Control, MenuInk::MUTED),
         ));
 
-        // 1: single checked disabled switch + path label
+        // 1: the only folder there is, as plain text.
         row.spawn((
+            fixed_choice(ReviewDestSingle),
             Node {
                 display: Display::None,
-                align_items: AlignItems::Center,
-                column_gap: Val::Px(6.0),
                 flex_shrink: 1.0,
                 min_width: Val::Px(72.0),
                 overflow: Overflow::clip(),
                 ..default()
             },
             HoverTip::default(),
-            ReviewDestSingleRow,
-        ))
-        .with_children(|single| {
-            single.spawn((
-                Button,
-                Node {
-                    width: Val::Px(TOGGLE_SIZE.x),
-                    height: Val::Px(TOGGLE_SIZE.y),
-                    flex_shrink: 0.0,
-                    ..default()
-                },
-                HudToggle {
-                    on: true,
-                    accent: HudAccent::Hardware,
-                    disabled: true,
-                },
-            ));
-            single.spawn((
-                Text::default(),
-                TextLayout::new_with_no_wrap(),
-                MenuText::new(TextRole::Control, MenuInk::PRIMARY),
-                ReviewDestSingleLabel,
-            ));
-        });
+        ));
 
         // 2: two-segment switch
         let two_track = spawn_segmented_with(
@@ -883,61 +855,32 @@ pub(crate) fn spawn_footer(foot: &mut ChildSpawnerCommands) {
             },
         );
         row.commands().entity(two_track).insert(Node {
-            display: Display::None,
-            height: Val::Px(26.0),
-            padding: UiRect::all(Val::Px(3.0)),
-            column_gap: Val::Px(2.0),
-            align_items: AlignItems::Center,
             flex_shrink: 1.0,
-            min_width: Val::Px(72.0),
-            ..default()
+            ..track_node(Node {
+                display: Display::None,
+                min_width: Val::Px(72.0),
+                ..default()
+            })
         });
 
         // 3+: combobox trigger (`ComboOwner::DiscoverDestination`)
-        row.spawn((
-            Button,
+        spawn_dropdown_key(
+            row,
+            KeySize::Row,
             Node {
                 display: Display::None,
                 width: Val::Px(240.0),
                 min_width: Val::Px(72.0),
-                height: Val::Px(SMALL_KEY_HEIGHT),
-                padding: UiRect::horizontal(Val::Px(12.0)),
-                column_gap: Val::Px(8.0),
-                justify_content: JustifyContent::SpaceBetween,
-                align_items: AlignItems::Center,
-                overflow: Overflow::clip(),
                 flex_shrink: 1.0,
                 ..default()
             },
-            HudKey::raised(),
-            ViewerUiButton::DiscoverDestinationOpen,
-            HoverTip::default(),
-            ReviewDestComboButton,
-        ))
-        .with_children(|btn| {
-            btn.spawn((
-                Text::default(),
-                TextLayout::new_with_no_wrap(),
-                HudKeyLabel,
-                Node {
-                    flex_grow: 1.0,
-                    min_width: Val::Px(0.0),
-                    overflow: Overflow::clip(),
-                    ..default()
-                },
-                ReviewDestComboLabel,
-            ));
-            btn.spawn((
-                ImageNode::new(HudIcon::ChevronDown.handle()),
-                Node {
-                    width: Val::Px(12.0),
-                    height: Val::Px(12.0),
-                    flex_shrink: 0.0,
-                    ..default()
-                },
-                HudKeyLabel,
-            ));
-        });
+            (
+                ViewerUiButton::DiscoverDestinationOpen,
+                HoverTip::default(),
+                ReviewDestComboButton,
+            ),
+            ReviewDestComboLabel,
+        );
 
         // Unclipped count summary (NEVER truncated, §8.4).
         row.spawn((
@@ -1070,6 +1013,7 @@ pub(crate) struct ReviewWorldContext<'w> {
     discover_pointer: Option<Res<'w, DiscoverUiPointer>>,
     active_slider: Option<Res<'w, ActiveMenuSlider>>,
     ui_capture: Option<Res<'w, crate::UiInputCapture>>,
+    input_time: InputTime<'w>,
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -1081,7 +1025,6 @@ pub(crate) fn handle_input(
     controls: ControlInput,
     pointer: UiPointerInput,
     mut right_clicks: MessageReader<crate::WorldRightClick>,
-    mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut combo: ResMut<MenuCombobox>,
     mut combo_state: ResMut<DiscoverComboState>,
     mut tile_menu: ResMut<ContextMenu<DiscoverTileCommand>>,
@@ -1200,7 +1143,7 @@ pub(crate) fn handle_input(
                 interaction,
                 menu_slider,
                 Some(cursor),
-                Some(&mouse_buttons),
+                pointer.primary_pressed(),
                 world_ctx.active_slider.as_deref(),
                 world_ctx.discover_pointer.as_deref(),
             ) {
@@ -1323,6 +1266,7 @@ pub(crate) fn handle_input(
             }
         }
     }
+    let clicked_at = world_ctx.input_time.seconds();
     let mut clicked_tile = false;
     if !handled_sub_btn && !panel.review.committing && !combo.is_open() {
         let shift = controls.pressed(Action::DiscoverRangeSelect);
@@ -1344,7 +1288,7 @@ pub(crate) fn handle_input(
                     // spawns a world billboard in front of the camera; in 2D overlay mode it
                     // opens the in-modal preview.
                     if let Some((prev_digest, prev_t)) = &panel.review.last_tile_click {
-                        if prev_digest == &digest && now - *prev_t <= REVIEW_DOUBLE_CLICK_SECONDS {
+                        if prev_digest == &digest && clicked_at - *prev_t <= DOUBLE_CLICK_SECONDS {
                             panel.review.last_tile_click = None;
                             if in_world_active {
                                 let tile_rect = logical_rect(computed, transform);
@@ -1364,7 +1308,7 @@ pub(crate) fn handle_input(
                             break;
                         }
                     }
-                    panel.review.last_tile_click = Some((digest, now));
+                    panel.review.last_tile_click = Some((digest, clicked_at));
                 }
                 break;
             }
@@ -1498,6 +1442,7 @@ pub(crate) fn handle_input(
                 };
                 let digest = panel.review.items[vis[next_ix]].digest.clone();
                 panel.review.focused_digest = Some(digest);
+                panel.review.reveals_focused = true;
             } else if let Some(ix) = cur_ix {
                 let digest = panel.review.items[vis[ix]].digest.clone();
                 if controls.just_pressed(Action::DiscoverToggleSelect) {
@@ -1780,7 +1725,8 @@ pub(crate) fn sync_grid_layout(
     pause: Res<PauseMenuState>,
     mut pool_meta: ResMut<ReviewGridPoolMeta>,
     grid_wrap_q: Query<(&ComputedNode, &TileGrid), With<ReviewGridViewport>>,
-    scroll_q: Query<(&ScrollPosition, &ComputedNode), With<MenuScrollBody>>,
+    menu_focus: Option<Res<MenuFocus>>,
+    mut scroll_q: Query<(&mut ScrollPosition, &ComputedNode), With<MenuScrollBody>>,
     parents: Query<&ChildOf>,
     rows_host_q: Query<(Entity, Option<&Children>), With<ReviewGridRowsHost>>,
     mut grid_q: ParamSet<(
@@ -1827,10 +1773,10 @@ pub(crate) fn sync_grid_layout(
     }
     // The preview rail scrolls independently above the still-visible grid.
     // Only the viewport containing these rows determines their virtual window.
-    if let Some((scroll, computed)) = parents
+    let body = parents
         .iter_ancestors(host)
-        .find_map(|entity| scroll_q.get(entity).ok())
-    {
+        .find(|entity| scroll_q.contains(*entity));
+    if let Some((scroll, computed)) = body.and_then(|body| scroll_q.get(body).ok()) {
         scroll_y = scroll.y;
         let s = computed.size() * computed.inverse_scale_factor();
         if s.x > 132.0 {
@@ -1842,7 +1788,6 @@ pub(crate) fn sync_grid_layout(
     }
     panel.review.grid_width = avail_w;
     panel.review.grid_height = view_h;
-    panel.review.grid_scroll_y = scroll_y;
 
     let visible = panel.review.visible_indices(sem, panel.shared_filters());
     let grid = TileGrid::new(eff_size.min_width(), TILE_GAP_PX);
@@ -1862,6 +1807,41 @@ pub(crate) fn sync_grid_layout(
         visible.len()
     };
     let layout = grid.fixed_layout(avail_w, grid_item_count);
+    if !show_skeletons && !visible.is_empty() {
+        let review = &panel.review;
+        let focused = review.focused_digest.as_deref().and_then(|digest| {
+            visible
+                .iter()
+                .position(|&item| review.items[item].digest == digest)
+        });
+        let is_entered = menu_focus.is_some_and(|focus| focus.is_inside(host));
+        if focused.is_none() && is_entered {
+            // The keyboard starts at the first picture in view.
+            let row = (scroll_y / layout.row_stride).ceil() as usize;
+            let first = (row * layout.columns).min(visible.len() - 1);
+            let digest = panel.review.items[visible[first]].digest.clone();
+            panel.review.focused_digest = Some(digest);
+        }
+        if let Some(index) = focused.filter(|_| panel.review.reveals_focused) {
+            let top = (index / layout.columns.max(1)) as f32 * layout.row_stride;
+            let farthest = (layout.total_height - view_h).max(0.0);
+            // Its gap shows with it, and in it the ring.
+            let shown = scroll_y
+                .min(top - TILE_GAP_PX)
+                .max(top + layout.row_height + TILE_GAP_PX - view_h)
+                .clamp(0.0, farthest);
+            if let Some((mut scroll, _)) = body.and_then(|body| scroll_q.get_mut(body).ok()) {
+                if shown != scroll_y {
+                    scroll.y = shown;
+                }
+            }
+            scroll_y = shown;
+        }
+    }
+    if panel.review.reveals_focused {
+        panel.review.reveals_focused = false;
+    }
+    panel.review.grid_scroll_y = scroll_y;
     let vwin = grid.virtual_window(&layout, grid_item_count, scroll_y, view_h);
 
     if !show_skeletons
@@ -2020,6 +2000,7 @@ pub(crate) fn sync_tiles_a(
     mut panel: ResMut<Panel>,
     pause: Res<PauseMenuState>,
     theme: Res<HudTheme>,
+    menu_focus: Option<Res<MenuFocus>>,
     tex_bank: Res<PreviewTextureBank>,
     images: Option<Res<Assets<Image>>>,
     pool_meta: Res<ReviewGridPoolMeta>,
@@ -2144,6 +2125,8 @@ pub(crate) fn sync_tiles_a(
     // Keep the focused digest for return to the grid. Its tooltip is drawn
     // above the whole window, so covered tiles must relinquish UI focus.
     let grid_active = !panel.preview_open();
+    // The arrows are the grid's until the keyboard is at another control.
+    let has_arrows = !menu_focus.is_some_and(|focus| focus.takes_keys());
 
     for (mut slot, mut node, mut border, mut focus, mut tip, interaction) in &mut tile_a.p1() {
         if skeleton_for_slot(slot.row, slot.col) {
@@ -2163,7 +2146,7 @@ pub(crate) fn sync_tiles_a(
             let hovered = grid_active
                 && (*interaction != Interaction::None || sub_btn_hovered(slot.row, slot.col));
             slot_hovered.push((slot.row, slot.col, hovered, focused));
-            set!(focus.active = focused);
+            set!(focus.active = focused && has_arrows);
             if selected {
                 set!(node.border = UiRect::all(Val::Px(2.0)));
                 border.set_if_neq(BorderColor::all(sel_border));
@@ -2639,8 +2622,7 @@ pub(crate) fn sync_footer_dest(
         Query<&mut Text, With<ReviewDestComboLabel>>,
         Query<(&mut Node, &mut HudSegmented), With<ReviewDestTwoTrack>>,
         Query<(&ReviewDestTwoLabel, &mut Text)>,
-        Query<(&mut Node, &mut HoverTip), With<ReviewDestSingleRow>>,
-        Query<&mut Text, With<ReviewDestSingleLabel>>,
+        Query<(&mut Node, &mut HoverTip, &mut Text), With<ReviewDestSingle>>,
     )>,
     mut initialized: Local<bool>,
     mut was_shown: Local<bool>,
@@ -2717,14 +2699,10 @@ pub(crate) fn sync_footer_dest(
             }
         }
     }
-    for (mut n, mut tip) in &mut dest_q.p6() {
-        set!(n.display = display_if(matches!(form, ChoiceForm::Checkbox { .. })));
+    for (mut n, mut tip, mut t) in &mut dest_q.p6() {
+        set!(n.display = display_if(form == ChoiceForm::Fixed));
         set!(tip.0 = selected_dest.clone());
-    }
-    for mut t in &mut dest_q.p7() {
-        if t.0 != ell_dest {
-            t.0 = ell_dest.clone();
-        }
+        crate::set_text_if_neq(&mut t, ell_dest.as_str());
     }
 }
 

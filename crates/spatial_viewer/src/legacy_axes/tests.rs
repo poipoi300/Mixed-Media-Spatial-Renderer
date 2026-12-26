@@ -60,6 +60,7 @@ fn camera() -> SavedCamera {
         position: [4.0, 5.0, 6.0],
         yaw: 0.5,
         pitch: 0.25,
+        roll: 0.0,
         base_speed: 2.0,
     }
 }
@@ -435,7 +436,7 @@ fn listed(plugins: Vec<spatial_api::PluginSummary>) -> (&'static str, String) {
 }
 
 fn settled(lookup: &mut LegacyAxesLookup, store: &mut ArrangementStore) -> AxesSettled {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + crate::test_fixtures::TEST_HANG_TIMEOUT;
     loop {
         if let Some(settled) =
             lookup.settle(store, &mut ManualArrangement::default(), true, Vec3::ZERO)
@@ -668,7 +669,7 @@ fn a_source_match_with_named_axes_waits_for_the_matching_view() {
         probes,
         || {},
     );
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + crate::test_fixtures::TEST_HANG_TIMEOUT;
     loop {
         if let Some(settled) = lookup.settle(&mut store, &mut arrangement, true, Vec3::ZERO) {
             assert_eq!(

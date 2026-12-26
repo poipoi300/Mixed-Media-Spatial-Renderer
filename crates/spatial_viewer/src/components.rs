@@ -39,7 +39,7 @@ use crate::ExplorerScene;
 pub(crate) const NEEDS_FFMPEG: &str = "Needs FFmpeg to play";
 /// The same as a sentence, for menus and notices.
 pub(crate) const VIDEOS_NEED_FFMPEG: &str = "Videos need FFmpeg, which is not installed. Open \
-                                             Menu > Settings > Components to install it.";
+                                             Menu > Components to install it.";
 const PLUGINS_ELSEWHERE: &str =
     "The plugins run on another computer, so it has to be installed there.";
 
@@ -451,6 +451,7 @@ pub(crate) struct Components {
     pressed: Option<usize>,
     /// FFmpeg is there now, so videos can be read again.
     videos_to_retry: bool,
+    ffmpeg_revision: Option<Written>,
 }
 
 impl Components {
@@ -465,7 +466,7 @@ impl Components {
         let saved = file.as_deref().map_or(Ok(None), |file| {
             read_state_file::<Declined>(file, "component answers")
         });
-        Self {
+        let mut components = Self {
             states: std::array::from_fn(|index| {
                 let place = machine.place(&COMPONENTS[index]);
                 State {
@@ -490,7 +491,10 @@ impl Components {
             video_was_stopped: false,
             pressed: None,
             videos_to_retry: false,
-        }
+            ffmpeg_revision: None,
+        };
+        components.ffmpeg_revision = components.states[FFMPEG].place.as_deref().ok().map(written);
+        components
     }
 
     /// Whether FFmpeg is missing for a video the user wants to play. They are
@@ -514,9 +518,13 @@ impl Components {
         let mut place = self.machine.place(component);
         let state = &mut self.states[index];
         let has_programs = place.is_ok();
-        self.videos_to_retry |= index == FFMPEG && has_programs && !state.has_programs;
         state.has_programs = has_programs;
         let found = place.as_deref().ok().map(written);
+        if index == FFMPEG && found != self.ffmpeg_revision {
+            crate::video_frame::forget_ffmpeg();
+            self.videos_to_retry |= has_programs;
+            self.ffmpeg_revision = found.clone();
+        }
         if found.is_some() && found == state.leftover {
             place = Err(self.machine.way(component));
         } else {
@@ -759,7 +767,7 @@ impl Components {
 const NOT_FOUND: &str = "Not found";
 
 fn on_screen(menu: &PauseMenuState) -> bool {
-    menu.paused && menu.screen == PauseScreen::Components
+    menu.shows(PauseScreen::Components)
 }
 
 fn index_of(id: &str) -> Option<usize> {
@@ -867,7 +875,7 @@ fn answer_requests(
                 components.decline(index);
                 let mut states = components.states.iter();
                 let is_done = !states.any(|state| state.is_asked || state.install.is_some());
-                if menu.components_over_scene && is_done {
+                if menu.asking_for_components() && is_done {
                     menu.resume();
                 }
             }
@@ -941,7 +949,7 @@ fn follow_work(
         );
         if !on_screen(&menu) {
             notices.post(format!(
-                "{} is {ending}. Open Menu > Settings > Components for more.",
+                "{} is {ending}. Open Menu > Components for more.",
                 component.name
             ));
         }
@@ -993,7 +1001,7 @@ fn ask_about_missing(
     if let Some(index) = components.pressed.take() {
         // Nothing is asked about the others, so leaving says nothing of them.
         components.states[index].is_asked = true;
-        menu.open_components(true);
+        menu.ask_for_components();
         return;
     }
     let is_busy = menu.paused
@@ -1017,7 +1025,7 @@ fn ask_about_missing(
         for index in 0..COMPONENTS.len() {
             components.states[index].is_asked = components.is_unanswered(index);
         }
-        menu.open_components(true);
+        menu.ask_for_components();
     }
 }
 
@@ -1039,10 +1047,10 @@ fn show_components(
         let reason = format!("{} is not installed", component.name);
         missing.contains(&component.id) || reasons.contains(&reason.as_str())
     };
-    let asking = menu.components_over_scene;
+    let asking = menu.asking_for_components();
     let intro = if asking && components.states.iter().any(|state| state.place.is_err()) {
         "Some features need programs that are not on this computer. Do you want to install them? \
-         You can also do it later from Menu > Settings > Components."
+         You can also do it later from Menu > Components."
     } else {
         "Optional programs the viewer uses. Nothing is installed until you press Install."
     };
@@ -1058,10 +1066,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use spatial_viewer_ui::{
-        Action, ComponentsKey, ControlBindings, ControlInputState, Input, TypingFocus,
-        ViewerUiButton,
-    };
+    use spatial_viewer_ui::{Action, ComponentsKey, ControlBindings, Input, ViewerUiButton};
 
     use super::*;
     use crate::ffmpeg_pipe::test_support::TempDirGuard;
@@ -1191,7 +1196,7 @@ mod tests {
 
         /// Another session with the same state folder.
         fn again(folder: TempDirGuard, programs: Programs) -> Self {
-            let mut scene = crate::tests::test_scene();
+            let mut scene = crate::test_fixtures::empty_scene();
             let video = serde_json::json!({
                 "image_id": 1, "path": "/m/a.mp4", "position": [0.0, 0.0, 0.0],
                 "media_type": "video", "status": "ready", "coordinate_labels": [null, null, null]
@@ -1200,25 +1205,13 @@ mod tests {
                 vec![serde_json::from_value(video).unwrap()];
             let file = folder.path().join(DECLINED_FILE_NAME);
             let machine = machine(System::Linux, &["arch"], &programs);
-            let mut app = App::new();
-            app.add_plugins((MinimalPlugins, ComponentsPlugin))
+            let mut app = crate::test_fixtures::scene_app_with(scene);
+            app.add_plugins(ComponentsPlugin)
                 .insert_resource(Components::new(machine, Some(file)))
-                .insert_resource(scene)
                 .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
                     Duration::from_millis(100),
                 ))
-                .init_resource::<PauseMenuState>()
-                .init_resource::<ControlPanelState>()
                 .init_resource::<SessionHudState>()
-                .init_resource::<ViewerNotices>()
-                .init_resource::<BillboardStats>()
-                .init_resource::<UiInputCapture>()
-                .init_resource::<ImageMorph>()
-                .init_resource::<ControlBindings>()
-                .init_resource::<ControlInputState>()
-                .init_resource::<TypingFocus>()
-                .init_resource::<ButtonInput<KeyCode>>()
-                .init_resource::<ButtonInput<MouseButton>>()
                 .init_non_send_resource::<ClipboardHandle>();
             // The key of the row the tests press.
             let install = ComponentsKey::Row(MEDIA_INDEX, ComponentAction::Install);
@@ -1272,10 +1265,15 @@ mod tests {
         /// Lets the running installer end.
         #[cfg(unix)]
         fn finish_install(&mut self) {
-            while self.state(MEDIA_INDEX).install.is_some() {
-                self.app.update();
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            crate::test_fixtures::advance_frames_until(
+                &mut self.app,
+                "component installer did not finish",
+                |app| {
+                    app.world().resource::<Components>().states[MEDIA_INDEX]
+                        .install
+                        .is_none()
+                },
+            );
         }
 
         fn is_open(&mut self) -> bool {
@@ -1422,7 +1420,9 @@ mod tests {
     #[test]
     fn a_command_that_changed_since_it_was_shown_is_shown_again() {
         let (mut viewer, uv, ran) = viewer_with_uv("");
-        viewer.get::<PauseMenuState>().open_components(false);
+        viewer
+            .get::<PauseMenuState>()
+            .open_page(PauseScreen::Components);
         viewer.wait(2.0);
         let moved = uv.with_file_name("moved").join("uv");
         let moved = moved.to_str().unwrap().to_owned();
@@ -1451,7 +1451,9 @@ mod tests {
                 find(program, beyond_path).filter(|path| path.exists())
             });
             viewer.get::<Components>().look();
-            viewer.get::<PauseMenuState>().open_components(false);
+            viewer
+                .get::<PauseMenuState>()
+                .open_page(PauseScreen::Components);
             viewer.wait(2.0);
             viewer.click_install();
             viewer.finish_install();
@@ -1519,7 +1521,9 @@ mod tests {
     fn only_a_component_a_plugin_misses_is_called_not_installed() {
         const MAY_RUN: &str = "If you run it from a folder of your own, nothing is needed here.";
         let mut viewer = Viewer::new(&["/bin/uv"]);
-        viewer.get::<PauseMenuState>().open_components(false);
+        viewer
+            .get::<PauseMenuState>()
+            .open_page(PauseScreen::Components);
         let row = viewer.row(MEDIA_INDEX);
         assert_eq!(
             (&*row.status, row.status_ink),
@@ -1551,7 +1555,9 @@ mod tests {
     #[test]
     fn text_from_the_server_is_cut_and_cleaned() {
         let mut viewer = Viewer::new(&["/bin/media-index"]);
-        viewer.get::<PauseMenuState>().open_components(false);
+        viewer
+            .get::<PauseMenuState>()
+            .open_page(PauseScreen::Components);
         let foreign = format!("a\u{202e}b\n\nPress this: {}", "c".repeat(9000));
         for answer in [Ok(Some(foreign.clone())), Err(foreign)] {
             let (send, saving) = bounded(1);
@@ -1567,7 +1573,9 @@ mod tests {
     fn a_plugin_on_another_computer_is_not_given_a_program_of_this_one() {
         let mut viewer = Viewer::new(&["/bin/uv"]);
         viewer.get::<ExplorerScene>().client = SpatialApiClient::new("http://192.0.2.10:8766");
-        viewer.get::<PauseMenuState>().open_components(false);
+        viewer
+            .get::<PauseMenuState>()
+            .open_page(PauseScreen::Components);
         let row = viewer.row(MEDIA_INDEX);
         assert_eq!(row.status, "Not available");
         let actions: Vec<_> = row.actions.iter().map(|(action, _)| *action).collect();

@@ -49,7 +49,7 @@ and [Pexels photographs](https://www.pexels.com/license/) on pushes to `main`.
 
 ## Requirements
 
-- Git and Rust 1.89. `rustup` reads [rust-toolchain.toml](rust-toolchain.toml)
+- Git and Rust 1.100. `rustup` reads [rust-toolchain.toml](rust-toolchain.toml)
   automatically. The launcher also needs **Python 3.12 or newer**.
 - A GPU and driver supported by Bevy. The viewer allows Vulkan, Metal and
   OpenGL by default. See [rendering notes](docs/design.md) for the DX12
@@ -66,7 +66,7 @@ and [Pexels photographs](https://www.pexels.com/license/) on pushes to `main`.
     libasound2-dev libgbm-dev libudev-dev libwayland-dev libxkbcommon-dev
   ```
 
-For video, put [FFmpeg](https://ffmpeg.org/) (`ffmpeg` and `ffprobe`) on
+For video, put [FFmpeg](https://ffmpeg.org/) 4.4 or newer (`ffmpeg` and `ffprobe`) on
 `PATH`, or let the viewer [install it](#optional-components). For web sources,
 [yt-dlp](https://github.com/yt-dlp/yt-dlp) handles video and browser cookies,
 [gallery-dl](https://github.com/mikf/gallery-dl)
@@ -116,14 +116,14 @@ python3 scripts/launch_viewer.py host --no-build
 
 ### Open a catalog
 
-1. On first launch the sources screen opens automatically. To return to it,
-   expand **Catalog** and choose **Sources**.
+1. On first launch the Sources page opens automatically. To return to it,
+   open the menu, or expand **Catalog**, and choose **Sources**.
 2. Choose **Add folder** for local media. For a quick offline test, select
    [`docs/screenshots`](docs/screenshots) to load the two images above.
    For a plugin source, pick a **Source type**, fill in its fields and
    choose **Add source**.
-3. Choose **Load selected sources**. You can **Stop loading** while a scan
-   runs or **Use current catalog** to return to the open scene.
+3. Choose **Load these sources**. You can **Stop loading** while a scan
+   runs or **Keep the open catalog** to return to the open scene.
 4. Under **Catalog → View → Layout**, try **Grid**, **Shapes** or
    **Dimensions**. Right-drag to look around, move with `W A S D`, and
    press `F` to fit the whole scene.
@@ -138,7 +138,7 @@ plugin fields, `Shift+Enter` inserts a line break and `Enter` commits the edit.
 FFmpeg and [media-index](#embedding-layouts) are optional. When a video or the
 Embeddings layout first needs one that is missing, the viewer asks whether to
 install it and shows the exact command. Nothing runs until you press
-**Install**. **Not now** is remembered. **Menu → Settings → Components** lists
+**Install**. **Not now** is remembered. **Menu → Components** lists
 both at any time and looks for them again. Once media-index is installed, a
 button there lets the Embeddings plugin start it.
 
@@ -166,7 +166,7 @@ time, media length or hierarchy.
 On Linux, the viewer can [install media-index](#optional-components) and set up
 the plugin. To do it yourself on Unix, install
 [media-index](https://github.com/poipoi300/media-index) and open
-**Pause → Plugins → Embeddings → Settings**. Enter `media-index`
+**Menu → Plugins → Embeddings → Settings**. Enter `media-index`
 in **Daemon command** to let the plugin start it. For an existing daemon,
 set **Socket path** or pass `--media-index-socket PATH` to the launcher.
 **Automatic indexing** defaults to **When idle**.
@@ -207,7 +207,7 @@ and search. Older daemons default to PCA and may lack support for mixes.
 ### URL catalogs
 
 For a sample catalog, choose **Catalog → Sources → Web URL → Animal demo**,
-then **Add source** and **Load selected sources**. Only an explicit load
+then **Add source** and **Load these sources**. Only an explicit load
 starts or resumes the download. The demo searches DuckDuckGo Images for
 35 different animals, with up to 35 results each and a target of 1,000
 distinct photos. It keeps small images unchanged and resizes larger ones
@@ -216,15 +216,15 @@ reuse the cached images. If DuckDuckGo asks for verification, complete
 it in the temporary Chrome or Edge window. The demo uses a fresh profile.
 
 To import a web page, choose **Catalog → Sources → Web URL → Web page**.
-If **Web URL** is missing, enable **URL Catalog** in **Pause → Plugins**.
+If **Web URL** is missing, enable **URL Catalog** in **Menu → Plugins**.
 Enter a page address in **URL**, press `Enter` or choose **Add source**,
-then **Load selected sources**. Each source keeps its own options.
+then **Load these sources**. Each source keeps its own options.
 
 **Browser cookies** starts at **Plugin default**, which uses
 [Zen](https://zen-browser.app/) until you change it. Choose **Signed out
 (no cookies)** to fetch a page anonymously, or select a browser to use
 its signed-in session. Set the default browser and the paths to yt-dlp
-and gallery-dl under **Pause → Plugins → URL Catalog → Settings**.
+and gallery-dl under **Menu → Plugins → URL Catalog → Settings**.
 
 - **Search depth** sets how many levels of same-site links to follow.
   Set it to 0 to read just the page itself.
@@ -249,7 +249,7 @@ Each preview uses the hover clip when available, otherwise the thumbnail.
 Media with a short side under 360 pixels goes under **· low resolution**.
 
 Right-click a web item to **Copy source address**, **Open source page** or
-**Download** a copy. **Pause → Settings → Downloads** lets you choose your
+**Download** a copy. **Menu → General → Downloads** lets you choose your
 Downloads folder, the catalog cache or a custom folder. Downloading a
 streamed video saves the full video at the catalog's quality and subsequent
 playback uses the copy.
@@ -260,12 +260,12 @@ and folds earlier pages into folders. Right-click empty space and choose
 
 ### Discover
 
-Choose **Catalog → Discover images…** or right-click empty space and choose
-**Discover images…**. If the command is missing, open a catalog with a
-crawler enabled, such as **URL Catalog** in **Pause → Plugins**.
+Choose **Catalog → Discover** or right-click empty space and choose
+**Discover**. If the command is missing, open a catalog with a
+crawler enabled, such as **URL Catalog** in **Menu → Plugins**.
 Use the drag bar to move the default **3D in-world** gallery. To pause
 the scene while you review, switch to **2D overlay** in
-**Pause → Settings → Behavior**.
+**Menu → General → Behavior**.
 
 1. In **Pools & Search**, enter a public URL in the **Add pool** form.
    Use `{query}` for search terms and `*` for page numbers, as in
@@ -298,7 +298,7 @@ search and review without a target.
 
 ## Controls
 
-Press `F1` or open **Pause → Controls** to search the bindings, see conflicts
+Press `F1` or open **Menu → Controls** to search the bindings, see conflicts
 and rebind actions. Each rebindable action has two slots that accept keys,
 mouse buttons, modifier combinations and double-taps. Held actions can also
 work as toggles. Changes are saved immediately.
@@ -310,11 +310,19 @@ Release the right button without dragging to open a menu or trigger the
 surface's secondary action. Fullscreen menus and the 2D Discover overlay
 pause camera look.
 
+**Camera**, at the top of the Controls page, sets how looking around works:
+*Level horizon* stops just short of straight up and down, *Free look* turns any
+way without a limit and can tilt the horizon, and *Free look, self-levelling*
+eases it back when you stop turning. Flying to a picture or a selection levels
+the horizon, except in *Free look*, which keeps the view turned as it is.
+
 | Default input | Action |
 |---|---|
 | `W` `A` `S` `D` | Fly forward, strafe left, fly backward, strafe right |
 | `Space` / `C` | Move up / down relative to the view |
 | `Shift` | Triple movement speed |
+| `Q` / `E` | With a free look camera, roll left / right |
+| `R` | With a free look camera, level the horizon |
 | Mouse wheel | Change base speed, or push and pull a selection while dragging |
 | Arrow keys | Jump to the nearest image along the axis closest to screen-right or screen-up |
 | Right `Shift` + up / down | Jump forward / backward through the scene |
@@ -324,29 +332,42 @@ pause camera look.
 | `Shift` + click or box | Add to the selection |
 | `Ctrl+A` | Select all visible images, closed folders and live windows |
 | `F` | Fit the selection to the screen, or everything with nothing selected. Double-tap always fits everything |
+| Double-click | Fly to a picture and fit it to the screen, as `F` does |
 | `Ctrl+Z` / `Ctrl+Shift+Z` or `Ctrl+Y` | Undo / redo an arrangement change |
 | `Delete` | Remove selected folders and live windows from the scene |
 | `K` / `J` / `L` | Play or pause / seek back 5 seconds / seek forward 5 seconds on the hovered video or selected videos |
 | Right `Ctrl` | Take keyboard focus back from a live window |
-| `Esc` | Leave a text field, clear the selection, open the pause menu or step back through menus |
+| `Esc` | Leave a text field, clear the selection, open or close the menu |
+| `Ctrl+F` | Open or close Search, with the cursor in its box |
+| `Ctrl+I` / `Ctrl+O` | Open or close Discover / the catalog's sources |
+| `Ctrl+B` / `Ctrl+G` | Open or close Billboards / Folders |
 | `H` | Hide or show panels, the axis gizmo and video controls |
 
-Right-click a billboard to see its dimensions, format and size, open the
-file, copy its path or add it to a new folder. A file that can't be opened has
-a **FAILED** card with the reason. Its menu has the full error, **Copy error**
-and **Try again**. The video menu also offers looping, speed, tracks, delays and
-**Save frame as PNG**. Right-click empty space to create a folder there,
-undo or redo.
+In the menus, `Tab` and `Shift`+`Tab` go through the controls and the arrow
+keys go to the nearest one. `Enter` or `Space` presses it. `←` and `→` move a
+slider, in finer steps with `Shift`, and `Home` and `End` take it to its ends.
+Typing filters an open list. Discover's own shortcuts use some of these keys:
+they work until you press `Tab`, and again after `Esc`.
+
+Right-click a billboard to see its dimensions, format and size, fit it to the
+view, open the file, copy its path or add it to a new folder. A file that
+can't be opened has a **FAILED** card with the reason. Its menu has the full
+error, **Copy error** and **Try again**. The video menu also offers looping,
+speed, tracks, delays and **Save frame as PNG**. Right-click empty space to
+create a folder there, undo or redo.
 
 ### Panels
 
-- **Catalog** contains **Sources**, **Discover images…** when available,
+- **Menu** (`Esc`) lists its pages at the side. **Scene** has Sources,
+  Discover, Windows and Scenery. **Setup** has General (graphics, font, sound,
+  downloads), Animations, Experimental, Components, Controls and Plugins. It
+  opens on the page you used last.
+- **Catalog** contains **Sources**, **Discover** when available,
   layout controls and stats. Use the depth slider to hide nearby items and
   see inside dense clusters.
 - **Billboards** shows texture counts and controls **Texture VRAM**, **Disk
   cache**, **Facing axis**, grid snapping, hover growth and coordinates.
-  **Texture sharpness** starts at 50%. Raise it for distant detail or lower
-  it if edges shimmer. At 0% the viewer uses unbiased mip sampling. In scored
+  Picture detail follows the display resolution automatically. In scored
   views, **Match highlighting** controls outlines and dimming. At 0% the
   ranking stays in effect with the highlighting off.
 - **Folders** shows folder counts and offers **Open all** and **Close all**.
@@ -354,13 +375,14 @@ undo or redo.
   cubes still take clicks and appear when selected or dragged over.
 - **Search** finds files and folders by name as you type. A scene folder is
   one match, fitted and selected without opening it. A folder on disk matches
-  the images in it. **Select shown** selects visible matches. **Next** or
-  `Enter` flies to the next match and **Previous** to the one before, opening
-  the folders they are in.
+  the images in it. Matches are outlined in the scene, and a closed folder for
+  those inside it. The match you are on has a heavier outline that shows
+  through whatever is in front of it. **Select shown** selects visible matches.
+  **Next** or `Enter` flies to the next match and **Previous** to the one
+  before, opening the folders they are in.
 - **Navigation** sets the base speed with a slider, which follows the mouse
   wheel. Use **Focus nearest image** or **Jump to next cluster** to get your
   bearings.
-- **Developer** includes the [catalog benchmark](docs/benchmarking.md).
 
 Click a face of the axis gizmo to snap the camera to that axis. Click the
 same face again to look from the opposite direction.
@@ -378,14 +400,14 @@ delete it, or override its tag visibility. Deleting a folder moves its
 contents up one level and leaves the files on disk.
 
 The viewer saves arrangements and the camera's position, direction and base
-speed per view. **Catalog → Sources → Reset layout (as first opened)**
-restores the initial arrangement and camera with all folders closed.
-**Undo** brings back your arrangement. To stop restoring the camera, turn off
-**Remember camera position per catalog** in **Pause → Settings → Session**.
+speed per view. **Catalog → Reset layout** restores the initial arrangement
+and camera with all folders closed. **Undo** brings back your arrangement.
+To stop restoring the camera, turn off
+**Remember camera position per catalog** in **Menu → General → Session**.
 
 ### Live windows
 
-Open **Pause → Windows** and choose **Pin ahead** to place a window in the
+Open **Menu → Windows** and choose **Pin ahead** to place a window in the
 scene or **Add to screen** to dock it. Drag the bar below a window to move it.
 Where input is supported, click inside to give the app the keyboard and tap
 right `Ctrl` to take it back. Removing a window leaves the application running.
@@ -400,9 +422,9 @@ on macOS and X11. See [platform support and setup](docs/live_windows.md#platform
 Hover over a video to reveal its controls. Drag the timeline to seek, click
 the speaker to mute, or hover over it to adjust the volume. The viewer
 remembers playback positions by default. To start videos from the beginning,
-turn off **Remember playback position** under **Pause → Settings → Session**.
+turn off **Remember playback position** under **Menu → General → Session**.
 
-**Pause → Animations** lets you disable transitions together or individually
+**Menu → Animations** lets you disable transitions together or individually
 and adjust their duration. Values above 1× slow them down. The switches cover
 hover growth, rearranging, folders opening and closing, camera flights and
 the video control strip following the visible part of a video.
@@ -413,16 +435,24 @@ The [three image tiers](docs/design.md#billboard-texture-tiers-and-sharpness)
 share the **Texture VRAM** budget. **Base** uses 128×128 tiles, **Mid** uses
 512×512 tiles and **Hero** uses the source resolution up to the texture
 limit. The viewer uses BC1 for Base and BC7 for Mid and Hero on supported
-GPUs, with an RGBA8 fallback. Only Base tiles use the disk tile cache.
+GPUs, with an RGBA8 fallback. Only Base tiles use the 512 MiB disk tile cache.
+An older saved limit of 128 MiB becomes 512 MiB and keeps the existing tiles.
 
-**Pause → Settings → Graphics** shows the active GPU and lighting mode.
+The Billboards panel shows live GPU use against the limit. Video, preview
+images, window captures, splats and upload buffers also consume this space.
+The next line shows view targets and additional driver costs including DLSS.
+The initial limit is half the available GPU budget when reported by Vulkan,
+or 6 GiB otherwise. Moving the slider saves your choice. Pass
+`--texture-budget-mib` to override it for one run.
+
+**Menu → General → Graphics** shows the active GPU and lighting mode.
 Adjust **Render scale**, **Raster shadow maps** and **Solari ray-traced
 lighting** here. Solari lights terrain in billboard mode and works with
 shadow maps off. Integrated GPUs use raster lighting.
 
 The default build includes Solari and [NVIDIA DLSS](DLSS.md). Both start
 off. On a supported RTX GPU with Vulkan, configure DLSS in
-**Pause → Experimental**. Enable **Whole-view HDR** to use DLSS with
+**Menu → Experimental**. Enable **Whole-view HDR** to use DLSS with
 billboards or to use Ray Reconstruction.
 
 The experimental **Gaussian splats** renderer requires GPU support for
@@ -430,12 +460,12 @@ The experimental **Gaussian splats** renderer requires GPU support for
 `cargo run --locked --release -p spatial_splat_encode -- --catalog PATH`
 to write a `.splat` file beside each local image. The encoder skips files
 that are already current. To try one image first, replace `--catalog PATH`
-with `--image FILE`. Switch renderers in **Pause → Experimental** or pass
+with `--image FILE`. Switch renderers in **Menu → Experimental** or pass
 `--renderer splats`.
 
 ### Scenery
 
-In **Pause → Scenery**, pick **Sunset** and try **Horizon** for a low view
+In **Menu → Scenery**, pick **Sunset** and try **Horizon** for a low view
 across the water. Right-click a picture to toss it, set it alight, douse it
 or send out a ripple. **Restore** puts pictures back in their original
 layout and clears the flames. **Return** takes the camera back.
@@ -446,7 +476,7 @@ gravity, Solari and Ray Reconstruction.
 
 ### Image Morph
 
-Enable **Image Morph** in **Pause → Plugins**. Choose an image or local video with
+Enable **Image Morph** in **Menu → Plugins**. Choose an image or local video with
 **Choose file…**, **Use selected**, or **Use as morph target** in an item's
 right-click menu. Pick **Whole image** or **Fill screen**, then press **Morph**.
 
@@ -502,10 +532,10 @@ To start in a spiral with **Shapes** enabled, pass
 | `--api-token-file PATH` | Read the launch token from a private file |
 | `--control ID=VALUE` | Set an initial server control. Repeat for multiple controls |
 | `--limit COUNT` | Limit projected points per page (default 10,000). Spatial Host pages larger catalogs around the camera |
-| `--texture-budget-mib MIB` | Set the billboard texture budget (default 6,144 MiB) |
+| `--texture-budget-mib MIB` | Override the saved or automatic texture budget for this run |
 | `--session-vram-budget-mib MIB` | Set an additional texture ceiling for streaming sessions |
 | `--tile-cache MODE` | Cache base tiles on disk (`on`, the default) or stream them in memory (`off`) |
-| `--tile-cache-mib MIB` | Set the disk cache size from 16 to 1,024 MiB (default 128 MiB, 0 disables it) |
+| `--tile-cache-mib MIB` | Set the disk cache size from 16 to 1,024 MiB (default 512 MiB, 0 disables it) |
 | `--image-concurrency COUNT` | Set the number of local decode workers (default 12) |
 | `--max-texture-side PX` | Cap texture dimensions (default 0 keeps source resolution up to the GPU limit) |
 | `--max-video-fps FPS` | Limit playback frame rate (default 60) |
@@ -514,7 +544,7 @@ To start in a spiral with **Shapes** enabled, pass
 | `--gravity VALUE` | Enable physics with gravity from −20 to 40 world units/s² |
 | `--solari` | Request ray-traced terrain lighting |
 | `--renderer KIND` | Choose `billboards` (default) or experimental `splats` |
-| `--camera X,Y,Z,YAW,PITCH` | Set the camera pose for each loaded view, with angles in degrees |
+| `--camera X,Y,Z,YAW,PITCH[,ROLL]` | Set the camera pose for each loaded view, with angles in degrees |
 | `--scenery-time SECONDS` | Freeze the scenery clock for repeatable captures |
 | `--screenshot PATH` | Capture the loaded scene and exit |
 | `--ui-gallery DIR` | Capture UI pages offline, without an API server |
@@ -544,7 +574,7 @@ and authentication settings.
 
 ## Plugins
 
-Manage plugins under **Pause → Plugins**. For the [bundled plugins](plugins),
+Manage plugins under **Menu → Plugins**. For the [bundled plugins](plugins),
 the launcher builds native binaries and uses the WebAssembly modules checked
 into the repository.
 
@@ -597,9 +627,30 @@ The [performance harness](tests/performance) compares synthetic catalogs
 against a baseline. The [SDK conformance suite](sdk/conformance) exercises
 the plugin protocol across languages.
 
+A still viewer updates at a quarter of the current monitor's refresh rate
+(at least 30 Hz, or 60 Hz if unknown). Input wakes it immediately. When adding
+animation, call `commands.trigger(crate::frame_pacing::Draw)` each update through
+the final easing step. The [frame scheduler](crates/spatial_viewer/src/frame_pacing.rs)
+keeps drawing at full speed for at least 300 ms and 16 more frames. Keep checks
+independent of catalog size. Signal from the system already doing the work.
+
 For live Rust development, see [the Recast workflow](AGENTS.md#live-rust-development).
 Only the viewer binary reloads live. Linked crates, the host and plugins
 need separate rebuilds.
+
+## Contributing
+
+Changes reach `main` through pull requests. [CI](.github/workflows/ci.yml) runs
+on GitHub's own machines and only tests what a change can affect, usually in a
+few minutes. Merge once it is green. A review is welcome, but nobody has to
+wait for one.
+
+`python3 scripts/check.py` runs the same Rust checks locally, plus Windows
+lints from Linux.
+
+`python3 scripts/drive.py` plays scripted scenes in a real viewer on an invisible
+desk and leaves pictures of what happened. See the
+[scene driver](docs/scene_driver.md).
 
 ## License
 

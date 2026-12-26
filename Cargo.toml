@@ -32,7 +32,7 @@ resolver = "2"
 [workspace.package]
 edition = "2021"
 license = "MIT"
-rust-version = "1.89"
+rust-version = "1.100"
 
 [workspace.dependencies]
 bevy_math = "0.18.1"
@@ -55,14 +55,26 @@ naga = { path = "vendor/naga" }
 opt-level = 1
 debug = "line-tables-only"
 
+# Keep workspace build scripts (such as `spatial_viewer/build.rs`) unoptimized
+# and without debuginfo. (Cargo gives `package."*"` precedence over
+# `build-override` for third-party proc-macros.)
+[profile.dev.build-override]
+opt-level = 0
+debug = false
+
+# Use `opt-level = 2` for dependencies so interactive debug runs stay fast
+# while sharing compiled artifacts across projects and between `dev` and `test`
+# profiles (avoiding building dependencies and proc-macros twice for clippy and
+# tests).
 [profile.dev.package."*"]
-opt-level = 3
+opt-level = 2
 debug = false
 
 # The solver is nothing but arithmetic: unoptimized, it takes over the machine
-# for seconds at a time, in debug builds and in tests.
+# for seconds at a time, in debug builds and in tests (including CI, where
+# `setup-rust-ci` overrides `profile.dev.package."*".opt-level = 0`).
 [profile.dev.package.spatial_morph]
-opt-level = 3
+opt-level = 2
 
 # A Wasm plugin gets 4 ms of CPU time per frame (`FRAME_EPOCH_MS`), and the
 # host's work of lowering values into the guest counts against it. Unoptimized,
@@ -72,24 +84,47 @@ opt-level = 3
 [profile.dev.package.spatial_viewer_sandbox]
 opt-level = 3
 
+# Keep `wasmtime` optimized on CI even when `setup-rust-ci` drops
+# `dev.package."*"` to `opt-level = 0`; locally this matches `dev.package."*"`.
 [profile.dev.package.wasmtime]
-opt-level = 3
+opt-level = 2
 
-# Hashing point keys into tokens no longer counts against the guest, but it
-# runs on the plugin thread for each new scene.
-[profile.dev.package.sha2]
-opt-level = 3
+# Small CPU-heavy workspace crates (image resampling, SVD, embedding grid
+# refinement) where unoptimized debug loops add 30-50s of test wall time on CI
+# while adding <2s to incremental rebuilds. Defined under `profile.dev` so
+# `dev`, `clippy`, and `test` compile them once with identical settings.
+[profile.dev.package.spatial_api]
+opt-level = 2
 
-# Optimizing every dependency for interactive use pushed the cold Windows
-# test build past 45 minutes. Keep the specific overrides above for tests
-# that depend on the solver and plugin frame budget, plus a small set of
-# CPU-bound image/text/layout/JIT crates whose unoptimized builds dominate
-# workspace test runtime.
+[profile.dev.package.spatial_pca]
+opt-level = 2
+
+[profile.dev.package.spatial-plugin-embeddings]
+opt-level = 2
+
+# `vendor/naga` is a local path dependency (incremental, never cached by
+# sccache) and only runs during one-time shader compilation; `headless_chrome`
+# is a large generated CDP crate used only for I/O-bound browser control in
+# `plugins/url-catalog`. Optimizing either at `opt-level = 2` adds ~2-4 min to
+# every fresh worktree build without helping viewer frame rate or tests.
+[profile.dev.package.naga]
+opt-level = 0
+
+[profile.dev.package.headless_chrome]
+opt-level = 0
+
+# Keep workspace crates unoptimized during tests for fast incremental edit-test
+# loops while inheriting `[profile.dev.package."*"]` (`opt-level = 2`) and the
+# five hot workspace overrides above so clippy, tests, and debug builds share
+# one compiled set of dependencies and proc-macros.
 [profile.test]
 opt-level = 0
 
-[profile.test.package."*"]
-opt-level = 0
+# CI overrides `profile.dev.package."*".opt-level = 0` in
+# `.github/actions/setup-rust-ci` so cold runners skip optimizing every
+# dependency. Keep `opt-level = 2` for the CPU-bound image/text/layout/JIT/hash
+# crates whose unoptimized builds dominate CI test runtime. Locally these match
+# `profile.dev.package."*"`, so `dev` and `test` share every dependency build.
 
 [profile.test.package.cranelift-codegen]
 opt-level = 2
@@ -200,19 +235,4 @@ opt-level = 2
 opt-level = 2
 
 [profile.test.package.blake3]
-opt-level = 2
-
-# Small CPU-heavy workspace crates (image resampling, color morphing, SVD,
-# embedding grid refinement) where unoptimized debug loops add 30-50s of test
-# wall time on CI while adding <2s to incremental rebuilds.
-[profile.test.package.spatial_api]
-opt-level = 2
-
-[profile.test.package.spatial_morph]
-opt-level = 2
-
-[profile.test.package.spatial_pca]
-opt-level = 2
-
-[profile.test.package.spatial-plugin-embeddings]
 opt-level = 2

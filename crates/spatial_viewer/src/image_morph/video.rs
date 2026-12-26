@@ -1,14 +1,7 @@
 //! A bounded queue of camera-relative fits. Keep the source frames until
 //! shown, so changing the projection or catalog costs no seek or lost frame.
 
-use std::{
-    collections::VecDeque,
-    io::{BufRead, BufReader, Read},
-    path::PathBuf,
-    process::Command,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{collections::VecDeque, path::PathBuf, sync::Arc};
 
 use bevy::prelude::*;
 use crossbeam_channel::{bounded, Receiver, Sender, TryRecvError};
@@ -16,14 +9,12 @@ use spatial_morph::{Framing, Target, VideoFit, View};
 
 use super::{
     run::{Item, Viewpoint},
-    thumbnails::{content_of, Thumbnails},
+    thumbnails::Thumbnails,
 };
 use crate::{
     audio_stream::{AudioClock, AudioClockSample, AudioPlaybackState},
-    ffmpeg_pipe::{spawn_ffmpeg_stream_with_stderr, FfmpegStream, StreamEnd, StreamItem},
-    media_decode::{
-        atlas_content_geometry, letterbox_filter, DecodedImage, MediaLocation, VideoStart,
-    },
+    ffmpeg_pipe::{FfmpegStream, StreamEnd, StreamItem},
+    media_decode::{MediaLocation, VideoStart},
     media_probe::{MediaInfo, MediaProbe},
     media_settings::VideoFileSettings,
     video_controls::{sound_choice, VideoControlsState},
@@ -51,53 +42,14 @@ struct Frame {
 
 type Frames = FfmpegStream<Frame>;
 
-/// The framecrc muxer writes one timing record for each raw frame. Consume
-/// the two pipes independently so neither fills while the other is read.
-fn timestamps(reader: impl Read, sender: Sender<f64>) -> String {
-    let mut time_base = None;
-    let mut reader = BufReader::new(reader);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        match reader.by_ref().take(4096).read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            _ => {}
-        }
-        if let Some(scale) = line.strip_prefix("#tb 0: ") {
-            time_base = scale
-                .trim()
-                .split_once('/')
-                .and_then(|(n, d)| Some(n.parse::<f64>().ok()? / d.parse::<f64>().ok()?));
-        } else if let Some(base) = time_base {
-            if let Some(pts) = line
-                .strip_prefix("0,")
-                .and_then(|line| line.split(',').nth(1)?.trim().parse::<f64>().ok())
-            {
-                if sender.send(pts * base).is_err() {
-                    break;
-                }
-            }
-        }
-    }
-    String::new()
-}
-
-/// Probe once while choosing a target, off the viewer thread. Old FFmpeg
-/// lacks fps_mode and recent releases have removed vsync.
-pub(super) fn passthrough_args() -> [&'static str; 2] {
-    static ARGS: std::sync::OnceLock<[&str; 2]> = std::sync::OnceLock::new();
-    *ARGS.get_or_init(|| {
-        let mut command = Command::new("ffmpeg");
-        command.args(["-fps_mode", "passthrough", "-version"]);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        if crate::ffmpeg_pipe::run_command_bounded(command, 0, deadline)
-            .is_ok_and(|output| output.status.success())
-        {
-            ["-fps_mode", "passthrough"]
-        } else {
-            ["-vsync", "0"]
-        }
-    })
+/// These are samples for the mosaic solver, never a displayed picture.
+/// Reduce them before the pipe, including every skipped frame after a seek.
+fn sample_filter(chroma: crate::video_frame::Chroma) -> String {
+    let input = crate::video_frame::input_chroma(chroma);
+    let ratio = format!("min(1,{SIDE}/max(iw,ih))");
+    format!(
+        "settb=1/1000000,scale=w='max(1,round(iw*{ratio}))':h='max(1,round(ih*{ratio}))':flags=lanczos+accurate_rnd+full_chroma_int{input},format=rgba,showinfo=checksum=0"
+    )
 }
 
 impl Clip {
@@ -118,6 +70,9 @@ impl Clip {
         max_fps: f32,
         audio: &AudioPlaybackState,
     ) -> Result<Playback, &'static str> {
+        if crate::video_frame::outdated_ffmpeg() {
+            return Err(crate::video_frame::VERSION_NOTICE);
+        }
         let mut audio = audio.independent_player();
         audio.activate_revision(CHANNEL, &self.path, 0);
         audio.follow_locations([(CHANNEL, self.location())]);
@@ -146,6 +101,12 @@ impl Clip {
         }
         args.extend(["-threads", "2"].map(std::ffi::OsString::from));
         args.extend(self.location().input_arguments());
+        let layout = crate::video_frame::Layout::new(
+            Default::default(),
+            SIDE,
+            self.size,
+            crate::video_frame::MAX_FRAME_BYTES,
+        );
         args.extend([
             std::ffi::OsString::from("-map"),
             "0:V:0".into(),
@@ -153,52 +114,33 @@ impl Clip {
             "-sn".into(),
             "-dn".into(),
             "-filter_threads".into(),
-            "1".into(),
+            crate::video_frame::RGBA_THREADS.into(),
             "-vf".into(),
-            letterbox_filter(SIDE).into(),
+            sample_filter(self.info.video.as_ref().and_then(|v| v.chroma)).into(),
             self.passthrough[0].into(),
             self.passthrough[1].into(),
-            "-enc_time_base".into(),
-            "1:1000000".into(),
-            "-c:v".into(),
-            "rawvideo".into(),
-            "-pix_fmt".into(),
-            "rgba".into(),
-            "-f".into(),
-            "tee".into(),
-            "[f=framecrc:flush_packets=1]pipe:2|[f=rawvideo:flush_packets=1]pipe:1".into(),
         ]);
-        let size = self.size;
+        args.extend(crate::video_frame::OUTPUT.map(std::ffi::OsString::from));
+        let size = crate::media_decode::video_extent(self.size, SIDE);
         let pixel_aspect = self.pixel_aspect;
-        let (times, timestamps_rx) = bounded(LOOKAHEAD + 1);
-        let frames = spawn_ffmpeg_stream_with_stderr(
-            "morph-video".into(),
-            args,
-            (SIDE * SIDE * 4) as usize,
-            1,
-            move |rgba| {
-                let seconds = timestamps_rx.recv_timeout(Duration::from_secs(1)).ok()? - origin;
-                let mut image = DecodedImage::video_letterboxed(SIDE, rgba);
-                let (crop, displayed) = atlas_content_geometry(&image, Some(size));
-                image.content = crop;
-                let (pixels, dimensions) = content_of(&image);
-                let aspect = if displayed == size {
-                    pixel_aspect
-                } else {
+        let frames =
+            crate::video_frame::spawn("morph-video".into(), args, layout, 1, move |frame, pts| {
+                let dimensions = frame.source;
+                let aspect = if dimensions == size.yx() && size.x != size.y {
                     pixel_aspect.recip()
+                } else {
+                    pixel_aspect
                 };
                 let target =
-                    Target::from_rgba(&pixels, dimensions.x as usize, dimensions.y as usize)
-                        .expect("fixed-size FFmpeg frame")
+                    Target::from_rgba(&frame.bytes, dimensions.x as usize, dimensions.y as usize)
+                        .expect("complete FFmpeg frame")
                         .with_pixel_aspect(aspect);
-                Some(Frame {
+                Frame {
                     target: Arc::new(target),
-                    seconds,
-                })
-            },
-            move |stderr| timestamps(stderr, times),
-        )
-        .map_err(|_| FAILED)?;
+                    seconds: pts as f64 / 1_000_000.0 - origin,
+                }
+            })
+            .map_err(|_| FAILED)?;
         Ok(frames)
     }
 }
@@ -364,12 +306,8 @@ impl Playback {
         }
     }
 
-    pub fn duration(&self) -> f32 {
-        self.controls
-            .clock(CHANNEL)
-            .unwrap()
-            .end_seconds()
-            .unwrap_or(1.0)
+    pub(crate) fn playing(&self) -> bool {
+        self.controls.clock_advancing(CHANNEL)
     }
 
     fn seek(&mut self, time: f32, generation: u64) -> Result<(), &'static str> {
@@ -631,7 +569,7 @@ impl Playback {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::{process::Command, time::Instant};
 
     use super::*;
     use crate::{
@@ -686,6 +624,35 @@ mod tests {
     }
 
     #[test]
+    fn morph_video_pipe_contains_only_solver_samples() {
+        if !crate::image_morph::tests::ffmpeg_available() {
+            return;
+        }
+        for (source, bytes) in [("3840x2160", 256 * 144 * 4), ("63x127", 63 * 127 * 4)] {
+            let output = Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color=s={source},format=rgba"),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    &sample_filter(None),
+                    "-f",
+                    "rawvideo",
+                    "pipe:1",
+                ])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{:?}", output.stderr);
+            assert_eq!(output.stdout.len(), bytes);
+        }
+    }
+
+    #[test]
     fn file_target_retains_source_timestamps_and_non_square_pixels() {
         if !crate::image_morph::tests::ffmpeg_available() {
             return;
@@ -707,7 +674,7 @@ mod tests {
             let StreamItem::Record(frame) = video
                 .frames
                 .records
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
                 .unwrap()
             else {
                 panic!("missing frame at {expected}");
@@ -716,7 +683,10 @@ mod tests {
             assert!((frame.target.aspect() - 16.0 / 9.0).abs() < 0.01);
         }
         assert!(matches!(
-            video.frames.records.recv_timeout(Duration::from_secs(10)),
+            video
+                .frames
+                .records
+                .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT),
             Ok(StreamItem::End(StreamEnd::Finished))
         ));
     }
@@ -756,8 +726,10 @@ mod tests {
                 panic!("expected a video");
             };
             let frames = clip.decode(0.0).unwrap();
-            let StreamItem::Record(frame) =
-                frames.records.recv_timeout(Duration::from_secs(5)).unwrap()
+            let StreamItem::Record(frame) = frames
+                .records
+                .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
+                .unwrap()
             else {
                 panic!("expected a picture");
             };
@@ -830,7 +802,7 @@ mod tests {
         };
         let mut play = step(0.02);
         assert!(output.by_ref().take(4096).all(|sample| sample == 0.0));
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + crate::test_fixtures::TEST_HANG_TIMEOUT;
         while video.number == 0 {
             tick(&mut video, play);
             assert!(Instant::now() < deadline);
@@ -925,7 +897,7 @@ mod tests {
             near: 0.1,
         };
         let run = Run::new(&scattered(8), 0, 1.0, view);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + crate::test_fixtures::TEST_HANG_TIMEOUT;
         for time in [2.5, 4.5] {
             video.controls.clock_mut(CHANNEL).seek_to(time);
             loop {
@@ -975,7 +947,7 @@ mod tests {
         };
         let run = Run::new(&scattered(8), 0, 1.0, view);
         let mut video = player(frames, Framing::Whole, Some(5.0), 60.0);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::test_fixtures::TEST_HANG_TIMEOUT;
         while video.positions().is_none() {
             video
                 .tick(step(0.25), view, (0, 0), &run.items, &Thumbnails::default())
@@ -1009,7 +981,7 @@ mod tests {
         let advance = |run: &mut Run, viewpoint, number| {
             while run.video.as_ref().unwrap().number < number {
                 run.play_frame(step(0.01), viewpoint, &colors).unwrap();
-                assert!(started.elapsed() < Duration::from_secs(5));
+                assert!(started.elapsed() < crate::test_fixtures::TEST_HANG_TIMEOUT);
                 std::thread::yield_now();
             }
         };
@@ -1031,13 +1003,6 @@ mod tests {
         run.go_home();
         assert!(run.video.is_none());
         assert!(send.send(StreamItem::End(StreamEnd::Finished)).is_err());
-    }
-
-    #[test]
-    fn timestamp_pipe_uses_presentation_time_and_the_stream_time_base() {
-        let (send, times) = bounded(3);
-        timestamps(&b"#tb 0: 1/10240\n0, 10, 0, 0, 123, 0x000\n0, 11, 1024, 0, 123, 0x000\n0, 12, 30720, 0, 123, 0x000\n"[..], send);
-        assert_eq!(times.iter().collect::<Vec<_>>(), [0.0, 0.1, 3.0]);
     }
 
     #[test]
@@ -1075,7 +1040,7 @@ mod tests {
                         &colors,
                     )
                     .unwrap();
-                assert!(started.elapsed() < Duration::from_secs(5));
+                assert!(started.elapsed() < crate::test_fixtures::TEST_HANG_TIMEOUT);
                 std::thread::yield_now();
             }
             assert_eq!(video.number, number);

@@ -24,22 +24,21 @@ use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-use bevy::window::PrimaryWindow;
 use spatial_viewer_sandbox::{
     BillboardMode, ColorRgba, CoordSpace, MarkerShape, ModuleKey, PluginEvent, PointerButton,
     PrimTransform, Scene3dSnapshot, ScenePrimitive, UiTone,
 };
 use spatial_viewer_ui::hud_style::HudTheme;
 use spatial_viewer_ui::{
-    plugin_hud_suspended, resolve_tone_color, sanitize_plugin_text, Action, ControlInput,
-    HudVisibility, PauseMenuState, PluginUiSurfaceStyle, PluginUiTone, RenderResolutionSettings,
-    UiInputCapture,
+    plugin_hud_suspended, resolve_tone_color, sanitize_plugin_text, HudVisibility, PauseMenuState,
+    PluginUiSurfaceStyle, PluginUiTone, UiInputCapture,
 };
 
-use crate::billboard_menu::WorldRightClick;
-use crate::image_loading::{BillboardLabelFont, MediaBillboard};
+use crate::image_loading::BillboardLabelFont;
 use crate::label_font::LabelFont;
-use crate::manual_spacing::{cursor_world_ray, nearest_billboard_hit};
+use crate::scene_pointer::{
+    PointerHit, PointerLayer, PointerOffers, PointerOwner, PointerTarget, Region, ScenePointer,
+};
 use crate::session_stream::cube_to_world;
 use crate::video_controls::ray_rect_hit;
 use crate::viewer_plugins::surface_texture::{PluginSurfaceKey, PluginSurfaceTextures};
@@ -273,22 +272,10 @@ struct InteractivePrimTarget {
 }
 
 #[derive(Clone, Debug)]
-struct PrimHit {
-    module_key: String,
-    prim_id: u32,
-    space: CoordSpace,
-    draggable: bool,
-    distance: f32,
-    world_hit: Vec3,
-}
-
-#[derive(Clone, Debug)]
 struct ActivePrimDrag {
     module_key: String,
     prim_id: u32,
     space: CoordSpace,
-    plane_normal: Vec3,
-    plane_point: Vec3,
     last_world_pos: Vec3,
 }
 
@@ -301,11 +288,29 @@ pub(crate) struct PluginScene3dState {
     batch_opaque_material: Option<Handle<StandardMaterial>>,
     batch_translucent_material: Option<Handle<StandardMaterial>>,
     label_cache: LabelTextureCache,
-    hovered: Option<PrimHit>,
     last_hovered_key: Option<(String, u32)>,
     active_drag: Option<ActivePrimDrag>,
     pending_events: Vec<(ModuleKey, PluginEvent)>,
     hidden_by_suspension: bool,
+}
+
+#[cfg(test)]
+impl PluginScene3dState {
+    /// One module's draggable sphere.
+    pub(crate) fn showing_sphere(module: &str, prim_id: u32, center: Vec3, radius: f32) -> Self {
+        let mut record = ModuleScene3dRecord::new(Scene3dSnapshot::empty(1));
+        record.dirty = false;
+        record.interactive.push(InteractivePrimTarget {
+            prim_id,
+            space: CoordSpace::World,
+            draggable: true,
+            shape: HitShape::Sphere { center, radius },
+        });
+        Self {
+            modules: BTreeMap::from([(module.to_owned(), record)]),
+            ..default()
+        }
+    }
 }
 
 impl PluginScene3dState {
@@ -359,13 +364,6 @@ impl PluginScene3dState {
             despawn_module_record(record, commands, meshes, materials);
         }
         self.label_cache.purge_module(module_key, images);
-        if self
-            .hovered
-            .as_ref()
-            .is_some_and(|hit| hit.module_key == module_key)
-        {
-            self.hovered = None;
-        }
         if self
             .last_hovered_key
             .as_ref()
@@ -469,7 +467,6 @@ pub(crate) fn sync_plugin_scene_3d(
             *entity_vis = vis;
         }
         if suspended {
-            state.hovered = None;
             state.active_drag = None;
         }
     }
@@ -1026,101 +1023,94 @@ pub(crate) fn orient_plugin_3d_billboards(
     }
 }
 
-/// PreUpdate 3D hit-test: claims [`UiInputCapture::pointer_over_plugin_surface`]
-/// when an interactive plugin 3D primitive sits closer than any catalog billboard.
-pub(crate) fn track_plugin_3d_pointer(
-    pause_menu: Option<Res<PauseMenuState>>,
-    hud: Option<Res<HudVisibility>>,
-    mut capture: Option<ResMut<UiInputCapture>>,
-    render_resolution: Option<Res<RenderResolutionSettings>>,
-    scene: Option<Res<ExplorerScene>>,
-    windows: Query<&Window, With<PrimaryWindow>>,
-    camera_query: Query<(&Camera, &GlobalTransform), With<FlyCamera>>,
-    billboards: Query<(&MediaBillboard, &GlobalTransform, &Visibility)>,
-    mut state: ResMut<PluginScene3dState>,
-) {
-    state.hovered = None;
-    let Some(capture) = capture.as_deref_mut() else {
-        return;
-    };
-    if plugin_hud_suspended(pause_menu.as_deref(), Some(capture), hud.as_deref()) {
-        return;
-    }
-    // Keep plugin pointer capture asserted for the full duration of an active 3D drag,
-    // even when the cursor slides off the original primitive or over another surface.
-    if state.active_drag.is_some() {
-        capture.pointer_over_plugin_surface = true;
-        return;
-    }
-    if capture.pointer_over_ui
-        || capture.pointer_over_live_window
-        || capture.pointer_over_plugin_surface
-    {
-        return;
-    }
-    if state.modules.is_empty() {
-        return;
-    }
-    let (Ok(window), Ok((camera, camera_global)), Some(res), Some(scene)) = (
-        windows.single(),
-        camera_query.single(),
-        render_resolution.as_deref(),
-        scene.as_deref(),
-    ) else {
-        return;
-    };
-    let Some((ray_origin, ray_dir)) = cursor_world_ray(window, camera, camera_global, res) else {
-        return;
-    };
-    let billboard_dist =
-        nearest_billboard_hit(ray_origin, ray_dir, scene.billboard_world_size, &billboards)
-            .map(|hit| hit.distance);
-
-    let mut best: Option<PrimHit> = None;
-    for (module_key, record) in &state.modules {
-        for target in &record.interactive {
-            let Some((distance, world_hit)) = ray_hit_target(ray_origin, ray_dir, &target.shape)
-            else {
-                continue;
-            };
-            if billboard_dist.is_some_and(|bd| distance >= bd) {
-                continue;
-            }
-            if best.as_ref().is_none_or(|b| distance < b.distance) {
-                best = Some(PrimHit {
-                    module_key: module_key.clone(),
-                    prim_id: target.prim_id,
-                    space: target.space,
-                    draggable: target.draggable,
-                    distance,
-                    world_hit,
-                });
-            }
-        }
-    }
-
-    if best.is_some() {
-        capture.pointer_over_plugin_surface = true;
-        state.hovered = best;
-    }
-}
-
-/// Converts routed [`ControlInput`] (`Action::Select`) and [`WorldRightClick`]
-/// interactions on 3D plugin primitives into [`PluginEvent`]s without reading raw
-/// device inputs.
-pub(crate) fn handle_plugin_3d_interactions(
-    input: ControlInput,
-    mut right_clicks: MessageReader<WorldRightClick>,
+/// Offers the nearest interactive primitive under the pointer.
+pub(crate) fn offer_plugin_primitives(
     pause_menu: Option<Res<PauseMenuState>>,
     capture: Option<Res<UiInputCapture>>,
     hud: Option<Res<HudVisibility>>,
-    render_resolution: Option<Res<RenderResolutionSettings>>,
+    state: Res<PluginScene3dState>,
+    mut offers: ResMut<PointerOffers>,
+) {
+    let suspended = plugin_hud_suspended(pause_menu.as_deref(), capture.as_deref(), hud.as_deref());
+    // Hidden since then, they are still not drawn the frame that ends.
+    if suspended || state.hidden_by_suspension {
+        return;
+    }
+    offers.keep_held(|held| match held {
+        PointerTarget::PluginPrimitive {
+            module_key,
+            prim_id,
+        } => (state.modules.get(module_key))
+            .is_some_and(|record| record.interactive.iter().any(|it| it.prim_id == *prim_id)),
+        _ => false,
+    });
+    let Some((ray_origin, ray_dir)) = offers.ray() else {
+        return;
+    };
+    let nearest = state
+        .modules
+        .iter()
+        .flat_map(|(module_key, record)| {
+            record
+                .interactive
+                .iter()
+                .map(move |target| (module_key, target))
+        })
+        .filter_map(|(module_key, target)| {
+            let (distance, point) = ray_hit_target(ray_origin, ray_dir, &target.shape)?;
+            Some((module_key, target.prim_id, distance, point))
+        })
+        .min_by(|left, right| left.2.total_cmp(&right.2));
+    if let Some((module_key, prim_id, distance, point)) = nearest {
+        offers.offer(
+            PointerLayer::Scene,
+            PointerHit {
+                target: PointerTarget::PluginPrimitive {
+                    module_key: module_key.clone(),
+                    prim_id,
+                },
+                region: Region::Content,
+                distance,
+                point,
+                local: Vec2::ZERO,
+            },
+        );
+    }
+}
+
+/// Tells the interface a primitive has the pointer, as it does for a plugin's
+/// panels.
+pub(crate) fn report_plugin_primitive_pointer(
+    pointer: Res<ScenePointer>,
+    capture: Option<ResMut<UiInputCapture>>,
+) {
+    if let (Some((..)), Some(mut capture)) = (primitive_under(pointer.owner()), capture) {
+        capture.pointer_over_plugin_surface = true;
+    }
+}
+
+/// The primitive that has the pointer, and where the pointer is on it.
+fn primitive_under(owner: &PointerOwner) -> Option<(&str, u32, Vec3)> {
+    let hit = owner.target()?;
+    match &hit.target {
+        PointerTarget::PluginPrimitive {
+            module_key,
+            prim_id,
+        } => Some((module_key, *prim_id, hit.point)),
+        _ => None,
+    }
+}
+
+/// Turns hovers, clicks and drags on 3D plugin primitives into
+/// [`PluginEvent`]s.
+pub(crate) fn handle_plugin_3d_interactions(
+    pointer: Res<ScenePointer>,
+    pause_menu: Option<Res<PauseMenuState>>,
+    capture: Option<Res<UiInputCapture>>,
+    hud: Option<Res<HudVisibility>>,
     scene: Res<ExplorerScene>,
-    windows: Query<&Window, With<PrimaryWindow>>,
-    camera_query: Query<(&Camera, &GlobalTransform), With<FlyCamera>>,
     mut state: ResMut<PluginScene3dState>,
 ) {
-    let has_right_click = right_clicks.read().count() > 0;
     if plugin_hud_suspended(pause_menu.as_deref(), capture.as_deref(), hud.as_deref()) {
         if let Some((prev_mod, prev_prim)) = state.last_hovered_key.take() {
             state.pending_events.push((
@@ -1145,10 +1135,12 @@ pub(crate) fn handle_plugin_3d_interactions(
         return;
     }
 
-    let current_key = state
-        .hovered
-        .as_ref()
-        .map(|hit| (hit.module_key.clone(), hit.prim_id));
+    // A primitive being dragged is not hovered.
+    let current_key = primitive_under(pointer.owner())
+        .filter(|(module_key, ..)| {
+            state.active_drag.is_none() && state.modules.contains_key(*module_key)
+        })
+        .map(|(module_key, prim_id, _)| (module_key.to_owned(), prim_id));
     if current_key != state.last_hovered_key {
         if let Some((prev_mod, prev_prim)) = state.last_hovered_key.take() {
             state.pending_events.push((
@@ -1173,25 +1165,11 @@ pub(crate) fn handle_plugin_3d_interactions(
 
     // Handle active drag updates / completion.
     if let Some(mut drag) = state.active_drag.take() {
-        let mut world_pos = drag.last_world_pos;
-        if let (Ok(window), Ok((camera, camera_global)), Some(res)) = (
-            windows.single(),
-            camera_query.single(),
-            render_resolution.as_deref(),
-        ) {
-            if let Some((ray_origin, ray_dir)) =
-                cursor_world_ray(window, camera, camera_global, res)
-            {
-                if let Some(hit) =
-                    ray_plane_hit(ray_origin, ray_dir, drag.plane_point, drag.plane_normal)
-                {
-                    world_pos = hit;
-                    drag.last_world_pos = hit;
-                }
-            }
+        if let Some((.., point)) = primitive_under(pointer.owner()) {
+            drag.last_world_pos = point;
         }
-        let pos = world_to_space(world_pos, drag.space, &scene);
-        if input.just_released(Action::Select) || !input.pressed(Action::Select) {
+        let pos = world_to_space(drag.last_world_pos, drag.space, &scene);
+        if !pointer.holds() {
             state.pending_events.push((
                 ModuleKey::from_qualified(drag.module_key),
                 PluginEvent::ScenePrimDrag {
@@ -1211,44 +1189,41 @@ pub(crate) fn handle_plugin_3d_interactions(
             ));
             state.active_drag = Some(drag);
         }
-        return;
     }
 
-    if let Some(hit) = state.hovered.clone() {
-        let pos = world_to_space(hit.world_hit, hit.space, &scene);
-        if input.just_pressed(Action::Select) {
-            state.pending_events.push((
-                ModuleKey::from_qualified(hit.module_key.clone()),
-                PluginEvent::ScenePrimClick {
-                    prim_id: hit.prim_id,
-                    button: PointerButton::Primary,
-                    pos,
-                },
-            ));
-            if hit.draggable {
-                let plane_normal = camera_query
-                    .single()
-                    .map(|(_, cam)| (cam.rotation() * Vec3::NEG_Z).normalize_or(Vec3::NEG_Z))
-                    .unwrap_or(Vec3::NEG_Z);
-                state.active_drag = Some(ActivePrimDrag {
-                    module_key: hit.module_key,
-                    prim_id: hit.prim_id,
-                    space: hit.space,
-                    plane_normal,
-                    plane_point: hit.world_hit,
-                    last_world_pos: hit.world_hit,
-                });
-            }
-        } else if has_right_click {
-            state.pending_events.push((
-                ModuleKey::from_qualified(hit.module_key),
-                PluginEvent::ScenePrimClick {
-                    prim_id: hit.prim_id,
-                    button: PointerButton::Secondary,
-                    pos,
-                },
-            ));
-        }
+    // Never both in one frame.
+    let clicked = [
+        (pointer.pressed(), PointerButton::Primary),
+        (pointer.right_clicked(), PointerButton::Secondary),
+    ]
+    .into_iter()
+    .find_map(|(owner, button)| Some((primitive_under(owner?)?, button)));
+    let Some(((module_key, prim_id, point), button)) = clicked else {
+        return;
+    };
+    let Some(target) = state
+        .modules
+        .get(module_key)
+        .and_then(|record| record.interactive.iter().find(|it| it.prim_id == prim_id))
+        .cloned()
+    else {
+        return;
+    };
+    state.pending_events.push((
+        ModuleKey::from_qualified(module_key.to_owned()),
+        PluginEvent::ScenePrimClick {
+            prim_id,
+            button,
+            pos: world_to_space(point, target.space, &scene),
+        },
+    ));
+    if button == PointerButton::Primary && target.draggable {
+        state.active_drag = Some(ActivePrimDrag {
+            module_key: module_key.to_owned(),
+            prim_id,
+            space: target.space,
+            last_world_pos: point,
+        });
     }
 }
 
@@ -1426,20 +1401,6 @@ fn ray_hit_target(ray_origin: Vec3, ray_dir: Vec3, shape: &HitShape) -> Option<(
             (tmin > 0.0).then(|| (tmin, ray_origin + ray_dir * tmin))
         }
     }
-}
-
-fn ray_plane_hit(
-    ray_origin: Vec3,
-    ray_dir: Vec3,
-    plane_point: Vec3,
-    plane_normal: Vec3,
-) -> Option<Vec3> {
-    let denom = ray_dir.dot(plane_normal);
-    if denom.abs() < 1e-6 {
-        return None;
-    }
-    let t = (plane_point - ray_origin).dot(plane_normal) / denom;
-    (t > 0.0 && t.is_finite()).then(|| ray_origin + ray_dir * t)
 }
 
 // ---------------------------------------------------------------------------
@@ -1860,47 +1821,22 @@ fn map_sandbox_tone(tone: UiTone) -> PluginUiTone {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spatial_api::{ProjectionPage, SpatialApiClient};
-    use spatial_geometry::Bounds3;
-    use spatial_viewer_ui::{update_plugin_surface_pointer_capture, PluginSurfacesPlugin};
-
-    use crate::folders::FolderScene;
+    use crate::scene_pointer::ScenePointerSystems;
+    use spatial_api::SpatialApiClient;
+    use spatial_viewer_ui::PluginSurfacesPlugin;
 
     fn test_scene() -> ExplorerScene {
-        ExplorerScene {
-            projection: ProjectionPage {
-                axis_labels: [None, None, None],
-                axis_pole_labels: None,
-                score_label: None,
-                cap_table: Vec::new(),
-                offset: 0,
-                limit: 100,
-                total: 0,
-                points: Vec::new(),
-            }
-            .into(),
-            bounds: Bounds3 {
-                minimum: Vec3::ZERO,
-                maximum: Vec3::ZERO,
-                center: Vec3::ZERO,
-                max_extent: 1.0,
-            },
-            image_points: Vec::new(),
-            client: SpatialApiClient::new("http://127.0.0.1:1"),
-            projection_limit: 100,
-            folders: FolderScene::default(),
-            folder_generation: 0,
-            catalog_generation: 0,
-            texture_budget_mib: 64,
-            image_concurrency: 1,
-            max_texture_side: 0,
-            billboard_world_size: 1.0,
-            camera_speed: 1.0,
-            navigation_reference_distance: 1.0,
-            initial_view_distance: 5.0,
-            axis_labels: ["X".to_owned(), "Y".to_owned(), "Z".to_owned()],
-            debug_probe_billboard: false,
-        }
+        crate::test_fixtures::scene_with(|scene| {
+            std::sync::Arc::make_mut(&mut scene.projection).limit = 100;
+            scene.client = SpatialApiClient::new("http://127.0.0.1:1");
+            scene.projection_limit = 100;
+            scene.texture_budget_mib = 64;
+            scene.billboard_world_size = 1.0;
+            scene.camera_speed = 1.0;
+            scene.navigation_reference_distance = 1.0;
+            scene.initial_view_distance = 5.0;
+            scene.axis_labels = ["X".to_owned(), "Y".to_owned(), "Z".to_owned()];
+        })
     }
 
     #[test]
@@ -1976,105 +1912,136 @@ mod tests {
     }
 
     #[test]
+    fn a_primitive_that_is_not_drawn_takes_no_pointer() {
+        for hidden in [false, true] {
+            let mut app = crate::test_fixtures::scene_app_with(test_scene());
+            let mut state = PluginScene3dState::showing_sphere("p/m", 7, Vec3::ZERO, 1.0);
+            state.hidden_by_suspension = hidden;
+            app.add_plugins(crate::scene_pointer::ScenePointerPlugin)
+                .insert_resource(state)
+                .add_systems(
+                    PreUpdate,
+                    offer_plugin_primitives.in_set(ScenePointerSystems::Offer),
+                );
+            let size = UVec2::new(800, 600);
+            let cursor = Some(size.as_vec2() * 0.5);
+            crate::test_fixtures::spawn_primary_window(app.world_mut(), size, cursor);
+            crate::test_fixtures::camera_at(Transform::from_xyz(0.0, 0.0, 5.0))
+                .with_viewport(size)
+                .spawn(app.world_mut());
+            app.update();
+            let pointer = app.world().resource::<ScenePointer>();
+            assert_eq!(primitive_under(pointer.owner()).is_some(), !hidden);
+        }
+    }
+
+    #[test]
     fn pointer_over_3d_primitive_and_active_drag_survive_pre_update_and_update() {
-        use bevy::camera::RenderTarget;
+        use bevy::input::mouse::MouseButtonInput;
+        use bevy::input::ButtonState;
 
-        let mut app = App::new();
-        app.add_plugins(MinimalPlugins)
-            .add_plugins(bevy::input::InputPlugin)
-            .add_plugins(PluginSurfacesPlugin)
-            .init_resource::<UiInputCapture>()
-            .init_resource::<RenderResolutionSettings>()
-            .init_resource::<PluginScene3dState>()
-            .insert_resource(test_scene())
-            .add_systems(
-                PreUpdate,
-                track_plugin_3d_pointer.after(update_plugin_surface_pointer_capture),
-            );
-
-        // Spawn primary window with cursor centered at (400, 300) and a FlyCamera looking -Z.
-        let mut window = Window {
-            resolution: (800u32, 600u32).into(),
-            ..default()
-        };
-        window.set_cursor_position(Some(Vec2::new(400.0, 300.0)));
-        let win_entity = app.world_mut().spawn((window, PrimaryWindow)).id();
-
-        let mut camera = Camera::default();
-        let proj = Projection::Perspective(PerspectiveProjection::default());
-        camera.computed.target_info = Some(bevy::camera::RenderTargetInfo {
-            physical_size: UVec2::new(800, 600),
-            scale_factor: 1.0,
-        });
-        camera.computed.clip_from_view = proj.get_clip_from_view();
-        app.world_mut().spawn((
-            camera,
-            RenderTarget::Window(bevy::window::WindowRef::Entity(win_entity)),
-            proj,
-            Transform::from_xyz(0.0, 0.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
-            GlobalTransform::from(
-                Transform::from_xyz(0.0, 0.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
+        let mut app = crate::test_fixtures::scene_app_with(test_scene());
+        app.add_plugins((
+            bevy::input::InputPlugin,
+            crate::scene_pointer::ScenePointerPlugin,
+            PluginSurfacesPlugin,
+        ))
+        .insert_resource(PluginScene3dState::showing_sphere(
+            "p/m",
+            7,
+            Vec3::ZERO,
+            1.0,
+        ))
+        .add_systems(
+            PreUpdate,
+            (
+                offer_plugin_primitives.in_set(ScenePointerSystems::Offer),
+                report_plugin_primitive_pointer.in_set(ScenePointerSystems::Deliver),
             ),
-            FlyCamera {
-                yaw: 0.0,
-                pitch: 0.0,
-                sensitivity: 0.002,
-                velocity: Vec3::ZERO,
-                velocity_response: 6.5,
-            },
-        ));
-
-        // Register an interactive 3D sphere centered at origin (directly under the cursor ray).
-        {
-            let mut state = app.world_mut().resource_mut::<PluginScene3dState>();
-            let mut rec = ModuleScene3dRecord::new(Scene3dSnapshot::empty(1));
-            rec.dirty = false;
-            rec.interactive.push(InteractivePrimTarget {
-                prim_id: 7,
-                space: CoordSpace::World,
-                draggable: true,
-                shape: HitShape::Sphere {
-                    center: Vec3::ZERO,
-                    radius: 1.0,
-                },
-            });
-            state.modules.insert("p/m".to_owned(), rec);
-        }
-
-        // Full Bevy frame: PreUpdate (update_plugin_surface_pointer_capture -> track_plugin_3d_pointer)
-        // followed by Update (handle_plugin_ui_interactions).
-        app.update();
-        assert!(
+        )
+        .add_systems(Update, handle_plugin_3d_interactions);
+        let window = crate::test_fixtures::spawn_primary_window(
+            app.world_mut(),
+            UVec2::new(800, 600),
+            Some(Vec2::new(400.0, 300.0)),
+        );
+        crate::test_fixtures::camera_at(Transform::from_xyz(0.0, 0.0, 5.0))
+            .with_viewport(UVec2::new(800, 600))
+            .spawn(app.world_mut());
+        let reported = |app: &App| {
             app.world()
                 .resource::<UiInputCapture>()
-                .pointer_over_plugin_surface,
-            "3D hover pointer capture set in PreUpdate must survive Update's handle_plugin_ui_interactions"
-        );
+                .pointer_over_plugin_surface
+        };
 
-        // Move cursor off the sphere, but activate an active 3D drag: capture must remain true!
-        {
-            let mut win = app.world_mut().entity_mut(win_entity);
-            win.get_mut::<Window>()
-                .unwrap()
-                .set_cursor_position(Some(Vec2::new(5.0, 5.0)));
-        }
-        {
-            let mut state = app.world_mut().resource_mut::<PluginScene3dState>();
-            state.active_drag = Some(ActivePrimDrag {
-                module_key: "p/m".to_owned(),
-                prim_id: 7,
-                space: CoordSpace::World,
-                plane_normal: Vec3::Z,
-                plane_point: Vec3::ZERO,
-                last_world_pos: Vec3::ZERO,
-            });
-        }
         app.update();
         assert!(
-            app.world()
-                .resource::<UiInputCapture>()
-                .pointer_over_plugin_surface,
-            "active 3D primitive drag must keep pointer_over_plugin_surface true across PreUpdate and Update"
+            reported(&app),
+            "what PreUpdate reports must survive Update's handle_plugin_ui_interactions"
         );
+
+        // Dragged, it keeps the pointer past its own shape.
+        let button = crate::test_fixtures::mouse_button(&app, spatial_viewer_ui::Action::Select);
+        app.world_mut()
+            .write_message(bevy::window::WindowEvent::from(MouseButtonInput {
+                button,
+                state: ButtonState::Pressed,
+                window,
+            }));
+        app.update();
+        crate::test_fixtures::set_primary_cursor(app.world_mut(), Some(Vec2::new(5.0, 5.0)));
+        for _ in 0..3 {
+            app.update();
+            assert!(reported(&app), "a dragged primitive has the pointer");
+        }
+        let mut state = app.world_mut().resource_mut::<PluginScene3dState>();
+        assert!(state.active_drag.is_some());
+
+        // A right-click meanwhile is told as well, and the drag goes on.
+        state.drain_events();
+        let button = crate::test_fixtures::mouse_button(&app, spatial_viewer_ui::Action::Look);
+        for state in [ButtonState::Pressed, ButtonState::Released] {
+            app.world_mut()
+                .write_message(bevy::window::WindowEvent::from(MouseButtonInput {
+                    button,
+                    state,
+                    window,
+                }));
+            app.update();
+        }
+        let mut state = app.world_mut().resource_mut::<PluginScene3dState>();
+        assert!(state.active_drag.is_some());
+        let events = state.drain_events();
+        let clicks = events.iter().filter(|(_, event)| {
+            matches!(
+                event,
+                PluginEvent::ScenePrimClick {
+                    prim_id: 7,
+                    button: PointerButton::Secondary,
+                    ..
+                }
+            )
+        });
+        assert_eq!(clicks.count(), 1);
+
+        // Its plugin takes it away, which ends the drag.
+        for record in state.modules.values_mut() {
+            record.interactive.clear();
+        }
+        let mut ends = Vec::new();
+        for _ in 0..3 {
+            app.update();
+            let mut state = app.world_mut().resource_mut::<PluginScene3dState>();
+            ends.extend(
+                state
+                    .drain_events()
+                    .into_iter()
+                    .filter_map(|(_, event)| match event {
+                        PluginEvent::ScenePrimDrag { is_final, .. } => Some(is_final),
+                        _ => None,
+                    }),
+            );
+        }
+        assert_eq!(ends, [true]);
     }
 }

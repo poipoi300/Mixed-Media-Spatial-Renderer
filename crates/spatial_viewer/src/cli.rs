@@ -5,7 +5,12 @@
 //! argument errors identical whether or not a render backend or the API is
 //! reachable.
 
+use std::f32::consts::FRAC_PI_2;
+
 use anyhow::{bail, Context, Result};
+use bevy::math::Quat;
+#[cfg(test)]
+use bevy::math::Vec3;
 use spatial_api::ControlValues;
 use spatial_viewer_ui::scenery::{Background, Preset, ScenerySettings};
 use spatial_viewer_ui::{
@@ -15,9 +20,9 @@ use spatial_viewer_ui::{
     MIN_TILE_CACHE_MIB, TONEMAPPING_NAMES,
 };
 
+use crate::camera_look::{LookAngles, MAX_CAMERA_PITCH};
 use crate::catalog_load::CameraPin;
 use crate::media_decode::DEFAULT_MAX_VIDEO_FPS;
-use crate::MAX_CAMERA_PITCH;
 
 #[derive(Debug, Clone)]
 enum SceneChoice {
@@ -58,6 +63,13 @@ pub struct ViewerArgs {
     /// Holds the scenery's animation (clouds, water, fire, petals) at this
     /// many seconds, from `--scenery-time`, so captures repeat.
     pub scenery_time: Option<f32>,
+    /// Where to write what each frame shows, from `--state-log`, for a
+    /// script that drives the viewer (see `state_log`).
+    pub state_log: Option<std::path::PathBuf>,
+    /// How far each frame moves the viewer's clock, from `--clock-step`,
+    /// however long it took to draw, so a scripted run repeats. Each frame
+    /// also waits for the pipelines it needs.
+    pub clock_step: Option<std::time::Duration>,
     /// Where every view places the camera, from `--camera`.
     pub camera: Option<CameraPin>,
     pub api: String,
@@ -73,10 +85,8 @@ pub struct ViewerArgs {
     /// reported once the panel arrives.
     pub controls: ControlValues,
     pub limit: usize,
-    /// VRAM ceiling in MiB for resident billboard textures. Replaces a count
-    /// cap: catalog images differ ~100x in size, so a count cannot bound the
-    /// memory that actually runs out.
-    pub texture_budget_mib: u32,
+    /// Override the saved or automatic texture budget in MiB for one launch.
+    pub texture_budget_mib: Option<u32>,
     /// Optional extra VRAM ceiling in MiB for session streams. When unset,
     /// session mode follows `texture_budget_mib` and the Billboards slider
     /// until the server requests a temporary shared-GPU yield.
@@ -88,7 +98,7 @@ pub struct ViewerArgs {
     /// `None` = remembered `media_settings.json` choice, default on).
     pub tile_cache_enabled: Option<bool>,
     /// Optional override for the Tier-0 tile disk cache cap in MiB (`None` =
-    /// remembered setting, default 128 MiB).
+    /// remembered setting, default 512 MiB).
     pub tile_cache_budget_mib: Option<u32>,
     /// Ceiling on video playback rate; a slower source plays at its native
     /// rate. Decoded frames are uncompressed, so memory and upload cost grow
@@ -105,7 +115,7 @@ pub struct ViewerArgs {
     /// `sheet.png`, `index.html`, `stamp.json`), then exit.
     pub ui_gallery: Option<std::path::PathBuf>,
     /// Initial image renderer (billboards by default; toggleable live from
-    /// Pause → Experimental).
+    /// Menu → Experimental).
     pub renderer: RendererKind,
     /// VRAM ceiling in MiB for the resident gaussian buffer when Gaussian
     /// splats are enabled.
@@ -188,13 +198,15 @@ impl ViewerArgs {
             gravity: None,
             solari: false,
             scenery_time: None,
+            state_log: None,
+            clock_step: None,
             camera: None,
             api: "http://127.0.0.1:8765".to_owned(),
             api_token_file: None,
             api_token: None,
             controls: ControlValues::new(),
             limit: 10_000,
-            texture_budget_mib: spatial_viewer_ui::DEFAULT_TEXTURE_BUDGET_MIB,
+            texture_budget_mib: None,
             session_vram_budget_mib: None,
             image_concurrency: 12,
             // Source resolution. Sizing every image down cost a visible
@@ -239,7 +251,7 @@ impl ViewerArgs {
                 "--control" => control_assignments.push(required_value(&flag, args.next())?),
                 "--limit" => parsed.limit = parse_value(&flag, args.next())?,
                 "--texture-budget-mib" => {
-                    parsed.texture_budget_mib = parse_value(&flag, args.next())?
+                    parsed.texture_budget_mib = Some(parse_value(&flag, args.next())?)
                 }
                 "--session-vram-budget-mib" => {
                     parsed.session_vram_budget_mib = Some(parse_value(&flag, args.next())?)
@@ -326,6 +338,20 @@ impl ViewerArgs {
                         bail!("--scenery-time must be at least 0 and under 3600 seconds");
                     }
                     parsed.scenery_time = Some(seconds);
+                }
+                "--state-log" => {
+                    parsed.state_log = Some(std::path::PathBuf::from(required_value(
+                        &flag,
+                        args.next(),
+                    )?));
+                }
+                "--clock-step" => {
+                    let millis: f64 = parse_value(&flag, args.next())?;
+                    // Longer steps jump over what animations show.
+                    if !(1.0..=100.0).contains(&millis) {
+                        bail!("--clock-step must be from 1 to 100 milliseconds");
+                    }
+                    parsed.clock_step = Some(std::time::Duration::from_secs_f64(millis / 1000.0));
                 }
                 "--camera" => {
                     parsed.camera = Some(parse_camera(&required_value(&flag, args.next())?)?)
@@ -506,36 +532,46 @@ fn read_token_file(path: &std::path::Path, source: &str) -> Result<String> {
 }
 
 /// A pose as `--camera` takes it: the position relative to the layout
-/// origin, then yaw and pitch in degrees.
-pub(crate) fn camera_argument(position: [f32; 3], yaw: f32, pitch: f32) -> String {
+/// origin, then yaw and pitch in degrees, and roll when there is any.
+pub(crate) fn camera_argument(position: [f32; 3], rotation: Quat) -> String {
     let [x, y, z] = position;
-    format!("{x},{y},{z},{},{}", yaw.to_degrees(), pitch.to_degrees())
+    let LookAngles { yaw, pitch, roll } = LookAngles::of(rotation);
+    let (yaw, pitch) = (yaw.to_degrees(), pitch.to_degrees());
+    // Without a roll, `--camera` stops at the pitch limit.
+    if roll == 0.0 && pitch.abs() <= MAX_CAMERA_PITCH.to_degrees() {
+        format!("{x},{y},{z},{yaw},{pitch}")
+    } else {
+        format!("{x},{y},{z},{yaw},{pitch},{}", roll.to_degrees())
+    }
 }
 
-/// `X,Y,Z,YAW,PITCH`: a position relative to the layout origin and look
-/// angles in degrees.
+/// `X,Y,Z,YAW,PITCH[,ROLL]`: a position relative to the layout origin and
+/// look angles in degrees. Without a roll, the pitch stops where a level
+/// camera's look-drag does.
 fn parse_camera(raw: &str) -> Result<CameraPin> {
-    let usage = "--camera takes X,Y,Z,YAW,PITCH: a position and two angles in degrees";
+    let usage = "--camera takes X,Y,Z,YAW,PITCH[,ROLL]: a position and angles in degrees";
     let values = raw
         .split(',')
         .map(|part| part.trim().parse::<f32>())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| anyhow::anyhow!("{usage}: {error} in '{raw}'"))?;
-    let [x, y, z, yaw, pitch] = values[..] else {
-        bail!("{usage}; got {} values in '{raw}'", values.len());
+    let (x, y, z, yaw, pitch, roll, limit) = match values[..] {
+        [x, y, z, yaw, pitch] => (x, y, z, yaw, pitch, 0.0, MAX_CAMERA_PITCH),
+        // Past straight up the view would be upside down.
+        [x, y, z, yaw, pitch, roll] => (x, y, z, yaw, pitch, roll, FRAC_PI_2),
+        _ => bail!("{usage}; got {} values in '{raw}'", values.len()),
     };
     if !values.iter().all(|value| value.is_finite()) {
         bail!("{usage}; '{raw}' is not finite");
     }
-    // Clamped like a look-drag, so a logged pose at the limit replays even
-    // when its degrees round past it.
-    let pitch = pitch
-        .to_radians()
-        .clamp(-MAX_CAMERA_PITCH, MAX_CAMERA_PITCH);
+    let angles = LookAngles {
+        yaw: yaw.to_radians(),
+        pitch: pitch.to_radians().clamp(-limit, limit),
+        roll: roll.to_radians(),
+    };
     Ok(CameraPin {
         position: [x, y, z],
-        yaw: yaw.to_radians(),
-        pitch,
+        rotation: angles.rotation(),
     })
 }
 
@@ -573,13 +609,13 @@ OPTIONS:
                           exist is up to the API; open the View pill to see them
     --limit <COUNT>       Maximum projected points to load [default: 10000]
     --texture-budget-mib <MIB>
-                          VRAM ceiling for resident billboard textures [default: 6144].
+                          Texture ceiling [default: saved or half available VRAM].
                           Adjustable at runtime from the Billboards panel
     --tile-cache <on|off> Enable or disable the bounded single-file BC1+zstd base tile
                           disk cache [default: on; off uses RAM-only streaming]
     --tile-cache-mib <MIB>
                           Size cap for the single-file base tile disk cache in MiB
-                          [default: 128; 0 disables disk caching, range 16..=1024]
+                          [default: 512; 0 disables disk caching, range 16..=1024]
     --session-vram-budget-mib <MIB>
                           Optional extra texture VRAM ceiling for session streams;
                           unset follows --texture-budget-mib and the Billboards slider
@@ -603,28 +639,39 @@ OPTIONS:
     --ui-gallery <DIR>    Capture every UI page/panel offline into DIR (no API
                           required) and write sheet.png, index.html, and stamp.json
 
-SCENERY OPTIONS (also available in Pause -> Scenery):
+SCENERY OPTIONS (also available in Menu -> Scenery):
     --scenery <SCENE>     off, sky, lagoon, sunset, alpine, midnight, or blood-moon
     --background-image <PATH>  Fill the background with a stationary image
     --panorama <PATH>     Wrap an equirectangular image around the camera
     --gravity <VALUE>     Enable physics, -20 to 40 world units/s² (positive falls)
 
-GRAPHICS OPTIONS (also available in Pause -> Settings -> Graphics):
+GRAPHICS OPTIONS (also available in Menu -> General -> Graphics):
     --solari              Request ray-traced terrain (integrated GPUs use raster)
 
 CAPTURE OPTIONS (for repeatable screenshots):
-    --camera <X,Y,Z,YAW,PITCH>
+    --camera <X,Y,Z,YAW,PITCH[,ROLL]>
                           Place the camera here whenever a view finishes loading,
                           instead of where it was left; flying during the load
                           cancels it for that view. X,Y,Z are relative to the layout
-                          origin; YAW and PITCH are degrees, PITCH clamped to the fly
-                          camera's ±84.8. With Remember camera on, the log
-                          shows where the camera comes to rest in this form
+                          origin and the angles are degrees. Without ROLL, PITCH
+                          is clamped to ±84.8, where a level camera stops; with
+                          it, to ±90, straight up or down. ROLL tilts the view
+                          counterclockwise, which a level horizon levels again.
+                          With Remember camera on, the log shows where the camera
+                          comes to rest in this form
     --scenery-time <SECONDS>
                           Hold clouds, water, fire and petals at this moment (at
                           least 0, under 3600) instead of animating them
+    --state-log <FILE>    Write what every frame shows (camera, pointer, open
+                          panels, corners on screen) to FILE as JSON lines, for
+                          a script that drives the viewer
+    --clock-step <MILLISECONDS>
+                          Move the viewer's clock this far each frame (1 to
+                          100), however long the frame took, and wait for the
+                          graphics pipelines it needs, so a scripted run
+                          repeats
 
-EXPERIMENTAL OPTIONS (also toggleable live from Pause -> Experimental):
+EXPERIMENTAL OPTIONS (also toggleable live from Menu -> Experimental):
     --renderer <KIND>     billboards (default) or splats. `splats` renders from
                           precomputed .splat sidecars with stochastic gaussian point
                           splatting; run splat_encode over the catalog first
@@ -706,12 +753,13 @@ mod tests {
         let args = parse(&["--camera", "1, -2, 3.5,90,-30"]).unwrap();
         let pin = args.camera.unwrap();
         assert_eq!(pin.position, [1.0, -2.0, 3.5]);
-        assert!((pin.yaw - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
-        assert!((pin.pitch + std::f32::consts::FRAC_PI_6).abs() < 1e-6);
+        let angles = LookAngles::of(pin.rotation);
+        assert!((angles.yaw - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        assert!((angles.pitch + std::f32::consts::FRAC_PI_6).abs() < 1e-5);
         assert_eq!(parse(&[]).unwrap().camera, None);
         for bad in [
             "1,2,3,4",
-            "1,2,3,4,5,6",
+            "1,2,3,4,5,6,7",
             "1,2,x,4,5",
             "1,2,inf,4,5",
             "1,2,3,nan,5",
@@ -722,20 +770,34 @@ mod tests {
         assert!(parse(&["--camera"]).is_err());
         for (degrees, radians) in [(90.0, MAX_CAMERA_PITCH), (-84.8, -MAX_CAMERA_PITCH)] {
             let pin = parse_camera(&format!("0,0,0,0,{degrees}")).unwrap();
-            assert_eq!(pin.pitch, radians);
+            assert!((LookAngles::of(pin.rotation).pitch - radians).abs() < 1e-5);
         }
+        let straight_up = parse_camera("0,0,0,0,120,0").unwrap();
+        assert!((straight_up.rotation * Vec3::NEG_Z).distance(Vec3::Y) < 1e-5);
     }
 
     #[test]
     fn a_logged_pose_is_a_camera_argument_for_the_same_pose() {
-        for (position, yaw, pitch) in [
-            ([21.184984, -9.533243, 0.1], 1.2, -0.4),
-            ([0.0, 1.0, 2.0], -3.0, MAX_CAMERA_PITCH),
+        let position = [21.184984, -9.533243, 0.1];
+        let angles = |yaw, pitch, roll| LookAngles { yaw, pitch, roll }.rotation();
+        for (rotation, values) in [
+            (angles(1.2, -0.4, 0.0), 5),
+            (angles(-3.0, 1.47, 0.0), 5),
+            // Past the limit of a pose without roll.
+            (angles(-3.0, 1.52, 0.0), 6),
+            (angles(0.4, -FRAC_PI_2, 0.0), 6),
+            (angles(-3.0, 1.55, -2.0), 6),
+            (
+                Quat::from_xyzw(0.18574499, -0.682276, 0.6822756, 0.18573748).normalize(),
+                6,
+            ),
         ] {
-            let pin = parse_camera(&camera_argument(position, yaw, pitch)).unwrap();
+            let argument = camera_argument(position, rotation);
+            assert_eq!(argument.split(',').count(), values, "{argument}");
+            let pin = parse_camera(&argument).unwrap();
             assert_eq!(pin.position, position);
-            assert!((pin.yaw - yaw).abs() < 1e-6);
-            assert!((pin.pitch - pitch).abs() < 1e-6);
+            let off = crate::camera_look::angle_between(pin.rotation, rotation);
+            assert!(off < 2e-5, "{argument} is off by {off}");
         }
     }
 
@@ -756,10 +818,27 @@ mod tests {
     }
 
     #[test]
+    fn state_log_and_clock_step_are_off_unless_asked_for() {
+        let defaults = parse(&[]).unwrap();
+        assert!(defaults.state_log.is_none() && defaults.clock_step.is_none());
+
+        let scripted = parse(&["--state-log", "state.jsonl", "--clock-step", "16"]).unwrap();
+        assert_eq!(scripted.state_log, Some("state.jsonl".into()));
+        assert_eq!(
+            scripted.clock_step,
+            Some(std::time::Duration::from_millis(16))
+        );
+        for bad in ["0", "-1", "nan", "101", "fast"] {
+            assert!(parse(&["--clock-step", bad]).is_err(), "{bad}");
+        }
+        assert!(parse(&["--state-log"]).is_err());
+    }
+
+    #[test]
     fn session_ceiling_is_independent_of_the_slider() {
         let defaults = parse(&[]).unwrap();
         assert_eq!(defaults.session_vram_budget_mib, None);
-        assert_eq!(defaults.texture_budget_mib, 6144);
+        assert_eq!(defaults.texture_budget_mib, None);
         assert_eq!(defaults.renderer, RendererKind::Billboards);
         assert_eq!(defaults.dlss, DlssQuality::Off);
         assert_eq!(defaults.dlss_feature, DlssFeature::SuperResolution);
@@ -772,7 +851,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(custom.session_vram_budget_mib, Some(0));
-        assert_eq!(custom.texture_budget_mib, 1024);
+        assert_eq!(custom.texture_budget_mib, Some(1024));
         let capped = parse(&["--session-vram-budget-mib", "512"]).unwrap();
         assert_eq!(capped.session_vram_budget_mib, Some(512));
     }

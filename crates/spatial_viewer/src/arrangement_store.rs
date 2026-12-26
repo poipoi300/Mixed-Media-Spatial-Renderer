@@ -13,12 +13,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bevy::prelude::*;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use spatial_api::{
     ControlValue, ControlValues, PluginPreviewResponse, ProjectionPage, UrlCatalog, ViewKeyInput,
 };
 use spatial_viewer_ui::{FolderControls, FolderDisplay, NavigationSettings, ViewSettings};
 
+use crate::camera_look::LookAngles;
 use crate::catalog_load::{CatalogLoadTask, InitialPlayerPlacement, PlacedCamera};
 use crate::catalog_session::user_state_directory;
 use crate::folders::{ArrangedContents, FolderKey, ManualArrangement, ManualPlacement};
@@ -143,6 +144,7 @@ struct StoreFile {
     /// By view key; see [`ArrangementStore::view_key`].
     views: BTreeMap<String, SavedArrangement>,
     /// Where the camera was left in each view, by view key.
+    #[serde(deserialize_with = "usable_cameras")]
     cameras: BTreeMap<String, SavedCamera>,
     /// How each view that was opened without an entry of its own got its
     /// arrangement from an older key. Kept so the lookup runs once.
@@ -196,14 +198,69 @@ impl StoreFile {
 }
 
 /// Where the camera was left in one view: its position relative to the
-/// layout's origin (where a load starts), where it looked, and how fast it
-/// flew.
+/// layout's origin (where a load starts), the angles it looked along, and
+/// how fast it flew.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub(crate) struct SavedCamera {
     pub position: [f32; 3],
     pub yaw: f32,
     pub pitch: f32,
+    /// The tilt of the horizon, left out while level.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub roll: f32,
     pub base_speed: f32,
+}
+
+/// The saved cameras a view can be placed at. One that cannot be read, or
+/// holds a number too large, is left out rather than losing the whole file.
+fn usable_cameras<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, SavedCamera>, D::Error> {
+    let cameras = BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
+    Ok(cameras
+        .into_iter()
+        .filter_map(|(view, camera)| {
+            let camera: SavedCamera = serde_json::from_value(camera).ok()?;
+            camera.is_finite().then_some((view, camera))
+        })
+        .collect())
+}
+
+fn is_zero(value: &f32) -> bool {
+    *value == 0.0
+}
+
+impl SavedCamera {
+    pub(crate) fn new(position: Vec3, rotation: Quat, base_speed: f32) -> Self {
+        let LookAngles { yaw, pitch, roll } = LookAngles::of(rotation);
+        Self {
+            position: position.to_array(),
+            yaw,
+            pitch,
+            roll,
+            base_speed,
+        }
+    }
+
+    fn is_finite(&self) -> bool {
+        let Self {
+            position: [x, y, z],
+            yaw,
+            pitch,
+            roll,
+            base_speed,
+        } = *self;
+        [x, y, z, yaw, pitch, roll, base_speed]
+            .iter()
+            .all(|value| value.is_finite())
+    }
+
+    pub(crate) fn rotation(&self) -> Quat {
+        let Self {
+            yaw, pitch, roll, ..
+        } = *self;
+        LookAngles { yaw, pitch, roll }.rotation()
+    }
 }
 
 #[cfg(test)]
@@ -1184,7 +1241,7 @@ impl ArrangementStore {
         if let Some(camera) = self.unlogged_camera.take() {
             info!(
                 "The camera rests at --camera {}",
-                crate::cli::camera_argument(camera.position, camera.yaw, camera.pitch)
+                crate::cli::camera_argument(camera.position, camera.rotation())
             );
         }
         let Some(file) = self.file.clone() else {
@@ -1212,11 +1269,11 @@ pub(crate) fn remember_camera_pose(
     mut placement: ResMut<InitialPlayerPlacement>,
     scene: Res<ExplorerScene>,
     navigation: Res<NavigationSettings>,
-    camera: Query<(&Transform, &FlyCamera)>,
+    camera: Query<&Transform, With<FlyCamera>>,
     mut store: ResMut<ArrangementStore>,
     mut last_frame: Local<Option<SavedCamera>>,
 ) {
-    let Ok((transform, camera)) = camera.single() else {
+    let Ok(transform) = camera.single() else {
         return;
     };
     if !view_settings.remember_camera || !placement.settled() || scene.projection.points.is_empty()
@@ -1226,8 +1283,7 @@ pub(crate) fn remember_camera_pose(
     }
     let current = PlacedCamera {
         translation: transform.translation,
-        yaw: camera.yaw,
-        pitch: camera.pitch,
+        rotation: transform.rotation,
         base_speed: navigation.base_speed,
     };
     if placement.placed == Some(current) {
@@ -1235,12 +1291,11 @@ pub(crate) fn remember_camera_pose(
         return;
     }
     placement.placed = None;
-    let pose = SavedCamera {
-        position: (transform.translation - scene.folders.origin).to_array(),
-        yaw: camera.yaw,
-        pitch: camera.pitch,
-        base_speed: navigation.base_speed,
-    };
+    let pose = SavedCamera::new(
+        transform.translation - scene.folders.origin,
+        transform.rotation,
+        navigation.base_speed,
+    );
     if *last_frame == Some(pose) {
         store.remember_camera(pose);
     }
@@ -1310,6 +1365,7 @@ mod tests {
             position: [x, 0.0, 0.0],
             yaw: 0.0,
             pitch: 0.0,
+            roll: 0.0,
             base_speed: 1.0,
         }
     }
@@ -1516,6 +1572,7 @@ mod tests {
             position: [1.0, 2.0, -3.0],
             yaw: 0.5,
             pitch: -0.25,
+            roll: 0.0,
             base_speed: 4.0,
         };
         let file = StoreFile::new(
@@ -1534,6 +1591,40 @@ mod tests {
         // A file from before the settings existed shows everything.
         let older: StoreFile = serde_json::from_str(r#"{"views": {}}"#).expect("decodes");
         assert_eq!(older.display(), FolderDisplay::default());
+    }
+
+    #[test]
+    fn an_unusable_saved_camera_is_dropped_and_the_rest_kept() {
+        let camera = |yaw: &str, x: &str| {
+            format!(r#"{{"position":[{x},0,0],"yaw":{yaw},"pitch":0,"base_speed":1}}"#)
+        };
+        let text = format!(
+            r#"{{"show_folder_tags":false,"views":{{"view":{{}}}},"cameras":{{"good":{},"turned":{},"placed":{},"null":{}}}}}"#,
+            camera("0.5", "2"),
+            camera("1e39", "2"),
+            camera("0.5", "-1e39"),
+            camera("null", "2"),
+        );
+        let read: StoreFile = serde_json::from_str(&text).expect("decodes");
+        assert_eq!(read.cameras.keys().collect::<Vec<_>>(), ["good"]);
+        assert_eq!(read.cameras["good"].yaw, 0.5);
+        assert!(read.views.contains_key("view"));
+        assert!(!read.show_folder_tags);
+    }
+
+    #[test]
+    fn a_saved_camera_reads_back_to_the_same_view_near_the_poles() {
+        for rotation in [
+            Quat::from_xyzw(0.18574499, -0.682276, 0.6822756, 0.18573748).normalize(),
+            Quat::from_rotation_y(0.4) * Quat::from_rotation_x(1.57) * Quat::from_rotation_z(2.0),
+            Quat::from_rotation_y(0.4) * Quat::from_rotation_x(1e-4 - std::f32::consts::FRAC_PI_2),
+        ] {
+            let saved = SavedCamera::new(Vec3::ZERO, rotation, 1.0);
+            let text = serde_json::to_string(&saved).expect("encodes");
+            let read: SavedCamera = serde_json::from_str(&text).expect("decodes");
+            let off = crate::camera_look::angle_between(read.rotation(), rotation);
+            assert!(off < 2e-5, "{text} is off by {off}");
+        }
     }
 
     #[test]

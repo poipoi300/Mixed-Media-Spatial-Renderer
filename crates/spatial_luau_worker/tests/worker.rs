@@ -27,7 +27,7 @@ impl Session {
         stream.set_nodelay(true).unwrap();
         peer.set_nodelay(true).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(4)))
+            .set_read_timeout(Some(spatial_test_support::HANG_LIMIT))
             .unwrap();
         let reader = peer.try_clone().unwrap();
         let worker = thread::spawn(move || run_lua_worker_over_streams(config, reader, peer));
@@ -628,7 +628,7 @@ fn standalone_authenticates_before_waiting_for_hello() {
         .spawn()
         .unwrap();
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    let deadline = std::time::Instant::now() + spatial_test_support::HANG_LIMIT;
     let mut stream = loop {
         match listener.accept() {
             Ok((stream, _)) => break stream,
@@ -650,7 +650,7 @@ fn standalone_authenticates_before_waiting_for_hello() {
     };
     stream.set_nonblocking(false).unwrap();
     stream
-        .set_read_timeout(Some(Duration::from_secs(4)))
+        .set_read_timeout(Some(spatial_test_support::HANG_LIMIT))
         .unwrap();
     let auth = receive(&mut stream);
     assert_eq!(

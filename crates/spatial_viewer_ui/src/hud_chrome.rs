@@ -7,18 +7,20 @@ use bevy::ui::{
 use bevy::window::PrimaryWindow;
 use spatial_theme::Rgba;
 
-use crate::hover_tip::HoverTip;
+use crate::hover_tip::{HoverTip, TipSurface};
 use crate::hud_frame::{hud_dock_rect, HUD_DOCK_HEIGHT, HUD_GAP, HUD_INSET};
 use crate::hud_style::{
-    chassis_drop_shadow, floating_drop_shadow, ui_color, CapButton, Chassis, Corner, DotMatrix,
-    EngravedLabel, GrilleSlot, HudAccent, HudFonts, HudIcon, HudKey, HudKeyLabel, HudLayoutSystems,
-    HudTheme, HudToggle, LabelInk, TextRole,
+    chassis_drop_shadow, floating_drop_shadow, ui_color, BackedMark, CapButton, Chassis, Corner,
+    DotMatrix, EngravedLabel, GrilleSlot, HudAccent, HudFonts, HudIcon, HudKey, HudKeyLabel,
+    HudLayoutSystems, HudTheme, HudToggle, LabelInk, TextRole,
 };
+use crate::kit::{switch, KeySize, SwitchSize};
+use crate::plugin_surfaces::PluginUiSurfaces;
 use crate::session_hud::SessionPillLane;
 use crate::{
     display_if, hud_gizmo_rect, hud_safe_frame, Action, BillboardControls, ControlBindings,
-    ControlPanelState, DebugSettings, FolderControls, NavigationSettings, PauseMenuState,
-    PerformanceMetrics, SearchControls, ViewerUiButton, ViewerUiPanel, ViewerUiText,
+    ControlPanelState, FolderControls, NavigationSettings, PauseMenuState, PauseScreen,
+    PerformanceMetrics, PluginsPanel, SearchControls, ViewerUiButton, ViewerUiPanel, ViewerUiText,
 };
 
 /// Fits and updates the themed chrome spawned by the viewer UI.
@@ -35,6 +37,7 @@ impl Plugin for HudFramePlugin {
     fn build(&self, app: &mut App) {
         app.init_non_send_resource::<crate::text_edit::TextClipboard>()
             .init_resource::<crate::HudVisibility>()
+            .init_resource::<crate::PanelShortcut>()
             .add_systems(
                 PostUpdate,
                 (
@@ -84,6 +87,7 @@ impl Plugin for HudFramePlugin {
                         .after(crate::handle_billboard_buttons)
                         .after(crate::handle_folder_buttons)
                         .after(crate::handle_search_buttons)
+                        .after(crate::apply_panel_shortcut)
                         .before(crate::update_control_panels),
                     // After this frame's typing and before anything takes the
                     // submits it queues.
@@ -118,6 +122,7 @@ pub struct HudInk {
 enum Ink {
     Label(LabelInk),
     Readout,
+    Error,
 }
 
 impl HudInk {
@@ -125,6 +130,14 @@ impl HudInk {
         Self {
             role,
             source: Ink::Label(ink),
+        }
+    }
+
+    /// The error status color, as on every page.
+    pub(crate) fn error(role: TextRole) -> Self {
+        Self {
+            role,
+            source: Ink::Error,
         }
     }
 
@@ -146,8 +159,12 @@ pub(crate) struct CapIcon;
 pub(crate) enum ExpandArrowTarget {
     ControlPanel,
     Navigation,
-    Debug,
+    BillboardCounters,
     ControlGroup(String),
+    /// A row of the Plugins page.
+    PluginRow(usize),
+    /// The panel a plugin's module draws in the HUD, by its key.
+    PluginPanel(String),
 }
 
 /// Animated disclosure chevron: points right when collapsed (`progress = 0.0`)
@@ -180,25 +197,8 @@ pub(crate) fn spawn_expand_arrow(parent: &mut ChildSpawnerCommands, target: Expa
         ImageNode::new(HudIcon::ChevronRight.handle()),
         UiTransform::default(),
         ExpandArrow::default(),
+        BackedMark,
         target,
-    ));
-}
-
-pub(crate) fn spawn_hud_icon(
-    parent: &mut ChildSpawnerCommands,
-    icon: HudIcon,
-    size_px: f32,
-    ink: LabelInk,
-) {
-    parent.spawn((
-        Node {
-            width: Val::Px(size_px),
-            height: Val::Px(size_px),
-            flex_shrink: 0.0,
-            ..default()
-        },
-        ImageNode::new(icon.handle()),
-        HudInk::new(TextRole::Control, ink),
     ));
 }
 
@@ -236,18 +236,7 @@ pub(crate) fn spawn_hud_key(
     key: HudKey,
 ) -> Entity {
     parent
-        .spawn((
-            Button,
-            Node {
-                min_height: Val::Px(26.0),
-                padding: UiRect::horizontal(Val::Px(10.0)),
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-                ..default()
-            },
-            action,
-            key,
-        ))
+        .spawn((Button, KeySize::Drawer.node(), action, key))
         .with_child((Text::new(label), HudKeyLabel))
         .id()
 }
@@ -283,14 +272,7 @@ pub(crate) fn spawn_hud_toggle(
         })
         .with_children(|row| {
             row.spawn((
-                Button,
-                Node {
-                    width: Val::Px(28.0),
-                    height: Val::Px(18.0),
-                    flex_shrink: 0.0,
-                    ..default()
-                },
-                HudToggle::default(),
+                switch(SwitchSize::Drawer, HudToggle::default()),
                 action,
                 mark,
             ));
@@ -312,7 +294,7 @@ type InkShapeQuery<'w, 's> = Query<
 type ChangedCapIconsQuery<'w, 's> =
     Query<'w, 's, (), (With<CapIcon>, Or<(Added<CapIcon>, Changed<ChildOf>)>)>;
 
-fn style_ink(
+pub(crate) fn style_ink(
     theme: Res<HudTheme>,
     fonts: Res<HudFonts>,
     changed_ink: Query<(), Changed<HudInk>>,
@@ -341,6 +323,7 @@ fn style_ink(
         ui_color(match spec.source {
             Ink::Label(ink) => ink.color(&theme),
             Ink::Readout => theme.meter.matrix.readout,
+            Ink::Error => theme.status.error,
         })
     };
     for (spec, mut font, mut ink) in &mut text {
@@ -385,14 +368,18 @@ fn style_ink(
 fn sync_expand_arrows(
     control_panel: Option<Res<ControlPanelState>>,
     navigation: Option<Res<NavigationSettings>>,
-    debug: Option<Res<DebugSettings>>,
+    billboards: Option<Res<BillboardControls>>,
+    plugins: Option<Res<PluginsPanel>>,
+    surfaces: Option<Res<PluginUiSurfaces>>,
     added: Query<(), Added<ExpandArrowTarget>>,
     mut initialized: Local<bool>,
     mut arrows: Query<(&ExpandArrowTarget, &mut ExpandArrow)>,
 ) {
     let any_changed = control_panel.as_ref().is_some_and(|r| r.is_changed())
         || navigation.as_ref().is_some_and(|r| r.is_changed())
-        || debug.as_ref().is_some_and(|r| r.is_changed());
+        || billboards.as_ref().is_some_and(|r| r.is_changed())
+        || plugins.as_ref().is_some_and(|r| r.is_changed())
+        || surfaces.as_ref().is_some_and(|r| r.is_changed());
     if *initialized && !any_changed && added.is_empty() {
         return;
     }
@@ -406,12 +393,18 @@ fn sync_expand_arrows(
             ExpandArrowTarget::Navigation => navigation
                 .as_deref()
                 .is_some_and(|settings| settings.speed_pill_expanded),
-            ExpandArrowTarget::Debug => debug
+            ExpandArrowTarget::BillboardCounters => billboards
                 .as_deref()
-                .is_some_and(|settings| settings.debug_pill_expanded),
+                .is_some_and(|controls| controls.counters_open),
             ExpandArrowTarget::ControlGroup(id) => control_panel
                 .as_deref()
                 .is_some_and(|state| !state.group_collapsed(id)),
+            ExpandArrowTarget::PluginRow(index) => plugins
+                .as_deref()
+                .is_some_and(|panel| panel.is_open(*index)),
+            ExpandArrowTarget::PluginPanel(module_key) => surfaces
+                .as_deref()
+                .is_some_and(|surfaces| surfaces.is_expanded(module_key)),
         };
         if !arrow.initialized {
             arrow.expanded = expanded;
@@ -509,8 +502,7 @@ fn animate_expand_arrows(
     }
 }
 
-/// Names the HUD's icon-only buttons in their tips, with the shortcut each
-/// has now.
+/// Names the HUD's icon buttons, and those with a shortcut, in their tips.
 fn name_icon_buttons(
     bindings: Res<ControlBindings>,
     added: Query<(), Added<ViewerUiButton>>,
@@ -524,6 +516,16 @@ fn name_icon_buttons(
             ViewerUiButton::UndoArrangement => ("Undo", Some(Action::Undo)),
             ViewerUiButton::RedoArrangement => ("Redo", Some(Action::Redo)),
             ViewerUiButton::TogglePerformancePill => ("Performance details", None),
+            ViewerUiButton::ToggleBillboardsPill => ("Billboards", Some(Action::ToggleBillboards)),
+            ViewerUiButton::ToggleFolderPill => ("Folders", Some(Action::ToggleFolders)),
+            ViewerUiButton::ToggleSearchPill => ("Search", Some(Action::ToggleSearch)),
+            ViewerUiButton::PauseMenu => ("Menu", Some(Action::PauseMenu)),
+            ViewerUiButton::PausePage(PauseScreen::CatalogOptions) => {
+                ("Sources", Some(Action::ToggleSources))
+            }
+            ViewerUiButton::Discover(crate::discovery_panel::Action::Open) => {
+                ("Discover", Some(Action::ToggleDiscover))
+            }
             _ => continue,
         };
         let shortcut = action.filter(|action| bindings.chords(*action).next().is_some());
@@ -702,7 +704,7 @@ pub(crate) fn share_height_with_drawers(
     let Some(pill) = pill else { return };
     let size = window.resolution.size();
     let leaves_room = |drawn: Rect| {
-        let room = crate::control_panel::panel_room(size, pill, None, Some(drawn), 0.0);
+        let room = crate::control_panel::panel_room(size, pill, None, Some(drawn));
         room.body_height >= MIN_CATALOG_BODY
     };
     if leaves_room(all_drawers) {
@@ -752,6 +754,7 @@ pub(crate) fn spawn_dock(parent: &mut ChildSpawnerCommands) {
     parent
         .spawn((
             Dock,
+            TipSurface,
             Chassis::dock(),
             chassis_drop_shadow(),
             Node {
@@ -812,8 +815,14 @@ pub(crate) fn spawn_dock(parent: &mut ChildSpawnerCommands) {
                     ..default()
                 })
                 .with_children(|unit| {
-                    let mut seat =
-                        unit.spawn((Button, action, kind, cap_seat(52.0), CapButton::default()));
+                    let mut seat = unit.spawn((
+                        Button,
+                        action,
+                        kind,
+                        cap_seat(52.0),
+                        CapButton::default(),
+                        HoverTip::default(),
+                    ));
                     if matches!(kind, DockCap::Menu) {
                         // The same cap must stay clickable over the pause scrim.
                         seat.insert(GlobalZIndex(1));
@@ -948,6 +957,9 @@ fn record_measured_scale(
     }
 }
 
+/// Room for a short match count alongside both navigation keys.
+pub(crate) const MESSAGE_WIDTH: f32 = 194.0;
+
 /// Fit scores and notices separately so posting a notice never moves the navigation.
 fn fit_hud_messages(
     windows: Query<&Window, With<PrimaryWindow>>,
@@ -966,36 +978,27 @@ fn fit_hud_messages(
     let frame = hud_safe_frame(size);
     let mut left = frame.min.x + HUD_INSET;
     let mut right = frame.max.x - HUD_INSET;
-    let mut edit = Rect::default();
+    let mut drop = 0.0;
     if !hud.hidden {
         right -= READOUT_WIDTH + HUD_GAP;
+        let (mut edit, mut catalog) = (Rect::default(), Rect::default());
         for (panel, node, transform) in &panels {
-            if node.size().x == 0.0 {
-                continue;
-            }
+            let rect = crate::choice_control::logical_rect(node, transform);
             match panel {
-                ViewerUiPanel::ControlPanelPill => {
-                    left = crate::choice_control::logical_rect(node, transform).max.x + HUD_GAP
-                }
-                ViewerUiPanel::EditPill => {
-                    edit = crate::choice_control::logical_rect(node, transform)
-                }
+                ViewerUiPanel::ControlPanelPill => catalog = rect,
+                ViewerUiPanel::EditPill => edit = rect,
                 _ => {}
             }
         }
-    }
-    // Leave space for a short match count alongside both navigation keys.
-    const SCORE_NAV_WIDTH: f32 = 194.0;
-    let below_edit = !edit.is_empty() && right - edit.max.x - HUD_GAP < SCORE_NAV_WIDTH;
-    if !below_edit {
-        left = left.max(edit.max.x + HUD_GAP);
+        let beside = left.max(edit.max.x + HUD_GAP).max(catalog.max.x + HUD_GAP);
+        // The open catalog panel makes room itself (see `update_control_panels`).
+        if right - beside < MESSAGE_WIDTH && catalog.max.y <= edit.max.y {
+            drop = edit.max.y + HUD_GAP - HUD_INSET;
+        } else {
+            left = beside;
+        }
     }
     let room = (right - left).max(0.0);
-    let drop = if below_edit {
-        edit.max.y + HUD_GAP - HUD_INSET
-    } else {
-        0.0
-    };
     for (mut node, score) in &mut messages {
         let max_width = if score { 340.0 } else { size.x * 0.4 };
         let width = room.min(max_width);
@@ -1235,6 +1238,35 @@ mod tests {
         );
     }
 
+    /// Every button of a panel with a key of its own names that key.
+    #[test]
+    fn panel_buttons_say_their_keys() {
+        let mut app = App::new();
+        app.init_resource::<ControlBindings>()
+            .add_systems(Update, name_icon_buttons);
+        crate::spawn_viewer_ui(&mut app.world_mut().commands());
+        app.update();
+        let world = app.world_mut();
+        let tips: Vec<String> = world
+            .query_filtered::<&HoverTip, With<ViewerUiButton>>()
+            .iter(world)
+            .map(|tip| tip.0.clone())
+            .collect();
+        for expected in [
+            "Billboards (Ctrl+B)",
+            "Folders (Ctrl+G)",
+            "Search (Ctrl+F)",
+            "Sources (Ctrl+O)",
+            "Discover (Ctrl+I)",
+            "Menu (Esc)",
+        ] {
+            assert!(
+                tips.iter().any(|tip| tip == expected),
+                "{expected}: {tips:?}"
+            );
+        }
+    }
+
     #[test]
     fn dot_indicators_only_exist_in_selectmenus_popovers_and_pause_screens() {
         let mut world = World::new();
@@ -1261,7 +1293,6 @@ mod tests {
                             | ViewerUiPanel::ControlDropdownOption(_)
                             | ViewerUiPanel::MenuCombobox
                             | ViewerUiPanel::PauseOverlay
-                            | ViewerUiPanel::StartOverlay
                     ) {
                         allowed = true;
                         break;
@@ -1422,10 +1453,6 @@ mod tests {
             .init_resource::<crate::BillboardFacingSettings>()
             .init_resource::<crate::BenchmarkControls>()
             .insert_resource(crate::BillboardControls::new(512, 0))
-            .insert_resource(crate::DebugSettings {
-                debug_pill_expanded: true,
-                ..default()
-            })
             .insert_resource(SessionHudState {
                 status: Some("Session active. Updating catalog.".to_owned()),
                 ..default()
@@ -1454,7 +1481,6 @@ mod tests {
                     crate::update_billboard_panels,
                     crate::update_folder_panels,
                     crate::update_search_panels,
-                    crate::update_debug_panels,
                     crate::update_billboard_text,
                     crate::update_folder_text,
                     crate::update_search_text,
@@ -1594,21 +1620,9 @@ mod tests {
                         .then(|| rect(node, transform))
                 })
                 .unwrap();
-            let sharpness = readouts
-                .iter(world)
-                .find_map(|(text, node, transform)| {
-                    matches!(text, ViewerUiText::BillboardTextureSharpnessSummary)
-                        .then(|| rect(node, transform))
-                })
-                .unwrap();
             assert!(
                 label.width() > 0.0 && strength.width() > 0.0 && label.max.x < strength.min.x,
                 "{width}x{height}: {label:?} overlaps {strength:?}"
-            );
-            assert!(
-                (sharpness.min.y - strength.min.y).abs() <= 1.0
-                    && (sharpness.max.y - strength.max.y).abs() <= 1.0,
-                "{width}x{height}: misaligned percentages {sharpness:?} and {strength:?}"
             );
             let window = Rect::from_corners(Vec2::ZERO, Vec2::new(width as f32, height as f32));
             let gizmo = hud_gizmo_rect(window.size()).unwrap();

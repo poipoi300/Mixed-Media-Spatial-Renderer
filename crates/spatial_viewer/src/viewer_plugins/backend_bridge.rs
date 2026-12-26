@@ -35,7 +35,8 @@ use spatial_viewer_sandbox::{
     OpaquePointTokens, PluginEvent, ToastMessage,
 };
 use spatial_viewer_ui::{
-    sanitize_plugin_text, ControlPanelState, DownloadSettings, StartMenuState, ViewerNotices,
+    sanitize_plugin_text, CameraMode, ControlPanelState, DownloadSettings, StartMenuState,
+    ViewerNotices,
 };
 
 use crate::billboard_menu::{
@@ -189,6 +190,7 @@ pub(crate) fn drive_plugin_backend_bridge(
     mut clipboard: Option<NonSendMut<ClipboardHandle>>,
     mut flight: Option<ResMut<CameraFlight>>,
     camera_query: Query<(&Transform, &Projection), With<FlyCamera>>,
+    camera_mode: Res<CameraMode>,
     windows: Query<&Window, With<PrimaryWindow>>,
     proxy: Option<Res<EventLoopProxyWrapper>>,
 ) {
@@ -223,7 +225,14 @@ pub(crate) fn drive_plugin_backend_bridge(
         if let (Some(flight), Ok((camera_transform, Projection::Perspective(perspective)))) =
             (flight.as_deref_mut(), camera_query.single())
         {
-            apply_camera_focus(focus, &scene, camera_transform, perspective, flight);
+            apply_camera_focus(
+                focus,
+                &scene,
+                camera_transform,
+                perspective,
+                flight,
+                *camera_mode,
+            );
         }
     }
 
@@ -672,6 +681,7 @@ pub(crate) fn apply_camera_focus(
     camera_transform: &Transform,
     perspective: &PerspectiveProjection,
     flight: &mut CameraFlight,
+    mode: CameraMode,
 ) {
     if !focus.target_cube.iter().all(|v| v.is_finite()) || !focus.radius_cubes.is_finite() {
         return;
@@ -702,6 +712,7 @@ pub(crate) fn apply_camera_focus(
         perspective,
         &corners,
         scene.billboard_world_size,
+        mode,
     );
 }
 
@@ -741,16 +752,13 @@ fn parse_control_value(raw: &str) -> Result<ControlValue, String> {
 mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::time::{Duration, Instant};
 
     use spatial_api::{
-        ProjectionPage, SpatialApiClient, TypedEffect, ViewerModuleDescriptor, ViewerModuleLimits,
+        SpatialApiClient, TypedEffect, ViewerModuleDescriptor, ViewerModuleLimits,
         ViewerSurfaceKind,
     };
-    use spatial_geometry::Bounds3;
 
     use super::*;
-    use crate::folders::FolderScene;
     use crate::viewer_plugins::bridge::ViewerPluginsRuntime;
 
     fn test_descriptor(actions: Vec<&str>) -> ViewerModuleDescriptor {
@@ -780,40 +788,17 @@ mod tests {
     }
 
     fn test_scene(base_url: &str) -> ExplorerScene {
-        ExplorerScene {
-            projection: ProjectionPage {
-                axis_labels: [None, None, None],
-                axis_pole_labels: None,
-                score_label: None,
-                cap_table: Vec::new(),
-                offset: 0,
-                limit: 100,
-                total: 0,
-                points: Vec::new(),
-            }
-            .into(),
-            bounds: Bounds3 {
-                minimum: Vec3::ZERO,
-                maximum: Vec3::ZERO,
-                center: Vec3::ZERO,
-                max_extent: 1.0,
-            },
-            image_points: Vec::new(),
-            client: SpatialApiClient::new(base_url),
-            projection_limit: 100,
-            folders: FolderScene::default(),
-            folder_generation: 0,
-            catalog_generation: 0,
-            texture_budget_mib: 64,
-            image_concurrency: 1,
-            max_texture_side: 0,
-            billboard_world_size: 2.0,
-            camera_speed: 1.0,
-            navigation_reference_distance: 2.0,
-            initial_view_distance: 8.0,
-            axis_labels: ["X".to_owned(), "Y".to_owned(), "Z".to_owned()],
-            debug_probe_billboard: false,
-        }
+        crate::test_fixtures::scene_with(|scene| {
+            std::sync::Arc::make_mut(&mut scene.projection).limit = 100;
+            scene.client = SpatialApiClient::new(base_url);
+            scene.projection_limit = 100;
+            scene.texture_budget_mib = 64;
+            scene.billboard_world_size = 2.0;
+            scene.camera_speed = 1.0;
+            scene.navigation_reference_distance = 2.0;
+            scene.initial_view_distance = 8.0;
+            scene.axis_labels = ["X".to_owned(), "Y".to_owned(), "Z".to_owned()];
+        })
     }
 
     #[test]
@@ -925,13 +910,10 @@ mod tests {
         let opaque_tok = runtime.insert_test_point_token(real_key);
         let mod_key = runtime.register_test_running_module(desc.clone(), 3);
 
-        let mut app = App::new();
-        app.add_plugins(MinimalPlugins)
-            .insert_resource(runtime)
-            .insert_resource(test_scene(&format!("http://{addr}")))
+        let mut app = crate::test_fixtures::scene_app_with(test_scene(&format!("http://{addr}")));
+        app.insert_resource(runtime)
             .init_resource::<PluginBackendBridge>()
             .init_resource::<ItemActions>()
-            .init_resource::<ViewerNotices>()
             .add_systems(Update, drive_plugin_backend_bridge);
 
         // 1. Disallowed action is rejected locally without touching the server.
@@ -988,22 +970,22 @@ mod tests {
             .resource::<ViewerPluginsRuntime>()
             .live_generations();
         let mut results: HashMap<u64, Result<String, String>> = HashMap::new();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while results.len() < 3 && Instant::now() < deadline {
-            app.update();
-            let drained = app
-                .world_mut()
-                .resource_mut::<PluginBackendBridge>()
-                .drain_replies(&live);
-            for (_, ev) in drained {
-                if let PluginEvent::BackendActionResult { request_id, result } = ev {
-                    results.insert(request_id, result);
+        crate::test_fixtures::advance_frames_until_some(
+            &mut app,
+            "all three backend action replies",
+            |app| {
+                let drained = app
+                    .world_mut()
+                    .resource_mut::<PluginBackendBridge>()
+                    .drain_replies(&live);
+                for (_, ev) in drained {
+                    if let PluginEvent::BackendActionResult { request_id, result } = ev {
+                        results.insert(request_id, result);
+                    }
                 }
-            }
-            if results.len() < 3 {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
+                (results.len() >= 3).then_some(())
+            },
+        );
         server.join().unwrap();
 
         assert!(
@@ -1023,7 +1005,7 @@ mod tests {
         // Wire request received the X-Spatial-Viewer-Module header and the
         // resolved real point key (never the opaque token).
         let wire_req = wire_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
             .expect("wire request captured");
         let (wire_head, wire_body) = wire_req
             .split_once("\r\n\r\n")
@@ -1087,7 +1069,14 @@ mod tests {
                 radius_cubes: f32::NEG_INFINITY,
             },
         ] {
-            apply_camera_focus(bad, &scene, &cam_xform, &persp, &mut flight);
+            apply_camera_focus(
+                bad,
+                &scene,
+                &cam_xform,
+                &persp,
+                &mut flight,
+                CameraMode::default(),
+            );
             assert!(
                 !flight.is_active(),
                 "non-finite focus {bad:?} must not start CameraFlight"
@@ -1104,6 +1093,7 @@ mod tests {
             &cam_xform,
             &persp,
             &mut flight,
+            CameraMode::default(),
         );
         assert!(
             flight.is_active(),

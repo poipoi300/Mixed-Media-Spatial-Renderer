@@ -55,9 +55,10 @@ use bevy::{
 use spatial_viewer_ui::{BillboardFacingAxis, BillboardFacingSettings};
 
 use crate::{
+    change_log::ChangeLog,
+    hover_growth::HoverGrowth,
     image_loading::{BillboardPoint, MediaBillboard},
     image_morph::ImageMorph,
-    manual_spacing::{nearest_picture_hit, BillboardHit},
     media_decode::{
         base_tile_mip_byte_range, mid_tile_mip_byte_range, BillboardTextureEncoding,
         BillboardTextureFormat, EncodedBaseTile, EncodedMidTile, BASE_TILE_BC1_BYTES,
@@ -65,6 +66,7 @@ use crate::{
         MID_TILE_MIP_LEVELS, MID_TILE_RGBA8_BYTES, MID_TILE_SIDE,
     },
     point_cloud::ViewBounds,
+    scene_pointer::{nearest_picture_hit, BillboardHit},
     splat::SplatActive,
     tier_classifier::{BillboardTierStore, ClassifierView},
     FlyCamera,
@@ -96,11 +98,55 @@ pub const MAX_MID_TILES_RGBA8: usize = 768;
 /// Minimum Mid working-set capacity required to activate Tier-1 Mid (auto-off
 /// on tiny budgets / tight RGBA8 fallback so Hero is never starved).
 pub const MIN_MID_TILES_TO_ENABLE: usize = 256;
-/// Live `Texture VRAM` slider settle delay before resizing GPU `Texture2DArray`
-/// layers (bypassed immediately for GPU yield `budget == 0` or Mid disable).
-pub const BUDGET_SLIDER_DEBOUNCE_SECS: f64 = 0.45;
-/// Bounded demand-driven Mid layer growth steps (`85–170 MiB` increments).
-const MID_GROWTH_LAYER_STEPS: &[u32] = &[4, 8, 16, 24, 32, 40, 48];
+/// Only a user edit waits for the slider to settle. Session policy and
+/// device allocations are applied separately to the settled limit.
+#[derive(Default)]
+pub(crate) struct TextureLimit {
+    pub(crate) applied: Option<usize>,
+    pending: Option<(usize, f64)>,
+}
+
+impl TextureLimit {
+    pub(crate) fn update(&mut self, requested: usize, now: Option<f64>) {
+        if let (Some(applied), Some(now)) = (self.applied, now) {
+            if requested != 0 && applied != requested {
+                match self.pending {
+                    Some((value, start)) if value == requested => {
+                        if now - start < 0.45 {
+                            return;
+                        }
+                    }
+                    _ => {
+                        self.pending = Some((requested, now));
+                        return;
+                    }
+                }
+            }
+        }
+        self.pending = None;
+        self.applied = Some(requested);
+    }
+}
+
+/// Grow by half the current array, starting with two layers. A copy keeps
+/// the old array live, so only spend the measured headroom left after it.
+fn next_mid_layers(
+    current: u32,
+    cap: u32,
+    bytes_per_layer: usize,
+    room: Option<usize>,
+) -> Result<u32, usize> {
+    let target = (current + current.div_ceil(2).max(2)).min(cap);
+    if let Some(bytes) = room {
+        let available = (bytes / bytes_per_layer).saturating_sub(current as usize);
+        if available <= current as usize {
+            return Err((current + target) as usize * bytes_per_layer);
+        }
+        return Ok(available.min(target as usize) as u32);
+    }
+    Ok(target)
+}
+
 /// Maximum Tier-0 tile uploads flushed to the GPU in one frame (~2.7 MiB/frame
 /// at 10.7 KiB/tile — hydrates 9k cached tiles in ~0.6s at 60Hz / ~0.15s at
 /// 240Hz without spiking frame staging bandwidth).
@@ -796,7 +842,7 @@ struct TierGpuTextureState {
 }
 
 #[derive(Resource, Default)]
-struct BaseAtlasGpuState {
+pub(crate) struct BaseAtlasGpuState {
     base: TierGpuTextureState,
     mid: TierGpuTextureState,
     allocated_instances: u32,
@@ -807,6 +853,26 @@ struct BaseAtlasGpuState {
 }
 
 impl BaseAtlasGpuState {
+    pub(crate) fn picture_bytes(&self) -> usize {
+        let mut bytes = self.allocated_instances as usize * std::mem::size_of::<GpuBaseInstance>();
+        for tier in [&self.base, &self.mid] {
+            if tier.allocated_layer_side == tier.allocated_tile_side {
+                // A released array is replaced by a one-tile placeholder.
+                continue;
+            }
+            let Some(format) = tier.allocated_format else {
+                continue;
+            };
+            for mip in 0..tier.allocated_mip_levels {
+                let side = tier.allocated_layer_side >> mip;
+                bytes += format.row_bytes(side)
+                    * format.row_count(side)
+                    * tier.allocated_layers as usize;
+            }
+        }
+        bytes
+    }
+
     fn staging_ring_total_bytes(&self) -> u64 {
         self.staging_ring
             .iter()
@@ -959,7 +1025,7 @@ fn create_atlas_texture(
         mag_filter: FilterMode::Linear,
         min_filter: FilterMode::Linear,
         mipmap_filter: FilterMode::Linear,
-        anisotropy_clamp: 4,
+        anisotropy_clamp: 16,
         ..default()
     });
     (
@@ -1390,7 +1456,7 @@ fn prepare_base_atlas_gpu(
                 .as_ref()
                 .is_none_or(|(_, cap)| *cap < needed);
             if need_realloc {
-                let cap = needed.next_power_of_two().max(64 * 1024);
+                let cap = needed.next_multiple_of(256 * 1024);
                 let buf = render_device.create_buffer(&BufferDescriptor {
                     label: Some("billboard_atlas_tile_staging"),
                     size: cap,
@@ -1676,11 +1742,9 @@ pub struct BaseBillboardAtlas {
     /// [`BASE_FLAG_SCORE_DIMMED`] (`1.0` when score highlighting is inactive).
     score_dim_factor: f32,
 
-    // --- Live slider resize debounce state ---
+    // Last partition applied to the GPU arrays.
     last_applied_budget_bytes: Option<usize>,
     last_applied_hero_side_cap: u32,
-    last_applied_was_override: bool,
-    pending_budget_change: Option<(usize, f64)>,
     /// Temporary reservation (`next_step_layers * mid_bytes_per_layer`) while
     /// Mid waits 1 frame for Hero to trim headroom before growing without
     /// transiently exceeding `total_budget_bytes`.
@@ -1704,6 +1768,7 @@ pub struct BaseBillboardAtlas {
     mid_tile_slots: Vec<u32>,
     /// Exact mirror of the GPU `array<GpuBaseInstance>` buffer.
     gpu_instances: Vec<GpuBaseInstance>,
+    reshaped: ChangeLog,
 
     // --- O(1) Tier-0 Base atlas tile free-list allocator ---
     /// Reverse lookup `tile_slot -> instance_slot` (`INVALID_TILE_SLOT` when free).
@@ -1757,8 +1822,6 @@ impl Default for BaseBillboardAtlas {
             score_dim_factor: 1.0,
             last_applied_budget_bytes: None,
             last_applied_hero_side_cap: 0,
-            last_applied_was_override: false,
-            pending_budget_change: None,
             mid_growth_pending_bytes: 0,
             mid_growth_wait_frames: 0,
             image_ids: Vec::new(),
@@ -1777,6 +1840,7 @@ impl Default for BaseBillboardAtlas {
             mid_tile_owner: Vec::new(),
             mid_free_tile_slots: Vec::new(),
             mid_resident_tile_count: 0,
+            reshaped: ChangeLog::default(),
             dirty_slots: Vec::new(),
             dirty_bits: Vec::new(),
             moved_this_frame: Vec::new(),
@@ -1964,35 +2028,6 @@ impl BaseBillboardAtlas {
         )
     }
 
-    /// Returns the total texture VRAM budget that Hero should partition against
-    /// on the current frame. Mirrors the live 450 ms slider debounce applied to
-    /// Base and Mid so dragging the slider shrinks all three tiers together
-    /// instead of evicting Hero down to 0 and reloading 450 ms later, while
-    /// immediately honoring GPU yield (`0`), session policy overrides, and
-    /// `max_texture_side` changes.
-    pub fn effective_total_budget_bytes(
-        &self,
-        raw_total_budget_bytes: usize,
-        effective_hero_side_cap: u32,
-        immediate_override: bool,
-    ) -> usize {
-        if !self.active
-            || self.gpu_instances.is_empty()
-            || immediate_override
-            || self.last_applied_was_override
-            || raw_total_budget_bytes == 0
-            || effective_hero_side_cap != self.last_applied_hero_side_cap
-        {
-            return raw_total_budget_bytes;
-        }
-        if self.pending_budget_change.is_some() {
-            return self
-                .last_applied_budget_bytes
-                .unwrap_or(raw_total_budget_bytes);
-        }
-        raw_total_budget_bytes
-    }
-
     pub fn clear_mid_growth_wait(&mut self) {
         self.mid_growth_pending_bytes = 0;
         self.mid_growth_wait_frames = 0;
@@ -2157,6 +2192,28 @@ impl BaseBillboardAtlas {
                 "chunk {c_idx} alpha_tiled_count drift"
             );
         }
+    }
+
+    /// Gives a picture the shape its tile turned out to have.
+    fn reshape(&mut self, slot_idx: usize, source_size: UVec2) {
+        let half_extents = half_extents_from_size(Some(source_size));
+        let instance = &mut self.gpu_instances[slot_idx];
+        if instance.half_extents != half_extents {
+            instance.half_extents = half_extents;
+            self.reshaped.note(self.image_ids[slot_idx]);
+        }
+    }
+
+    /// The pictures whose tile gave them another shape
+    /// ([`Self::half_extents_of`]).
+    pub(crate) fn reshaped(&self) -> &ChangeLog {
+        &self.reshaped
+    }
+
+    /// Half the size of a picture, as a share of the cube it stands in.
+    pub(crate) fn half_extents_of(&self, image_id: usize) -> Option<Vec2> {
+        let &slot = self.id_to_slot.get(&image_id)?;
+        Some(self.gpu_instances[slot as usize].half_extents.into())
     }
 
     pub fn visual_hash_of(&self, image_id: usize) -> Option<u64> {
@@ -2443,10 +2500,8 @@ impl BaseBillboardAtlas {
         self.moved_bits.clear();
         self.moved_last_frame.clear();
         self.prev_camera = None;
-        self.pending_budget_change = None;
         self.last_applied_budget_bytes = Some(total_budget_bytes);
         self.last_applied_hero_side_cap = effective_hero_side_cap;
-        self.last_applied_was_override = false;
         self.mid_growth_pending_bytes = 0;
         self.mid_growth_wait_frames = 0;
 
@@ -2485,8 +2540,8 @@ impl BaseBillboardAtlas {
 
         // Size instance buffer before computing VRAM partitions so Base/Mid
         // caps account for the actual rebuilt instance buffer footprint.
-        let required_cap = (count as u32).next_power_of_two().max(256);
-        if required_cap > self.allocated_instance_capacity {
+        let required_cap = (count as u32).next_multiple_of(256);
+        if required_cap != self.allocated_instance_capacity {
             self.allocated_instance_capacity = required_cap;
             bridge.pending_instance_capacity = Some(required_cap);
             Self::touch_materials(bridge, materials);
@@ -3001,9 +3056,8 @@ impl BaseBillboardAtlas {
         } else {
             self.slot_alpha_mask[slot_idx] &= !ALPHA_SRC_BASE;
         }
-        let half_extents = half_extents_from_size(Some(tile.source_size));
+        self.reshape(slot_idx, tile.source_size);
         let old_flags = self.gpu_instances[slot_idx].flags();
-        self.gpu_instances[slot_idx].half_extents = half_extents;
         self.gpu_instances[slot_idx].tile_slot = tile_slot;
         self.gpu_instances[slot_idx].set_flags(old_flags | BASE_FLAG_HAS_TILE);
         self.gpu_instances[slot_idx].set_avg_rgb([
@@ -3037,8 +3091,7 @@ impl BaseBillboardAtlas {
         evicted_id
     }
 
-    /// Demand-driven bounded growth for Tier-1 Mid (`4 -> 8 -> 16 -> 24 -> 32`
-    /// layers, clamped to `mid_max_layers_cap`) when Mid needs a free slot.
+    /// Grow Mid only when there are no remaining slots.
     ///
     /// Returns:
     /// - `Ok(true)`: Mid grew on GPU and pushed new free slots.
@@ -3055,26 +3108,12 @@ impl BaseBillboardAtlas {
         if !self.active || self.mid_allocated_layers >= self.mid_max_layers_cap {
             return Ok(false);
         }
-        let next_step = MID_GROWTH_LAYER_STEPS
-            .iter()
-            .copied()
-            .find(|&s| s > self.mid_allocated_layers)
-            .unwrap_or(self.mid_max_layers_cap);
-        let target_layers = next_step.min(self.mid_max_layers_cap);
-        if target_layers <= self.mid_allocated_layers {
-            return Ok(false);
-        }
-        let old_vram = self.mid_allocated_layers as usize * self.mid_bytes_per_layer();
-        let next_vram = target_layers as usize * self.mid_bytes_per_layer();
-        // RenderApp allocates `target_layers` while `old_layers` still exists
-        // for the GPU-to-GPU layer copy, so transient peak VRAM during growth
-        // is `old_vram + next_vram` (when `old_layers == 0`, `old_vram == 0`).
-        let transient_peak_vram = old_vram.saturating_add(next_vram);
-        if let Some(limit) = max_mid_total_vram_bytes {
-            if transient_peak_vram > limit {
-                return Err(transient_peak_vram);
-            }
-        }
+        let target_layers = next_mid_layers(
+            self.mid_allocated_layers,
+            self.mid_max_layers_cap,
+            self.mid_bytes_per_layer(),
+            max_mid_total_vram_bytes,
+        )?;
         let old_layers = self.mid_allocated_layers;
         let per_layer = self.mid_tiles_per_layer().max(1);
         let old_slots = self.mid_tile_owner.len();
@@ -3249,9 +3288,8 @@ impl BaseBillboardAtlas {
         } else {
             self.slot_alpha_mask[slot_idx] &= !ALPHA_SRC_MID;
         }
-        let half_extents = half_extents_from_size(Some(tile.source_size));
+        self.reshape(slot_idx, tile.source_size);
         let old_flags = self.gpu_instances[slot_idx].flags();
-        self.gpu_instances[slot_idx].half_extents = half_extents;
         self.gpu_instances[slot_idx].mid_tile_slot = mid_slot;
         self.gpu_instances[slot_idx].set_flags(old_flags | BASE_FLAG_HAS_MID);
         if self.tile_slots[slot_idx] == INVALID_TILE_SLOT {
@@ -3515,8 +3553,6 @@ impl BaseBillboardAtlas {
         let res = self.enforce_budget_tiered(
             total_budget_bytes,
             0,
-            false,
-            None,
             None,
             Vec3::ZERO,
             bridge,
@@ -3528,10 +3564,8 @@ impl BaseBillboardAtlas {
     }
 
     /// Dynamically enforces Base and Mid VRAM budgets:
-    /// - Live slider budget changes are debounced by [`BUDGET_SLIDER_DEBOUNCE_SECS`]
-    ///   when `now_secs` is `Some(_)`, EXCEPT immediate execution for GPU yield
-    ///   (`total_budget_bytes == 0`), session-driven policy overrides
-    ///   (`immediate_override == true`), or Mid disable (`effective_hero_side_cap <= 512`).
+    /// - Receives the settled user limit after subtracting measured use
+    ///   by other producers and applying any immediate session ceiling.
     /// - Recomputes the VRAM partition AFTER Base resizes so shrinking Base
     ///   immediately unlocks Mid capacity instead of sticking at `0`.
     /// - Shrinking layers scores ALL resident tiles globally across ALL layers
@@ -3542,8 +3576,6 @@ impl BaseBillboardAtlas {
         &mut self,
         total_budget_bytes: usize,
         effective_hero_side_cap: u32,
-        immediate_override: bool,
-        now_secs: Option<f64>,
         view: Option<&ClassifierView<'_>>,
         camera_pos: Vec3,
         bridge: &mut BaseAtlasRenderBridge,
@@ -3556,54 +3588,13 @@ impl BaseBillboardAtlas {
             return AtlasBudgetEnforcement::default();
         }
 
-        let mid_disabled_now = total_budget_bytes == 0
-            || (effective_hero_side_cap > 0 && effective_hero_side_cap <= MID_TILE_SIDE);
-        let immediate = now_secs.is_none()
-            || immediate_override
-            || self.last_applied_was_override
-            || total_budget_bytes == 0
-            || (mid_disabled_now && (self.mid_allocated_layers > 0 || self.mid_max_layers_cap > 0))
-            || effective_hero_side_cap != self.last_applied_hero_side_cap
-            || self.last_applied_budget_bytes.is_none();
-
-        if !immediate {
-            let now = now_secs.unwrap();
-            if self.last_applied_budget_bytes == Some(total_budget_bytes) {
-                self.pending_budget_change = None;
-                return AtlasBudgetEnforcement::default();
-            }
-            match self.pending_budget_change {
-                Some((pending_bytes, started_at)) if pending_bytes == total_budget_bytes => {
-                    if now - started_at < BUDGET_SLIDER_DEBOUNCE_SECS {
-                        return AtlasBudgetEnforcement::default();
-                    }
-                }
-                _ => {
-                    self.pending_budget_change = Some((total_budget_bytes, now));
-                    return AtlasBudgetEnforcement::default();
-                }
-            }
+        if self.last_applied_budget_bytes == Some(total_budget_bytes)
+            && self.last_applied_hero_side_cap == effective_hero_side_cap
+        {
+            return AtlasBudgetEnforcement::default();
         }
-        let budget_shrunk = total_budget_bytes == 0
-            || self
-                .last_applied_budget_bytes
-                .is_some_and(|prev| total_budget_bytes < prev);
-        let budget_or_cap_changed = self.last_applied_budget_bytes != Some(total_budget_bytes)
-            || self.last_applied_hero_side_cap != effective_hero_side_cap;
-        self.pending_budget_change = None;
         self.last_applied_budget_bytes = Some(total_budget_bytes);
         self.last_applied_hero_side_cap = effective_hero_side_cap;
-        self.last_applied_was_override = immediate_override;
-        if budget_shrunk && bridge.staging_ring_bytes() > 0 {
-            bridge.queue_staging_release();
-        }
-        // Preserve `mid_growth_pending_bytes` across no-op frames with an
-        // unchanged budget/cap (e.g. steady session ceiling) so Hero honors the
-        // growth reservation before Mid retries.
-        if budget_or_cap_changed {
-            self.mid_growth_pending_bytes = 0;
-            self.mid_growth_wait_frames = 0;
-        }
 
         let base_partition =
             self.partition_budgets(total_budget_bytes, count, effective_hero_side_cap);
@@ -3665,6 +3656,11 @@ impl BaseBillboardAtlas {
             0
         };
         self.mid_max_layers_cap = next_mid_cap;
+        // A small staging allocation can change the picture budget without
+        // changing the growth plan. Keep its reservation until the copy.
+        if next_mid_cap != prev_mid_cap {
+            self.clear_mid_growth_wait();
+        }
         if next_mid_cap > prev_mid_cap {
             result.mid_grew = true;
         }
@@ -4189,6 +4185,7 @@ impl BaseBillboardAtlas {
         facing_axis: BillboardFacingAxis,
         slice_radius: f32,
         view_bounds: &ViewBounds,
+        growth: Option<&HoverGrowth>,
     ) -> Option<BillboardHit> {
         if !self.active || (self.resident_tile_count == 0 && self.mid_resident_tile_count == 0) {
             return None;
@@ -4243,18 +4240,21 @@ impl BaseBillboardAtlas {
                     continue;
                 }
                 let t = (center - ray_origin).dot(normal) / denom;
-                if t <= 0.0 || best.is_some_and(|hit| t >= hit.distance) {
+                let image_id = self.image_ids[slot as usize];
+                let hit = BillboardHit {
+                    image_id,
+                    distance: t,
+                };
+                if t <= 0.0 || best.is_some_and(|best| best.order(&hit).is_le()) {
                     continue;
                 }
                 let hit_offset = (ray_origin + ray_direction * t) - center;
-                let scale = inst.center_and_scale[3] * self.world_size;
+                let reach = growth.map_or(1.0, |growth| growth.reach_of_drawn(image_id));
+                let scale = inst.center_and_scale[3] * self.world_size * reach;
                 let hx = inst.half_extents[0] * scale;
                 let hy = inst.half_extents[1] * scale;
                 if hit_offset.dot(right).abs() <= hx && hit_offset.dot(up).abs() <= hy {
-                    best = Some(BillboardHit {
-                        image_id: self.image_ids[slot as usize],
-                        distance: t,
-                    });
+                    best = Some(hit);
                 }
             }
         }
@@ -4270,6 +4270,7 @@ pub(crate) struct BasePickContext<'w> {
     facing: Option<Res<'w, BillboardFacingSettings>>,
     controls: Option<Res<'w, spatial_viewer_ui::ControlPanelState>>,
     view_bounds: Option<Res<'w, ViewBounds>>,
+    growth: Option<Res<'w, HoverGrowth>>,
 }
 
 impl BasePickContext<'_> {
@@ -4282,28 +4283,25 @@ impl BasePickContext<'_> {
         camera_transform: &GlobalTransform,
         billboard_size: f32,
         billboards: &Query<(&MediaBillboard, &GlobalTransform, &Visibility)>,
-        morph: &ImageMorph,
+        morph: Option<&ImageMorph>,
     ) -> Option<BillboardHit> {
-        let hero_hit =
-            nearest_picture_hit(ray_origin, ray_direction, billboard_size, billboards, morph);
-        if morph.is_displacing() {
+        let hero_hit = nearest_picture_hit(
+            ray_origin,
+            ray_direction,
+            billboard_size,
+            billboards,
+            morph,
+            self.growth.as_deref(),
+        );
+        if morph.is_some_and(ImageMorph::is_displacing) {
             return hero_hit;
         }
-        self.combine_hit(hero_hit, ray_origin, ray_direction, camera_transform)
-    }
-
-    pub(crate) fn combine_hit(
-        &self,
-        hero_hit: Option<BillboardHit>,
-        ray_origin: Vec3,
-        ray_direction: Vec3,
-        camera_transform: &GlobalTransform,
-    ) -> Option<BillboardHit> {
         combine_billboard_hit(
             self.atlas.as_deref(),
             self.facing.as_deref(),
             self.controls.as_deref(),
             self.view_bounds.as_deref(),
+            self.growth.as_deref(),
             hero_hit,
             ray_origin,
             ray_direction,
@@ -4312,42 +4310,12 @@ impl BasePickContext<'_> {
     }
 }
 
-/// Mutable picking helper for hover (picks against Tier-0 and updates hover
-/// growth scale in O(1)).
-#[derive(SystemParam)]
-pub(crate) struct BaseHoverContext<'w> {
-    pub(crate) atlas: Option<ResMut<'w, BaseBillboardAtlas>>,
-    facing: Option<Res<'w, BillboardFacingSettings>>,
-    controls: Option<Res<'w, spatial_viewer_ui::ControlPanelState>>,
-    view_bounds: Option<Res<'w, ViewBounds>>,
-}
-
-impl BaseHoverContext<'_> {
-    pub(crate) fn combine_hit(
-        &self,
-        hero_hit: Option<BillboardHit>,
-        ray_origin: Vec3,
-        ray_direction: Vec3,
-        camera_transform: &GlobalTransform,
-    ) -> Option<BillboardHit> {
-        combine_billboard_hit(
-            self.atlas.as_deref(),
-            self.facing.as_deref(),
-            self.controls.as_deref(),
-            self.view_bounds.as_deref(),
-            hero_hit,
-            ray_origin,
-            ray_direction,
-            camera_transform,
-        )
-    }
-}
-
-pub(crate) fn combine_billboard_hit(
+fn combine_billboard_hit(
     atlas: Option<&BaseBillboardAtlas>,
     facing: Option<&BillboardFacingSettings>,
     controls: Option<&spatial_viewer_ui::ControlPanelState>,
     view_bounds: Option<&ViewBounds>,
+    growth: Option<&HoverGrowth>,
     hero_hit: Option<BillboardHit>,
     ray_origin: Vec3,
     ray_direction: Vec3,
@@ -4369,14 +4337,11 @@ pub(crate) fn combine_billboard_hit(
             axis,
             slice_radius,
             bounds,
+            growth,
         )
     });
-    match (hero_hit, base_hit) {
-        (Some(a), Some(b)) => Some(if b.distance < a.distance { b } else { a }),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
+    let hits = [hero_hit, base_hit].into_iter().flatten();
+    hits.min_by(BillboardHit::order)
 }
 
 /// Updates the shared dual-tier (Base + Mid) billboard uniform block once per
@@ -4613,7 +4578,34 @@ mod tests {
     use super::*;
     use crate::media_decode::encode_base_tile_from_rgba;
     use image::{Rgba, RgbaImage};
-    use spatial_api::PointStatus;
+
+    #[test]
+    fn a_picture_loaded_or_not_wins_a_tie_by_its_id() {
+        let atlas = BaseBillboardAtlas::showing_picture_at(Vec3::NEG_Z * 8.0, 2.0, true);
+        let nearest = |loaded| {
+            combine_billboard_hit(
+                Some(&atlas),
+                None,
+                None,
+                None,
+                None,
+                loaded,
+                Vec3::ZERO,
+                Vec3::NEG_Z,
+                &GlobalTransform::IDENTITY,
+            )
+            .unwrap()
+        };
+        let tile = nearest(None);
+        assert_eq!(tile.image_id, 1);
+        for loaded in [0, 2] {
+            let hit = BillboardHit {
+                image_id: loaded,
+                ..tile
+            };
+            assert_eq!(nearest(Some(hit)).image_id, loaded.min(1));
+        }
+    }
 
     #[test]
     fn atlas_submission_cannot_overlap_blas_compaction() {
@@ -4639,29 +4631,19 @@ mod tests {
     }
 
     fn test_point(id: usize, pos: Vec3, size: UVec2) -> BillboardPoint {
-        BillboardPoint {
-            image_id: id,
-            point_key: None,
-            status: PointStatus::Ready,
-            path: format!("mem://{id}.png").into(),
-            display_face_path: Some(format!("mem://{id}.png").into()),
-            position: pos,
-            metric_position: None,
-            scale: 1.0,
-            score: None,
-            is_query: false,
-            semantic_target_eligible: false,
-            is_video: false,
-            duration_seconds: None,
-            source_size: Some(size),
-            coordinate_labels: [None, None, None],
-            media_rev: 0,
-            primary_rev: 0,
-            tile: None,
-        }
+        crate::test_fixtures::point_with(id, pos, |point| {
+            let path: Arc<str> = format!("mem://{id}.png").into();
+            point.path = path.clone();
+            point.display_face_path = Some(path);
+            point.source_size = Some(size);
+        })
     }
 
     impl BaseBillboardAtlas {
+        pub(crate) fn drawn_scale_for_test(&self, image_id: usize) -> f32 {
+            self.gpu_instances[self.id_to_slot[&image_id] as usize].center_and_scale[3]
+        }
+
         /// Shows one square picture at `position`, from a mid tile or a base
         /// one.
         pub(crate) fn showing_picture_at(position: Vec3, world_size: f32, mid: bool) -> Self {
@@ -4718,6 +4700,17 @@ mod tests {
             }
             assert!(atlas.is_tile_visible_on_base(1));
             atlas
+        }
+    }
+
+    impl BaseBillboardAtlas {
+        /// Installs another tile for the picture of [`Self::showing_picture_at`]
+        /// in place of the one it has.
+        pub(crate) fn replace_tile_for_test(&mut self, source_size: UVec2) {
+            let tile = test_tile(source_size.x, source_size.y, false);
+            let mut bridge = BaseAtlasRenderBridge::default();
+            let mut tiers = BillboardTierStore::default();
+            self.install_tile(1, tile, &mut bridge, None, Vec3::ZERO, &mut tiers);
         }
     }
 
@@ -4929,6 +4922,7 @@ mod tests {
                 BillboardFacingAxis::All,
                 0.0,
                 &bounds,
+                None,
             )
             .expect("should hit near base billboard");
         assert_eq!(hit.image_id, 10);
@@ -4943,6 +4937,7 @@ mod tests {
                 BillboardFacingAxis::All,
                 0.0,
                 &bounds,
+                None,
             )
             .expect("should hit behind billboard");
         assert_eq!(hit2.image_id, 20);
@@ -5224,7 +5219,7 @@ mod tests {
 
     #[test]
     fn sync_base_atlas_frame_updates_uniforms_via_bridge_without_mutating_materials() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins(bevy::asset::AssetPlugin::default())
             .init_asset::<Mesh>()
             .init_asset::<Image>()
@@ -5280,19 +5275,9 @@ mod tests {
             world.insert_resource(buffers);
             world.insert_resource(materials);
         }
-        let cam = app
-            .world_mut()
-            .spawn((
-                Transform::from_translation(Vec3::new(0.0, 0.0, 5.0)),
-                FlyCamera {
-                    yaw: 0.0,
-                    pitch: 0.0,
-                    sensitivity: 0.002,
-                    velocity: Vec3::ZERO,
-                    velocity_response: 6.5,
-                },
-            ))
-            .id();
+        let cam =
+            crate::test_fixtures::camera_at(Transform::from_translation(Vec3::new(0.0, 0.0, 5.0)))
+                .spawn(app.world_mut());
 
         // Drain initial creation events.
         app.update();
@@ -5512,7 +5497,7 @@ mod tests {
         assert_eq!(atlas.mid_allocated_tile_capacity(), 0);
         assert!(atlas.mid_max_tile_capacity() >= 320);
 
-        // Installing first Mid tile grows Mid 0 -> 4 layers (256 tiles) on demand.
+        // Installing first Mid tile grows Mid 0 -> 2 layers (128 tiles) on demand.
         let mk_mid = |has_alpha: bool| EncodedMidTile {
             source_size: UVec2::splat(1024),
             avg_rgba: [120, 120, 120, 255],
@@ -5533,9 +5518,9 @@ mod tests {
             &mut tiers,
         );
         assert_eq!(res, MidInstallOutcome::Installed { evicted: None });
-        assert_eq!(atlas.mid_allocated_tile_capacity(), 256);
+        assert_eq!(atlas.mid_allocated_tile_capacity(), 128);
 
-        // Install 280 tiles total so Mid grows 4 -> 8 layers (512 tiles).
+        // Install 280 tiles total so Mid grows 2 -> 4 -> 6 layers (384 tiles).
         for id in 1..280 {
             let res = atlas.install_mid_tile_with_victim(
                 id,
@@ -5556,10 +5541,10 @@ mod tests {
             );
         }
         assert_eq!(atlas.mid_resident_tile_count(), 280);
-        assert_eq!(atlas.mid_allocated_tile_capacity(), 512);
+        assert_eq!(atlas.mid_allocated_tile_capacity(), 384);
 
         // Mark id=0 (in layer 0!) as Hero-covered so global shrink MUST evict id=0
-        // BEFORE high-value visible tiles sitting in truncated layers 4..7!
+        // BEFORE high-value visible tiles sitting in truncated layers 4..5!
         tiers.set_resident_hero(0, true, Some(4 * 1024 * 1024));
         // Move id=279 very close to the camera so it MUST survive shrink from layer 4 -> layer 0..3!
         atlas.set_position(279, Vec3::new(0.0, 0.0, -5.0), None);
@@ -5581,11 +5566,11 @@ mod tests {
         };
 
         // First establish baseline applied budget at t = 10.0.
+        let mut limit = TextureLimit::default();
+        limit.update(6 * gib, Some(10.0));
         let _ = atlas.enforce_budget_tiered(
-            6 * gib,
+            limit.applied.unwrap(),
             0,
-            false,
-            Some(10.0),
             Some(&view),
             Vec3::ZERO,
             &mut bridge,
@@ -5597,11 +5582,11 @@ mod tests {
         // Live slider shrink to 400 MiB (~4 Mid layers = 256 tiles < 280 resident)
         // at t = 10.1 (within 450 ms debounce -> deferred!).
         let target_shrink_budget = 400 * 1024 * 1024usize;
+        limit.update(target_shrink_budget, Some(10.1));
+        assert_eq!(limit.applied, Some(6 * gib));
         let enf_debounced = atlas.enforce_budget_tiered(
-            target_shrink_budget,
+            limit.applied.unwrap(),
             0,
-            false,
-            Some(10.1),
             Some(&view),
             Vec3::ZERO,
             &mut bridge,
@@ -5614,24 +5599,11 @@ mod tests {
             "slider resize must debounce for 450 ms"
         );
         assert_eq!(atlas.mid_resident_tile_count(), 280);
-        // Symmetric debounce: Hero budget stays on 6 GiB until debounce settles,
-        // while session override or GPU yield bypasses immediately!
-        assert_eq!(
-            atlas.effective_total_budget_bytes(target_shrink_budget, 0, false),
-            6 * gib
-        );
-        assert_eq!(
-            atlas.effective_total_budget_bytes(target_shrink_budget, 0, true),
-            target_shrink_budget
-        );
-        assert_eq!(atlas.effective_total_budget_bytes(0, 0, false), 0);
-
         // After >= 450 ms settle (t = 10.6), shrink applies globally across all layers!
+        limit.update(target_shrink_budget, Some(10.6));
         let enf_applied = atlas.enforce_budget_tiered(
-            target_shrink_budget,
+            limit.applied.unwrap(),
             0,
-            false,
-            Some(10.6),
             Some(&view),
             Vec3::ZERO,
             &mut bridge,
@@ -5653,8 +5625,6 @@ mod tests {
         let enf_cap = atlas.enforce_budget_tiered(
             target_shrink_budget,
             512,
-            false,
-            Some(10.65),
             Some(&view),
             Vec3::ZERO,
             &mut bridge,
@@ -5804,6 +5774,7 @@ mod tests {
             BillboardFacingAxis::All,
             0.0,
             &crate::point_cloud::ViewBounds::default(),
+            None,
         );
         assert_eq!(
             hit.map(|h| h.image_id),
@@ -5829,6 +5800,7 @@ mod tests {
             BillboardFacingAxis::All,
             0.0,
             &crate::point_cloud::ViewBounds::default(),
+            None,
         );
         assert_eq!(
             moved_hit.map(|h| h.image_id),
@@ -5956,8 +5928,6 @@ mod tests {
         let _ = atlas.enforce_budget_tiered(
             gib,
             0,
-            true,
-            Some(1.0),
             None,
             Vec3::ZERO,
             &mut bridge,
@@ -6065,7 +6035,7 @@ mod tests {
             mips: vec![fill; MID_TILE_BC7_BYTES],
         };
 
-        // Fill 257 Mid tiles so Mid grows 0 -> 4 -> 8 layers. Simulate RenderApp
+        // Fill 257 Mid tiles so Mid grows 0 -> 2 -> 4 -> 6 layers. Simulate RenderApp
         // draining earlier uploads so high-layer survivor id=256 is GPU-backed!
         for id in 0..257 {
             let res = atlas.install_mid_tile_with_victim(
@@ -6120,12 +6090,10 @@ mod tests {
             motion_rate: 0.0,
         };
 
-        // Shrink 8 -> 4 Mid layers (400 MiB).
+        // Shrink 6 -> 4 Mid layers (400 MiB).
         let enf = atlas.enforce_budget_tiered(
             400 * 1024 * 1024,
             0,
-            true,
-            Some(1.0),
             Some(&view),
             Vec3::ZERO,
             &mut bridge,
@@ -6200,6 +6168,21 @@ mod tests {
     }
 
     #[test]
+    fn mid_growth_is_proportional_and_respects_the_copy_peak() {
+        let mut layers = 0;
+        let mut copies = 0;
+        while layers < 32 {
+            layers = next_mid_layers(layers, 32, 100, Some(6400)).unwrap();
+            copies += 1;
+        }
+        assert_eq!(copies, 7);
+        assert_eq!(next_mid_layers(0, 32, 100, Some(199)), Ok(1));
+        assert_eq!(next_mid_layers(16, 32, 100, Some(3500)), Ok(19));
+        assert_eq!(next_mid_layers(16, 32, 100, Some(3299)), Err(4000));
+        assert_eq!(next_mid_layers(30, 32, 100, None), Ok(32));
+    }
+
+    #[test]
     fn mid_piggyback_never_grows_growth_respects_vram_ceiling_and_retiring_bytes_sum_per_gen() {
         let mut world = World::new();
         let mut meshes = Assets::<Mesh>::default();
@@ -6268,7 +6251,7 @@ mod tests {
 
         // Normal Mid growth blocked by VRAM ceiling returns `WaitingForGrowthHeadroom`
         // without allocating or overshooting, and sets `mid_growth_pending_bytes`!
-        let step_bytes = 4 * atlas.mid_bytes_per_layer();
+        let step_bytes = 2 * atlas.mid_bytes_per_layer();
         let blocked = atlas.install_mid_tile_with_victim(
             0,
             mk_mid(),
@@ -6278,7 +6261,7 @@ mod tests {
             None,
             true,
             false,
-            Some(step_bytes - 1),
+            Some(step_bytes / 2 - 1),
             &mut tiers,
         );
         assert!(matches!(
@@ -6288,13 +6271,11 @@ mod tests {
         assert_eq!(atlas.mid_allocated_vram_bytes(), 0);
         assert_eq!(atlas.mid_growth_pending_bytes(), step_bytes);
 
-        // No-op `enforce_budget_tiered` with unchanged budget & `immediate_override = true`
+        // No-op `enforce_budget_tiered` with unchanged budget
         // MUST preserve `mid_growth_pending_bytes` so Hero honors the reservation!
         let _ = atlas.enforce_budget_tiered(
             6 * gib,
             0,
-            true,
-            None,
             None,
             Vec3::ZERO,
             &mut bridge,
@@ -6326,9 +6307,9 @@ mod tests {
         assert_eq!(atlas.mid_growth_pending_bytes(), 0);
         assert!(atlas.mid_has_allocated_free_slot());
 
-        // Second growth step (`4 -> 8` layers) MUST charge transient copy peak
-        // `old_vram (4L) + next_vram (8L) = 12L`, not just `8L`!
-        for id in 1..256 {
+        // Second growth step (`2 -> 4` layers) MUST charge transient copy peak
+        // `old_vram (2L) + next_vram (4L) = 6L`, not just `4L`!
+        for id in 1..128 {
             assert_eq!(
                 atlas.install_mid_tile_with_victim(
                     id,
@@ -6346,25 +6327,25 @@ mod tests {
             );
         }
         assert!(!atlas.mid_has_allocated_free_slot());
-        let next_8l = 8 * atlas.mid_bytes_per_layer();
-        let peak_4_plus_8 = step_bytes + next_8l;
-        // Headroom of `8L` alone is NOT enough because old `4L` coexists during copy!
+        let next_4l = 4 * atlas.mid_bytes_per_layer();
+        let peak_2_plus_4 = step_bytes + next_4l;
+        // Headroom of `4L` alone is NOT enough because old `2L` coexists during copy!
         assert_eq!(
             atlas.prepare_mid_slot_headroom(
-                256,
+                128,
                 true,
-                Some(next_8l),
+                Some(next_4l),
                 &mut bridge,
                 Some(&mut materials),
             ),
             MidHeadroomResult::WaitForHeroTrim
         );
-        assert_eq!(atlas.mid_growth_pending_bytes(), peak_4_plus_8);
+        assert_eq!(atlas.mid_growth_pending_bytes(), peak_2_plus_4);
         assert_eq!(
             atlas.prepare_mid_slot_headroom(
-                256,
+                128,
                 true,
-                Some(next_8l),
+                Some(next_4l),
                 &mut bridge,
                 Some(&mut materials),
             ),
@@ -6372,26 +6353,26 @@ mod tests {
         );
         assert_eq!(
             atlas.prepare_mid_slot_headroom(
-                256,
+                128,
                 true,
-                Some(next_8l),
+                Some(next_4l),
                 &mut bridge,
                 Some(&mut materials),
             ),
             MidHeadroomResult::WaitExhaustedUseEviction
         );
-        // With full `4L + 8L` transient peak headroom, growth succeeds!
+        // With full `2L + 4L` transient peak headroom, growth succeeds!
         assert_eq!(
             atlas.prepare_mid_slot_headroom(
-                256,
+                128,
                 true,
-                Some(peak_4_plus_8),
+                Some(peak_2_plus_4),
                 &mut bridge,
                 Some(&mut materials),
             ),
             MidHeadroomResult::Ready
         );
-        assert_eq!(atlas.mid_allocated_vram_bytes(), next_8l);
+        assert_eq!(atlas.mid_allocated_vram_bytes(), next_4l);
 
         // Per-generation retiring VRAM bytes: concurrent Base + Mid releases SUM,
         // and applying gen 1 never clobbers gen 2!
@@ -6481,7 +6462,7 @@ mod tests {
             bc7: true,
             mips: vec![0u8; MID_TILE_BC7_BYTES],
         };
-        // Fill 260 Mid tiles so Mid grows 0 -> 4 -> 8 layers (tile 256..259 in layer 4).
+        // Fill 260 Mid tiles so Mid grows 0 -> 2 -> 4 -> 6 layers (tile 256..259 in layer 4).
         for id in 0..260 {
             assert_eq!(
                 atlas.install_mid_tile_with_victim(
@@ -6503,7 +6484,7 @@ mod tests {
         bridge.pending_mid_atlas_alloc = None;
 
         // Folder closes leaving only 100 points including high-layer ids 256..259,
-        // shrinking Mid from 8 layers -> 2 layers (128 slots) with preserve_tiles = true!
+        // shrinking Mid from 6 layers -> 2 layers (128 slots) with preserve_tiles = true!
         let subset: Vec<BillboardPoint> = points[200..300].to_vec();
         tiers.rebuild_for_points(&subset, false, |_| 4 * 1024 * 1024);
         {

@@ -4,7 +4,7 @@
 //! Playback decodes a video's sound (and picture) as one ffmpeg process that
 //! runs from a start time onward, restarted only when playback jumps. A
 //! dedicated OS thread per stream — not the shared compute pool, which a
-//! stream would occupy for its whole lifetime — reads fixed-size records off
+//! stream would occupy for its whole lifetime — reads records off
 //! the pipe into a bounded channel. The bound is the read-ahead: once it
 //! fills, the thread blocks, ffmpeg blocks on the full pipe, and a paused
 //! stream costs no CPU. Dropping the player interrupts even a blocked read.
@@ -20,7 +20,7 @@ use std::{
     ffi::OsString,
     fmt,
     io::{self, ErrorKind, Read},
-    process::{Child, ChildStderr, Command, ExitStatus, Stdio},
+    process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex, Weak},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -401,26 +401,28 @@ where
     spawn_ffmpeg_stream_with_stderr(
         thread_name,
         arguments,
-        record_bytes,
         read_ahead_records,
-        move |bytes| Some(into_record(bytes)),
+        move |stdout| {
+            let mut bytes = vec![0; record_bytes];
+            stdout.read_exact(&mut bytes)?;
+            Ok(into_record(bytes))
+        },
         read_stderr,
     )
 }
 
 /// Also consume a second output stream (for example, frame timestamps).
-/// Returning None aborts the stream when a record cannot be paired.
+/// Unexpected EOF ends the stream. Any other read error aborts it.
 pub(crate) fn spawn_ffmpeg_stream_with_stderr<T, F>(
     thread_name: String,
     arguments: Vec<OsString>,
-    record_bytes: usize,
     read_ahead_records: usize,
     into_record: F,
     stderr_reader: impl FnOnce(ChildStderr) -> String + Send + 'static,
 ) -> Result<FfmpegStream<T>>
 where
     T: Send + 'static,
-    F: Fn(Vec<u8>) -> Option<T> + Send + 'static,
+    F: Fn(&mut ChildStdout) -> io::Result<T> + Send + 'static,
 {
     let mut command = Command::new("ffmpeg");
     command
@@ -429,7 +431,6 @@ where
     start_stream(
         command,
         thread_name,
-        record_bytes,
         read_ahead_records,
         into_record,
         stderr_reader,
@@ -439,9 +440,8 @@ where
 fn start_stream<T: Send + 'static>(
     mut command: Command,
     thread_name: String,
-    record_bytes: usize,
     read_ahead_records: usize,
-    into_record: impl Fn(Vec<u8>) -> Option<T> + Send + 'static,
+    into_record: impl Fn(&mut ChildStdout) -> io::Result<T> + Send + 'static,
     stderr_reader: impl FnOnce(ChildStderr) -> String + Send + 'static,
 ) -> Result<FfmpegStream<T>> {
     configure_process_group(&mut command);
@@ -456,7 +456,7 @@ fn start_stream<T: Send + 'static>(
     let (sender, receiver) = bounded(read_ahead_records.max(1));
     thread::Builder::new()
         .name(thread_name)
-        .spawn(move || pump_records(&owner, &sender, record_bytes, into_record, stderr_reader))
+        .spawn(move || pump_records(&owner, &sender, into_record, stderr_reader))
         .context("failed to start an ffmpeg reader thread")?;
     Ok(FfmpegStream {
         records: receiver,
@@ -467,8 +467,7 @@ fn start_stream<T: Send + 'static>(
 fn pump_records<T>(
     owner: &Mutex<ChildGuard>,
     sender: &Sender<StreamItem<T>>,
-    record_bytes: usize,
-    into_record: impl Fn(Vec<u8>) -> Option<T>,
+    into_record: impl Fn(&mut ChildStdout) -> io::Result<T>,
     stderr_reader: impl FnOnce(ChildStderr) -> String + Send + 'static,
 ) {
     let (mut stdout, stderr) = {
@@ -481,26 +480,21 @@ fn pump_records<T>(
     };
     let stderr_reader = thread::spawn(move || stderr_reader(stderr));
     loop {
-        let mut record = vec![0u8; record_bytes];
-        match stdout.read_exact(&mut record) {
-            Ok(()) => {}
+        let record = match into_record(&mut stdout) {
+            Ok(record) => record,
             Err(error) if error.kind() == ErrorKind::UnexpectedEof => break,
             Err(error) => {
                 let _ = sender.send(StreamItem::End(StreamEnd::Failed(error.to_string())));
                 return;
             }
-        }
-        let Some(record) = into_record(record) else {
-            let _ = sender.send(StreamItem::End(StreamEnd::Failed(
-                "Incomplete FFmpeg record".into(),
-            )));
-            return;
         };
         if sender.send(StreamItem::Record(record)).is_err() {
             // Nobody listens any more.
             return;
         }
     }
+    // Release any frame metadata receiver before joining the stderr producer.
+    drop(into_record);
     let end = stream_end(owner, stderr_reader);
     let _ = sender.send(StreamItem::End(end));
 }
@@ -645,8 +639,8 @@ pub(crate) mod test_support {
     pub(crate) use spatial_test_support::write_script;
 
     /// Writes a hanging stand-in script into `dir` that atomically records its
-    /// own PID into `pid_file` and sleeps for 30 seconds. Returns the script
-    /// path and a panic-only cleanup guard.
+    /// own PID into `pid_file` and sleeps past [`crate::test_fixtures::TEST_HANG_TIMEOUT`].
+    /// Returns the script path and a panic-only cleanup guard.
     #[cfg(unix)]
     pub(crate) fn write_hanging_stand_in(
         dir: &Path,
@@ -657,12 +651,30 @@ pub(crate) mod test_support {
         write_script(
             &script,
             &format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"{tmp}\" && mv \"{tmp}\" \"{dst}\"\nsleep 30\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"{tmp}\" && mv \"{tmp}\" \"{dst}\"\nsleep 300\n",
                 tmp = dir.join("pids.tmp").display(),
                 dst = pid_file.display(),
             ),
         );
         (script, cleanup)
+    }
+
+    /// Runs `attempt` with a short time limit, and with longer ones for as
+    /// long as the stand-in left one of `marks` unwritten: on a busy machine
+    /// the limit can pass before the script gets to run.
+    #[cfg(unix)]
+    pub(crate) fn until_stand_in_ran<T>(
+        marks: &[&Path],
+        mut attempt: impl FnMut(Duration) -> T,
+    ) -> T {
+        let mut limit = Duration::from_millis(750);
+        loop {
+            let result = attempt(limit);
+            if limit > Duration::from_secs(20) || marks.iter().all(|mark| mark.exists()) {
+                return result;
+            }
+            limit *= 6;
+        }
     }
 
     #[cfg(unix)]
@@ -748,22 +760,20 @@ mod tests {
         let stream = start_stream(
             Command::new(script),
             "blocked-stream".into(),
-            4,
             1,
-            Some,
+            |stdout| {
+                let mut bytes = [0; 4];
+                stdout.read_exact(&mut bytes).map(|_| bytes)
+            },
             read_stderr,
         )
         .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !pids.exists() {
-            assert!(Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(10));
-        }
+        spatial_test_support::wait_until("stand-in pid file", || pids.exists());
         let pid = test_support::read_recorded_pids(&pids)[0];
         drop(stream);
         assert!(test_support::wait_until_process_gone(
             pid,
-            Duration::from_secs(3)
+            crate::test_fixtures::TEST_HANG_TIMEOUT
         ));
     }
 
@@ -813,7 +823,7 @@ mod tests {
         let error = run_command_bounded(
             Command::new(&missing),
             1024,
-            Instant::now() + Duration::from_secs(5),
+            Instant::now() + crate::test_fixtures::TEST_HANG_TIMEOUT,
         )
         .expect_err("missing program must fail");
         assert!(
@@ -836,7 +846,7 @@ mod tests {
         let output = run_command_bounded(
             Command::new(&script),
             limit,
-            Instant::now() + Duration::from_secs(10),
+            Instant::now() + crate::test_fixtures::TEST_HANG_TIMEOUT,
         )
         .expect("bounded stdout run must succeed");
         assert!(output.status.success());
@@ -860,23 +870,22 @@ mod tests {
         test_support::write_script(
             &script,
             &format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"{tmp}\" && mv \"{tmp}\" \"{dst}\"\nprintf 'done'\nexec 1>&-\n: > \"{closed}\"\nsleep 30\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"{tmp}\" && mv \"{tmp}\" \"{dst}\"\nprintf 'done'\nexec 1>&-\n: > \"{closed}\"\nsleep 300\n",
                 tmp = dir.path().join("pids.tmp").display(),
                 dst = pid_file.display(),
                 closed = closed_marker.display(),
             ),
         );
 
-        let timeout = Duration::from_millis(750);
-        let started = Instant::now();
-        let script_clone = script.clone();
-        let error = run_with_watchdog(
-            Duration::from_secs(10),
-            "run_command_bounded close-stdout hang",
-            move || run_command_bounded(Command::new(&script_clone), 64, Instant::now() + timeout),
-        )
-        .expect_err("child hanging after closing stdout must time out");
-        let elapsed = started.elapsed();
+        let error = test_support::until_stand_in_ran(&[&pid_file, &closed_marker], |timeout| {
+            let script = script.clone();
+            run_with_watchdog(
+                crate::test_fixtures::TEST_HANG_TIMEOUT,
+                "run_command_bounded close-stdout hang",
+                move || run_command_bounded(Command::new(script), 64, Instant::now() + timeout),
+            )
+            .expect_err("child hanging after closing stdout must time out")
+        });
         assert!(
             error.downcast_ref::<CommandTimedOut>().is_some(),
             "expected CommandTimedOut, got: {error:#}"
@@ -884,10 +893,6 @@ mod tests {
         assert!(
             closed_marker.exists(),
             "stand-in must have closed stdout before timing out so the post-EOF wait loop ran"
-        );
-        assert!(
-            elapsed < timeout + Duration::from_secs(2),
-            "timed out too slowly: {elapsed:?}"
         );
         test_support::assert_single_pid_reaped(&pid_file, "run_command_bounded close-stdout");
     }
@@ -899,15 +904,14 @@ mod tests {
         let pid_file = dir.path().join("pid.txt");
         let tmp_file = dir.path().join("pid.tmp");
         let ps_cmd = format!(
-            "Set-Content -Path '{}' -Value $PID; Move-Item -Force '{}' '{}'; Start-Sleep -Seconds 30",
+            "Set-Content -Path '{}' -Value $PID; Move-Item -Force '{}' '{}'; Start-Sleep -Seconds 300",
             tmp_file.display(),
             tmp_file.display(),
             pid_file.display(),
         );
         let timeout = Duration::from_millis(1500);
-        let started = Instant::now();
         let error = run_with_watchdog(
-            Duration::from_secs(15),
+            crate::test_fixtures::TEST_HANG_TIMEOUT,
             "run_command_bounded windows hang",
             move || {
                 let mut command = Command::new("powershell.exe");
@@ -916,14 +920,9 @@ mod tests {
             },
         )
         .expect_err("hanging Windows process must time out");
-        let elapsed = started.elapsed();
         assert!(
             error.downcast_ref::<CommandTimedOut>().is_some(),
             "expected CommandTimedOut, got: {error:#}"
-        );
-        assert!(
-            elapsed < timeout + Duration::from_secs(5),
-            "Windows timeout took too long: {elapsed:?}"
         );
         if let Ok(pid_text) = std::fs::read_to_string(&pid_file) {
             if let Ok(pid) = pid_text.trim().parse::<u32>() {

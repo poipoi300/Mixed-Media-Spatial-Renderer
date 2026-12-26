@@ -5,7 +5,9 @@
 //!
 //! A video's strip is shown while any of these hold, whether or not the
 //! video has been started, and whether it plays or is paused:
-//! - the video is selected;
+//! - the video is the only thing selected, or is selected and either under
+//!   the pointer or at least as wide on screen as its strip, so that a group
+//!   seen from afar is not buried under strips;
 //! - one of its sliders is being dragged;
 //! - the pointer moved over the video within the last
 //!   `VIDEO_CONTROLS_AUTO_HIDE_SECONDS` (hovering the strip itself keeps it
@@ -43,28 +45,28 @@ use std::sync::Arc;
 
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
-use bevy::window::{CursorMoved, PrimaryWindow};
-use spatial_viewer_ui::{
-    Action, AudioSettings, ControlInput, PauseMenuState, PlaybackSettings,
-    RenderResolutionSettings, UiInputCapture,
-};
+use bevy::window::CursorMoved;
+use spatial_viewer_ui::hud_style::HudInteraction;
+use spatial_viewer_ui::{Action, AudioSettings, ControlInput, PauseMenuState, PlaybackSettings};
 
 use crate::audio_stream::{
     AudioClock, AudioClockSample, AudioPlaybackState, SoundChoice, SoundTrack,
 };
-use crate::axis_gizmo::cursor_over_axis_gizmo;
 use crate::components::Components;
 use crate::folders::BillboardHover;
 use crate::image_loading::{ImageLoadingState, MediaBillboard, BILLBOARD_VIDEO_TEXTURE_SIDE};
 use crate::image_morph::{ImageMorph, MORPH_CHANNEL};
-use crate::manual_spacing::{cursor_world_ray, nearest_billboard_hit, SelectionState};
+use crate::manual_spacing::SelectionState;
 use crate::media_probe::{MediaProbe, MediaProbes};
 use crate::media_settings::{MediaSettings, VideoFileSettings};
+use crate::scene_pointer::{
+    PointerHit, PointerOwner, PointerTarget, RightDragCursorState, ScenePointer,
+};
 use crate::tier_classifier::BillboardTierStore;
 use crate::video_stream::{PlaybackPosition, VideoPlaybackState};
-use crate::video_strip::{nearest_strip_hit, VideoStripHitQuery};
+use crate::video_strip::VideoStripPart;
 use crate::video_texture::{VideoFrameTexture, VideoFrameUploads};
-use crate::{ExplorerScene, FlyCamera, RightDragCursorState};
+use crate::ExplorerScene;
 
 /// How long a strip stays revealed after the pointer last moved over its
 /// video. Only pointer motion reveals, so flying past videos with a still
@@ -116,12 +118,11 @@ pub(crate) struct VideoPlaybackClock {
     /// The media revision the clock runs for.
     primary_rev: u64,
     pub(crate) time_seconds: f32,
-    duration_seconds: f32,
-    /// Whether `duration_seconds` is the file's, or a stand-in until its
-    /// probe tells (see [`VideoControlsState::learn_durations`]). A clock
-    /// of unknown length records no position: it cannot tell a position
-    /// worth reopening at from one near the end.
-    duration_known: bool,
+    /// `None` until the file's probe tells (see
+    /// [`VideoControlsState::learn_durations`]). A clock of unknown length
+    /// records no position: it cannot tell a position worth reopening at from
+    /// one near the end.
+    duration_seconds: Option<f32>,
     /// Play intent. Only play/pause changes it: seeks keep it, and a slider
     /// drag holds the clock still without touching it (see
     /// [`VideoControlsState::clock_advancing`]).
@@ -144,9 +145,7 @@ impl VideoPlaybackClock {
             && self.primary_rev == billboard.primary_rev
     }
 
-    /// A paused clock at `start_seconds`. A video of unknown length plays as
-    /// one second until its length is learned, and keeps its start time
-    /// until then rather than clamping it to that stand-in.
+    /// A paused clock at `start_seconds`.
     fn new(
         path: Arc<str>,
         settings_key: Arc<str>,
@@ -161,8 +160,7 @@ impl VideoPlaybackClock {
             primary_rev,
             time_seconds: duration_seconds
                 .map_or(start_seconds, |duration| start_seconds.min(duration)),
-            duration_seconds: duration_seconds.unwrap_or(1.0),
-            duration_known: duration_seconds.is_some(),
+            duration_seconds,
             playing: false,
             seek_generation: 0,
             picture_wait_seconds: Some(0.0),
@@ -170,8 +168,7 @@ impl VideoPlaybackClock {
     }
 
     pub(crate) fn learn_duration(&mut self, duration_seconds: f32) {
-        self.duration_seconds = duration_seconds;
-        self.duration_known = true;
+        self.duration_seconds = Some(duration_seconds);
         self.time_seconds = self.time_seconds.min(duration_seconds);
     }
 
@@ -180,17 +177,12 @@ impl VideoPlaybackClock {
     }
 
     pub(crate) fn normalized_time(&self) -> f32 {
-        if self.duration_seconds > 0.0 {
-            (self.time_seconds / self.duration_seconds).clamp(0.0, 1.0)
-        } else {
-            0.0
-        }
+        normalized_time(self.time_seconds, self.duration_seconds)
     }
 
-    /// The video's end, once its length is known; the stand-in length of
-    /// an unknown one must not clamp, stop or wrap its clock.
+    /// The video's end, once its length is known.
     pub(crate) fn end_seconds(&self) -> Option<f32> {
-        self.duration_known.then_some(self.duration_seconds)
+        self.duration_seconds
     }
 
     fn awaiting_picture(&self) -> bool {
@@ -268,22 +260,30 @@ impl VideoPlaybackClock {
         }
     }
 
-    /// The position worth reopening the video at; `None` near either end.
-    fn resume_point(&self) -> Option<f32> {
-        (self.time_seconds >= VIDEO_RESUME_START_MARGIN_SECONDS
-            && self.time_seconds <= self.duration_seconds - VIDEO_RESUME_END_MARGIN_SECONDS)
-            .then_some(self.time_seconds)
+    /// The position worth reopening the video at, `None` near either end;
+    /// `None` at all while its length is unknown.
+    fn resume_point(&self) -> Option<Option<f32>> {
+        let last = self.duration_seconds? - VIDEO_RESUME_END_MARGIN_SECONDS;
+        let worth = (VIDEO_RESUME_START_MARGIN_SECONDS..=last).contains(&self.time_seconds);
+        Some(worth.then_some(self.time_seconds))
     }
 
     /// Records where the video is, exactly, as where to reopen it.
     fn remember_position(&self, settings: &mut MediaSettings) {
-        if self.duration_known {
-            let resume_seconds = self.resume_point();
+        if let Some(resume_seconds) = self.resume_point() {
             settings.update(&self.settings_key, |video| {
                 video.resume_seconds = resume_seconds
             });
         }
     }
+}
+
+/// How far into a video of `duration_seconds` a time is, in 0..1, and at its
+/// start while its length is unknown.
+fn normalized_time(time_seconds: f32, duration_seconds: Option<f32>) -> f32 {
+    duration_seconds
+        .filter(|duration| *duration > 0.0)
+        .map_or(0.0, |duration| (time_seconds / duration).clamp(0.0, 1.0))
 }
 
 /// Where a slider press landed.
@@ -325,11 +325,30 @@ struct SliderDrag {
 pub(crate) struct VideoStripStatus {
     pub normalized_time: f32,
     pub playing: bool,
-    pub time_label: String,
+    pub elapsed: String,
+    /// `None` while the video's length is unknown. Its timeline then shows no
+    /// time and seeks to none.
+    pub total: Option<String>,
     /// Volume slider position; 0 while muted.
     pub volume: f32,
     pub muted: bool,
     pub volume_popup_open: bool,
+    /// Its timeline is being dragged.
+    pub scrubbing: bool,
+    /// The part under the pointer, or being dragged, and whether it is
+    /// pressed.
+    pub engaged: Option<(VideoStripPart, bool)>,
+}
+
+impl VideoStripStatus {
+    /// What the pointer does to a control made of `parts`.
+    pub(crate) fn state_of(&self, parts: &[VideoStripPart]) -> HudInteraction {
+        let engaged = self.engaged.filter(|(part, _)| parts.contains(part));
+        HudInteraction {
+            hovered: engaged.is_some(),
+            pressed: engaged.is_some_and(|(_, pressed)| pressed),
+        }
+    }
 }
 
 /// The video whose volume popup the pointer last hovered, and how long the
@@ -348,9 +367,41 @@ pub(crate) struct VideoControlsState {
     reveal_seconds: HashMap<usize, f32>,
     volume_popup: Option<VolumePopupHover>,
     drag: Option<SliderDrag>,
+    /// The part of a strip the pointer is on, and whether it is pressed.
+    pointer: Option<(usize, VideoStripPart, bool)>,
 }
 
 impl VideoControlsState {
+    /// The pointer is on `part` of the video's strip this frame.
+    pub(crate) fn point_at(&mut self, image_id: usize, part: VideoStripPart, pressed: bool) {
+        self.pointer = Some((image_id, part, pressed));
+    }
+
+    /// The pointer is on no strip, until told otherwise. Returns the part it
+    /// was on.
+    pub(crate) fn point_away(&mut self) -> Option<VideoStripPart> {
+        self.pointer.take().map(|(_, part, _)| part)
+    }
+
+    pub(crate) fn pointed_at(&self) -> bool {
+        self.pointer.is_some()
+    }
+
+    /// The part of the video's strip that shows the pointer on it. A held
+    /// slider does wherever the pointer goes.
+    pub(crate) fn engaged_part(&self, image_id: usize) -> Option<(VideoStripPart, bool)> {
+        match self.dragged_slider() {
+            Some((dragged, slider)) => (dragged == image_id).then_some(match slider {
+                StripSlider::Timeline => (VideoStripPart::TimelineKnob, true),
+                StripSlider::Volume => (VideoStripPart::VolumePopupPanel, true),
+            }),
+            None => self
+                .pointer
+                .filter(|(pointed, ..)| *pointed == image_id)
+                .map(|(_, part, pressed)| (part, pressed)),
+        }
+    }
+
     pub(crate) fn clock_mut(&mut self, image_id: usize) -> &mut VideoPlaybackClock {
         self.clocks.get_mut(&image_id).expect("started video")
     }
@@ -436,11 +487,11 @@ impl VideoControlsState {
             && self.clock(image_id).is_some_and(|clock| clock.playing)
     }
 
-    /// Whether the video's control strip belongs on screen; see the module
-    /// docs for the rules.
-    pub(crate) fn strip_shown(&self, image_id: usize, selected: bool) -> bool {
-        selected
-            || self.reveal_seconds.contains_key(&image_id)
+    /// Whether the video's control strip was called up by the pointer, which
+    /// shows it whatever its size and whether or not it is selected; see the
+    /// module docs for the rules.
+    pub(crate) fn strip_revealed(&self, image_id: usize) -> bool {
+        self.reveal_seconds.contains_key(&image_id)
             || self
                 .drag
                 .as_ref()
@@ -459,33 +510,29 @@ impl VideoControlsState {
     pub(crate) fn strip_status(
         &self,
         image_id: usize,
-        unstarted_duration_seconds: f32,
+        unstarted_duration_seconds: Option<f32>,
         remember_position: bool,
         settings: &VideoFileSettings,
     ) -> VideoStripStatus {
         let muted = settings.silent();
-        let (normalized_time, playing, time_label) = match self.clock(image_id) {
-            Some(clock) => (
-                clock.normalized_time(),
-                clock.playing,
-                format_video_time_label(clock.time_seconds, clock.duration_seconds),
+        let (playing, elapsed, total) = match self.clock(image_id) {
+            Some(clock) => (clock.playing, clock.time_seconds, clock.duration_seconds),
+            None => (
+                false,
+                settings.opening_seconds(remember_position),
+                unstarted_duration_seconds,
             ),
-            None => {
-                let opening_seconds = settings.opening_seconds(remember_position);
-                (
-                    (opening_seconds / unstarted_duration_seconds).clamp(0.0, 1.0),
-                    false,
-                    format_video_time_label(opening_seconds, unstarted_duration_seconds),
-                )
-            }
         };
         VideoStripStatus {
-            normalized_time,
+            normalized_time: normalized_time(elapsed, total),
             playing,
-            time_label,
+            elapsed: format_seconds_mmss(elapsed),
+            total: total.map(format_seconds_mmss),
             volume: if muted { 0.0 } else { settings.volume },
             muted,
             volume_popup_open: self.volume_popup_open(image_id),
+            scrubbing: self.scrubbing_video() == Some(image_id),
+            engaged: self.engaged_part(image_id),
         }
     }
 
@@ -515,15 +562,19 @@ impl VideoControlsState {
         }
     }
 
-    /// Starts a timeline drag on a started video. Playback intent is
-    /// untouched: the clock just holds still until [`Self::end_slider_drag`].
+    /// Starts a timeline drag on a started video of known length. Playback
+    /// intent is untouched: the clock just holds still until
+    /// [`Self::end_slider_drag`].
     pub(crate) fn begin_scrub(&mut self, image_id: usize, grab: ScrubGrab) {
         let Some(clock) = self.clocks.get_mut(&image_id) else {
             return;
         };
+        let Some(duration_seconds) = clock.duration_seconds else {
+            return;
+        };
         let (pointer_offset, deadzone_origin) = match grab {
             ScrubGrab::Track(normalized) => {
-                clock.seek_to(clock.duration_seconds * normalized.clamp(0.0, 1.0));
+                clock.seek_to(duration_seconds * normalized.clamp(0.0, 1.0));
                 (0.0, None)
             }
             ScrubGrab::Knob(normalized) => {
@@ -578,7 +629,10 @@ impl VideoControlsState {
                 let Some(clock) = self.clocks.get_mut(&drag.image_id) else {
                     return;
                 };
-                let time_seconds = clock.duration_seconds * position;
+                let Some(duration_seconds) = clock.duration_seconds else {
+                    return;
+                };
+                let time_seconds = duration_seconds * position;
                 if (time_seconds - clock.time_seconds).abs() > f32::EPSILON {
                     clock.seek_to(time_seconds);
                 }
@@ -653,7 +707,7 @@ impl VideoControlsState {
     /// file's probe found.
     fn learn_durations(&mut self, probes: &MediaProbes) {
         for clock in self.clocks.values_mut() {
-            if clock.duration_known {
+            if clock.duration_seconds.is_some() {
                 continue;
             }
             let probed = probes
@@ -727,7 +781,7 @@ impl VideoPlaybackControl<'_> {
     /// told.
     pub(crate) fn lacks_ffmpeg(&mut self) -> bool {
         let components = self.components.as_deref_mut();
-        components.is_some_and(Components::stops_video)
+        crate::video_frame::outdated_ffmpeg() || components.is_some_and(Components::stops_video)
     }
 
     pub(crate) fn state(&self) -> &VideoControlsState {
@@ -788,15 +842,10 @@ pub(crate) fn start_video(start: VideoStart, billboard: &MediaBillboard, max_tex
         .probes
         .request(&billboard.settings_key, Path::new(&*billboard.path));
     // The catalog's length, else the probe's if the file was probed before.
-    let duration_seconds = billboard
-        .duration_seconds
-        .or_else(|| {
-            start
-                .probes
-                .info(&billboard.settings_key)
-                .and_then(|info| info.duration_seconds)
-        })
-        .map(|duration| duration.max(MIN_VIDEO_DURATION_SECONDS));
+    let duration_seconds = video_duration_seconds(billboard).or_else(|| {
+        let info = start.probes.info(&billboard.settings_key)?;
+        Some(info.duration_seconds?.max(MIN_VIDEO_DURATION_SECONDS))
+    });
     start.video_playback.activate_revision(
         image_id,
         &*billboard.path,
@@ -868,29 +917,11 @@ impl OptionalVideoStillTimes<'_> {
     }
 }
 
-/// Playback length of a video billboard; an unknown duration plays as one
-/// second rather than breaking the slider.
-pub(crate) fn video_duration_seconds(billboard: &MediaBillboard) -> f32 {
+/// Playback length of a video billboard, if the catalog knows it.
+pub(crate) fn video_duration_seconds(billboard: &MediaBillboard) -> Option<f32> {
     billboard
         .duration_seconds
-        .unwrap_or(1.0)
-        .max(MIN_VIDEO_DURATION_SECONDS)
-}
-
-/// Whether a billboard gets a control strip this frame. Hidden billboards
-/// (sliced away or behind the camera) never do.
-pub(crate) fn video_strip_wanted(
-    controls: &VideoControlsState,
-    selection: &SelectionState,
-    billboard: &MediaBillboard,
-    visibility: &Visibility,
-) -> bool {
-    billboard.is_video
-        && *visibility != Visibility::Hidden
-        && controls.strip_shown(
-            billboard.image_id,
-            selection.is_selected(billboard.image_id),
-        )
+        .map(|duration| duration.max(MIN_VIDEO_DURATION_SECONDS))
 }
 
 /// Stops the videos whose billboards unloaded, recording where they were
@@ -919,6 +950,7 @@ pub(crate) fn clear_stale_video_controls(
                 existing
                     .get(id)
                     .is_none_or(|billboard| !clock.matches(billboard))
+                    || crate::video_frame::outdated_ffmpeg()
                     || (video_playback.has_failed(**id) && !audio_playback.may_sound(**id))
             })
             .map(|(&id, _)| id)
@@ -944,12 +976,11 @@ pub(crate) fn clear_stale_video_controls(
 /// Ends a slider drag once the left button is released (or the pause menu
 /// opens), before the strip reads this frame's pointer.
 pub(crate) fn release_slider_drag(
-    input: ControlInput,
-    pause_menu: Res<PauseMenuState>,
+    pointer: Res<ScenePointer>,
     mut controls_state: ResMut<VideoControlsState>,
     mut morph: ResMut<ImageMorph>,
 ) {
-    if pause_menu.paused || !input.pressed(Action::Select) {
+    if !pointer.holds() {
         controls_state.end_slider_drag();
         if let Some(video) = morph.video_mut() {
             video.controls.end_slider_drag();
@@ -958,68 +989,40 @@ pub(crate) fn release_slider_drag(
 }
 
 /// Counts down hover reveals and reveals the video under a moving pointer,
-/// or under the look crosshair while the view is dragged. Only the nearest
-/// billboard under the pointer counts, so an image in front of a video
-/// shields it, and a strip in front of a video shields it too: hovering a
-/// strip is handled by the strip.
-#[allow(clippy::too_many_arguments)]
+/// or under the look crosshair while the view is dragged. Hovering a strip
+/// is handled by the strip.
 pub(crate) fn reveal_hovered_videos(
     time: Res<Time>,
     right_drag: Res<RightDragCursorState>,
     mut cursor_moved: MessageReader<CursorMoved>,
-    pause_menu: Res<PauseMenuState>,
-    ui_capture: Res<UiInputCapture>,
-    render_resolution: Res<RenderResolutionSettings>,
-    scene: Res<ExplorerScene>,
+    pointer: Res<ScenePointer>,
     mut controls_state: ResMut<VideoControlsState>,
-    window_query: Query<&Window, With<PrimaryWindow>>,
-    camera_query: Query<(&Camera, &GlobalTransform), With<FlyCamera>>,
-    billboards: Query<(&MediaBillboard, &GlobalTransform, &Visibility)>,
-    strip_parts: VideoStripHitQuery,
+    billboards: Query<&MediaBillboard>,
     mut morph: ResMut<ImageMorph>,
 ) {
     controls_state.tick_reveals(time.delta_secs());
     // A look drag sweeps the scene under the parked pointer, which moves it
     // over the scene as much as moving the pointer does.
-    let pointer_moved = cursor_moved.read().count() > 0 || right_drag.look_dragging();
-    if !pointer_moved || pause_menu.paused || ui_capture.blocks_world_clicks() {
+    if cursor_moved.read().count() == 0 && !right_drag.look_dragging() {
         return;
     }
-    let Ok(window) = window_query.single() else {
-        return;
-    };
-    if cursor_over_axis_gizmo(window) {
-        return;
-    }
-    let Ok((camera, camera_global)) = camera_query.single() else {
-        return;
-    };
-    let Some((ray_origin, ray_direction)) =
-        cursor_world_ray(window, camera, camera_global, &render_resolution)
-    else {
-        return;
+    let picture = match pointer.owner() {
+        PointerOwner::Space => None,
+        PointerOwner::Target(PointerHit {
+            target: PointerTarget::Picture(image_id),
+            ..
+        }) => Some(*image_id),
+        _ => return,
     };
     if let Some(video) = morph.video_mut() {
         video.controls.reveal(MORPH_CHANNEL);
         return;
     }
-    let Some(hit) = nearest_billboard_hit(
-        ray_origin,
-        ray_direction,
-        scene.billboard_world_size,
-        &billboards,
-    ) else {
-        return;
-    };
-    if nearest_strip_hit(ray_origin, ray_direction, &strip_parts, Some(hit.distance)).is_some() {
-        return;
-    }
-    let image_id = hit.image_id;
-    let is_video = billboards
+    let video = billboards
         .iter()
-        .any(|(billboard, _, _)| billboard.image_id == image_id && billboard.is_video);
-    if is_video {
-        controls_state.reveal(image_id);
+        .find(|billboard| billboard.is_video && Some(billboard.image_id) == picture);
+    if let Some(video) = video {
+        controls_state.reveal(video.image_id);
     }
 }
 
@@ -1190,10 +1193,9 @@ pub(crate) fn remember_playback_positions(
         return;
     }
     for (image_id, clock) in controls_state.clock_per_file() {
-        if !clock.duration_known {
+        let Some(resume_seconds) = clock.resume_point() else {
             continue;
-        }
-        let resume_seconds = clock.resume_point();
+        };
         let remembered = media_settings.video(&clock.settings_key).resume_seconds;
         let stale = match (remembered, resume_seconds) {
             (Some(remembered), Some(current)) if controls_state.clock_advancing(image_id) => {
@@ -1276,11 +1278,13 @@ pub(crate) fn apply_video_playback_frame(
             continue;
         };
         let at_target = video_playback.shows_frame_at(image_id, clock.time_seconds);
+        let size = frame.size;
+        let displayed = frame.displayed;
         let assets = &mut billboard.surface_assets;
         let drawn_texture = frame_texture.and_then(|frame_texture| {
             let texture = assets.texture_handle.as_ref()?;
             frame_texture
-                .is(texture, frame.side)
+                .is(texture, size)
                 .then_some((texture, frame_texture))
         });
         let (texture, refresh_geometry) = match drawn_texture {
@@ -1299,18 +1303,19 @@ pub(crate) fn apply_video_playback_frame(
                 };
                 let (frame_texture, texture) = VideoFrameTexture::reserve(
                     &images,
-                    frame.side,
+                    size,
                     at_target.then_some(clock.seek_generation),
                 );
                 material.base_color_texture = Some(texture.clone());
                 assets.texture_handle = Some(texture.clone());
-                // Playback frames already include their letterbox padding.
-                // A cropped poster's child transform would shrink them twice.
                 if let Some(surface) = assets.entity {
-                    commands.entity(surface).insert(Transform::IDENTITY);
+                    commands
+                        .entity(surface)
+                        .insert(crate::image_loading::video_surface_transform(displayed));
                 }
                 commands.entity(entity).insert(frame_texture);
-                let frame_bytes = frame.side as usize * frame.side as usize * 4;
+                let frame_bytes = crate::media_decode::BillboardTextureFormat::Rgba8
+                    .surface_bytes(size.x, size.y);
                 if let Some(loading) = loading.as_deref_mut() {
                     loading.update_resident_video_texture(
                         image_id,
@@ -1323,18 +1328,7 @@ pub(crate) fn apply_video_playback_frame(
                 (texture, true)
             }
         };
-        let video = probe.info().and_then(|info| info.video.as_ref());
-        let probed_size = video.map(|video| UVec2::new(video.width, video.height));
-        // Transparency of the video's own cannot be told from padding, so the
-        // bounds of a stream with an alpha channel only follow a seek. They
-        // would chase whatever moves in it otherwise.
-        let picture_size = if video.is_some_and(|video| video.opaque) {
-            frame.opaque_stream_picture_size(probed_size)
-        } else if refresh_geometry {
-            frame.video_picture_size(probed_size)
-        } else {
-            None
-        };
+        let picture_size = refresh_geometry.then_some(displayed);
         if let Some(size) = picture_size {
             if dragged == Some(image_id) {
                 *held_size = Some((image_id, size));
@@ -1383,14 +1377,6 @@ pub(crate) fn ray_rect_hit(
     }
     let world_hit = transform.transform_point(local_hit.extend(0.0));
     Some(((world_hit - ray_origin).length(), local_hit))
-}
-
-pub(crate) fn format_video_time_label(elapsed_seconds: f32, duration_seconds: f32) -> String {
-    format!(
-        "{} / {}",
-        format_seconds_mmss(elapsed_seconds),
-        format_seconds_mmss(duration_seconds)
-    )
 }
 
 pub(crate) fn format_seconds_mmss(seconds: f32) -> String {
@@ -1457,7 +1443,7 @@ mod tests {
         controls.start_clock(VIDEO, &key, duration, 0.0);
         let mut playback = VideoPlaybackState::default();
         playback.activate(VIDEO, path, 128);
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.insert_resource(probes)
             .insert_resource(controls)
             .insert_resource(playback)
@@ -1502,14 +1488,20 @@ mod tests {
     fn picture_in_frame(world: &World, billboard: Entity) -> (URect, u32) {
         let billboard = world.get::<MediaBillboard>(billboard).unwrap();
         let texture = billboard.surface_assets.texture_handle.as_ref().unwrap();
-        let (pixels, side) = world
+        let frame = world
             .resource::<VideoFrameUploads>()
-            .queued_pixels(texture)
+            .queued_frame(texture)
             .unwrap();
-        let picture = crate::media_decode::DecodedImage::video_letterboxed(side, pixels.to_vec())
-            .atlas_content
-            .expect("a fixture frame has visible pixels");
-        (picture, side)
+        let size = frame.size;
+        assert_eq!(frame.planes.len(frame.source), Some(frame.bytes.len()));
+        let surface = world
+            .get::<Transform>(billboard.surface_assets.entity.unwrap())
+            .unwrap();
+        assert_eq!(
+            surface.scale.truncate(),
+            frame.source.as_vec2() / frame.source.max_element() as f32
+        );
+        (URect::from_corners(UVec2::ZERO, size), size.max_element())
     }
 
     /// Checks the picking bounds and the control strip against the pixels of
@@ -1537,14 +1529,100 @@ mod tests {
         let strip = place_strip_on_picture(&Transform::IDENTITY, half_extents);
         let strip_bottom =
             strip.transform.translation.y - STRIP_HEIGHT * 0.5 * strip.transform.scale.y;
-        assert!((strip_bottom + picture_extents.y).abs() < 1e-4);
+        let above_edge = strip_bottom + picture_extents.y;
+        assert!((0.0..STRIP_HEIGHT * strip.transform.scale.y).contains(&above_edge));
         assert!(strip.width * strip.transform.scale.x <= 2.0 * picture_extents.x + 1e-4);
     }
 
     #[test]
-    fn display_matrix_keeps_playback_picking_and_strip_on_the_picture() {
-        use std::time::{Duration, Instant};
+    fn two_due_frames_over_the_poster_budget_both_reach_the_screen() {
+        use crate::image_loading::{BillboardSurfaceAssets, FrameUploadBudget};
+        bevy::tasks::AsyncComputeTaskPool::get_or_init(|| {
+            bevy::tasks::TaskPoolBuilder::new().num_threads(2).build()
+        });
+        let (mut app, first) = app_playing("unreadable.mp4".into(), false, 10.);
+        app.init_resource::<FrameUploadBudget>();
+        let world = app.world_mut();
+        let key = world
+            .get::<MediaBillboard>(first)
+            .unwrap()
+            .settings_key
+            .clone();
+        let other = VIDEO + 1;
+        world
+            .resource_mut::<VideoControlsState>()
+            .start_clock(other, &key, Some(10.), 0.);
+        let material = world
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial::default());
+        let second = world
+            .spawn(MediaBillboard {
+                image_id: other,
+                point_key: None,
+                primary_rev: 0,
+                settings_key: key.clone(),
+                path: key,
+                is_video: true,
+                duration_seconds: Some(10.),
+                source_size: None,
+                texture_side: 1024,
+                surface_assets: BillboardSurfaceAssets {
+                    entity: None,
+                    material_handle: Some(material),
+                    texture_handle: None,
+                },
+            })
+            .id();
+        for id in [VIDEO, other] {
+            world
+                .resource_mut::<VideoPlaybackState>()
+                .queue_test_frame(id);
+        }
+        app.update();
+        for id in [first, second] {
+            assert!(app.world().get::<VideoFrameTexture>(id).is_some());
+        }
+    }
 
+    #[test]
+    fn video_poster_interpolates_chroma_at_the_playback_sample_location() {
+        let Some(fixtures) = rotation_fixtures() else {
+            return;
+        };
+        // Samples at a corner and two edges of the yellow box, as the shader
+        // draws them. They turn with the picture, including orientation
+        // signalled only on the first decoded frame.
+        let samples = [
+            ([87, 20], [218, 219, 255]),
+            ([50, 20], [239, 241, 115]),
+            ([87, 40], [226, 226, 227]),
+        ];
+        let mut wrong = Vec::new();
+        for rotation in ["0", "90", "180", "270", "sei-90", "sei-270"] {
+            let path = fixtures.join(format!("video-{rotation}.mp4"));
+            let (info, _, _) = crate::media_probe::probe_video_target(&path).unwrap();
+            let video = info.video.unwrap();
+            let poster =
+                crate::media_decode::single_video_preview(&path, 320, video.chroma).unwrap();
+            for ([x, y], rgb) in samples {
+                let [x, y] = match rotation {
+                    "90" | "sei-90" => [y, 319 - x],
+                    "180" => [319 - x, 179 - y],
+                    "270" | "sei-270" => [179 - y, x],
+                    _ => [x, y],
+                };
+                let index = poster.stride() * y + x * 4;
+                let actual = &poster.rgba[index..index + 3];
+                if actual.iter().zip(rgb).any(|(a, b)| a.abs_diff(b) > 2) {
+                    wrong.push(format!("{rotation} at {x},{y}: {actual:?}, not {rgb:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("; "));
+    }
+
+    #[test]
+    fn display_matrix_keeps_playback_picking_and_strip_on_the_picture() {
         let Some(fixtures) = rotation_fixtures() else {
             return;
         };
@@ -1556,8 +1634,8 @@ mod tests {
             ("sei-90", true, (180, 320), None),
             ("sei-270", true, (180, 320), None),
             ("two-tracks", true, (180, 320), None),
-            ("two-tracks", false, (72, 128), None),
-            ("seek", true, (640, 360), Some((96, 128))),
+            ("two-tracks", false, (180, 320), None),
+            ("seek", true, (640, 360), Some((480, 640))),
         ] {
             let path = fixtures.join(format!("video-{name}.mp4"));
             let duration = if after_seek.is_some() { 4.0 } else { 1.0 };
@@ -1571,22 +1649,19 @@ mod tests {
                         .resource_mut::<VideoControlsState>()
                         .seek_by(VIDEO, 2.2);
                 }
-                let deadline = Instant::now() + Duration::from_secs(10);
-                while app
-                    .world()
-                    .get::<VideoFrameTexture>(billboard)
-                    .is_none_or(|texture| {
-                        texture.geometry_seek_generation != Some(generation as u64)
-                    })
-                {
-                    app.update();
-                    assert!(Instant::now() < deadline, "no playback frame for {name}");
-                    std::thread::sleep(Duration::from_millis(2));
-                }
+                crate::test_fixtures::advance_frames_until(
+                    &mut app,
+                    &format!("playback frame for {name}"),
+                    |app| {
+                        app.world()
+                            .get::<VideoFrameTexture>(billboard)
+                            .is_some_and(|texture| {
+                                texture.geometry_seek_generation == Some(generation as u64)
+                            })
+                    },
+                );
                 let world = app.world();
                 let shown = world.get::<MediaBillboard>(billboard).unwrap();
-                let surface = shown.surface_assets.entity.unwrap();
-                assert_eq!(world.get::<Transform>(surface), Some(&Transform::IDENTITY));
                 assert_eq!(shown.source_size, Some(UVec2::new(width, height)), "{name}");
                 assert_bounds_fit_the_frame(world, billboard, name);
             }
@@ -1596,36 +1671,32 @@ mod tests {
     /// Plays the clip until `end_seconds`, half a frame at a time and each only
     /// once its frame is there.
     fn play_to(app: &mut App, end_seconds: f32, mut each_step: impl FnMut(&mut World, f32)) {
-        use std::time::{Duration, Instant};
-
         let settings = MediaSettings::in_memory();
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            app.update();
-            let world = app.world_mut();
-            let mut controls = world.resource_mut::<VideoControlsState>();
-            let clock = controls.clock_mut(VIDEO);
-            clock.playing = true;
-            let seconds = clock.time_seconds;
-            each_step(world, seconds);
-            world.resource_scope(|world, mut controls: Mut<VideoControlsState>| {
-                let playback = world.resource::<VideoPlaybackState>();
-                if playback.shows_frame_at(VIDEO, seconds) {
-                    if seconds >= end_seconds {
-                        controls.clock_mut(VIDEO).playing = false;
-                    } else {
-                        let shown = |_, _| true;
-                        controls.advance_clocks(0.1, &settings, |_, _| AudioClock::Free, shown);
+        crate::test_fixtures::advance_frames_until_some(
+            app,
+            &format!("playback reaching {end_seconds} s"),
+            |app| {
+                let world = app.world_mut();
+                let mut controls = world.resource_mut::<VideoControlsState>();
+                let clock = controls.clock_mut(VIDEO);
+                clock.playing = true;
+                let seconds = clock.time_seconds;
+                each_step(world, seconds);
+                world.resource_scope(|world, mut controls: Mut<VideoControlsState>| {
+                    let playback = world.resource::<VideoPlaybackState>();
+                    if playback.shows_frame_at(VIDEO, seconds) {
+                        if seconds >= end_seconds {
+                            controls.clock_mut(VIDEO).playing = false;
+                        } else {
+                            let shown = |_, _| true;
+                            controls.advance_clocks(0.1, &settings, |_, _| AudioClock::Free, shown);
+                        }
                     }
-                }
-            });
-            let clock = app.world().resource::<VideoControlsState>().clock(VIDEO);
-            if !clock.unwrap().playing {
-                return;
-            }
-            assert!(Instant::now() < deadline, "stuck at {seconds} s");
-            std::thread::sleep(Duration::from_millis(2));
-        }
+                });
+                let clock = app.world().resource::<VideoControlsState>().clock(VIDEO);
+                (!clock.unwrap().playing).then_some(())
+            },
+        );
     }
 
     #[test]
@@ -1664,8 +1735,9 @@ mod tests {
             let strip = place_strip_on_picture(&Transform::IDENTITY, half_extents);
             let layout = StripLayout {
                 width: strip.width,
-                label_width: 80.0,
-                volume_popup_upward: strip.volume_popup_upward,
+                time_characters: 4,
+                has_total: true,
+                popups_upward: strip.popups_upward,
             };
             [0.0, 1.0].map(|end| {
                 let end = layout.volume().at(end).extend(0.0);
@@ -1683,7 +1755,7 @@ mod tests {
             app.update();
         };
         let landscape = Some(UVec2::new(640, 360));
-        let portrait = Some(UVec2::new(96, 128));
+        let portrait = Some(UVec2::new(480, 640));
 
         play_to(&mut app, 1.0, |_, _| {});
         assert_eq!(source_size(&app), landscape);
@@ -1710,7 +1782,7 @@ mod tests {
 
         // A held timeline seeks to the other shape, and back.
         let show = |app: &mut App| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let deadline = std::time::Instant::now() + crate::test_fixtures::TEST_HANG_TIMEOUT;
             loop {
                 app.update();
                 let world = app.world();
@@ -1761,7 +1833,17 @@ mod tests {
             if world.get::<VideoFrameTexture>(billboard).is_some() {
                 let shown = world.get::<MediaBillboard>(billboard).unwrap();
                 assert_eq!(shown.source_size, Some(UVec2::new(128, 72)), "{seconds} s");
-                let shape = picture_in_frame(world, billboard).0.size();
+                let size = picture_in_frame(world, billboard).0.size();
+                let frame = world
+                    .resource::<VideoFrameUploads>()
+                    .queued_frame(shown.surface_assets.texture_handle.as_ref().unwrap())
+                    .unwrap();
+                let rows = frame
+                    .bytes
+                    .chunks_exact(size.x as usize * 4)
+                    .filter(|row| row[3] != 0)
+                    .count();
+                let shape = UVec2::new(size.x, rows as u32);
                 if shapes.last() != Some(&shape) {
                     shapes.push(shape);
                 }
@@ -1772,28 +1854,17 @@ mod tests {
 
     #[test]
     fn poster_arrival_keeps_playing_and_primary_replacement_clears_the_clock() {
-        use crate::image_loading::{BillboardPoint, BillboardSurfaceAssets};
+        use crate::image_loading::BillboardSurfaceAssets;
 
-        let mut point = BillboardPoint {
-            semantic_target_eligible: false,
-            image_id: VIDEO,
-            path: path(),
-            display_face_path: Some(path()),
-            point_key: Some("clip".into()),
-            status: spatial_api::PointStatus::Ready,
-            position: Vec3::ZERO,
-            metric_position: None,
-            scale: 1.0,
-            score: None,
-            is_query: false,
-            is_video: true,
-            duration_seconds: Some(10.0),
-            source_size: None,
-            coordinate_labels: [None, None, None],
-            media_rev: 1,
-            primary_rev: 1,
-            tile: None,
-        };
+        let mut point = crate::test_fixtures::point_with(VIDEO, Vec3::ZERO, |point| {
+            point.path = path();
+            point.display_face_path = Some(path());
+            point.point_key = Some("clip".into());
+            point.is_video = true;
+            point.duration_seconds = Some(10.0);
+            point.media_rev = 1;
+            point.primary_rev = 1;
+        });
         let mut billboard = MediaBillboard {
             image_id: VIDEO,
             point_key: point.point_key.clone(),
@@ -1817,7 +1888,7 @@ mod tests {
                 2.0,
             )
             .playing = true;
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.insert_resource(controls)
             .init_resource::<VideoPlaybackState>()
             .insert_resource(AudioPlaybackState::without_output())
@@ -1857,8 +1928,6 @@ mod tests {
 
     #[test]
     fn a_video_with_nothing_to_play_stops_and_can_be_tried_again() {
-        use std::time::{Duration, Instant};
-
         bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
         let folder = crate::ffmpeg_pipe::test_support::TempDirGuard::new("nothing_to_play");
         let path = folder.path().join("clip.mp4");
@@ -1887,12 +1956,7 @@ mod tests {
                 let controls = app.world().resource::<VideoControlsState>();
                 controls.clock(VIDEO).is_some()
             };
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while started(&app) {
-                assert!(Instant::now() < deadline, "still said to play");
-                app.update();
-                std::thread::sleep(Duration::from_millis(2));
-            }
+            crate::test_fixtures::advance_frames_until(&mut app, "video stop", |app| !started(app));
             for _ in 0..5 {
                 app.update();
             }
@@ -1924,11 +1988,6 @@ mod tests {
     #[test]
     fn format_seconds_mmss_includes_hours_when_needed() {
         assert_eq!(format_seconds_mmss(3661.0), "1:01:01");
-    }
-
-    #[test]
-    fn format_video_time_label_joins_elapsed_and_total() {
-        assert_eq!(format_video_time_label(12.0, 65.0), "0:12 / 1:05");
     }
 
     #[test]
@@ -2089,25 +2148,21 @@ mod tests {
     }
 
     #[test]
-    fn strips_show_for_selected_scrubbed_or_recently_hovered_videos() {
+    fn strips_are_revealed_for_scrubbed_or_recently_hovered_videos() {
         let mut state = VideoControlsState::default();
-        // An untouched poster shows when selected or hovered.
-        assert!(!state.strip_shown(VIDEO, false));
-        assert!(state.strip_shown(VIDEO, true));
-
-        // Started, playing or paused, it follows the same rules.
+        assert!(!state.strip_revealed(VIDEO));
+        // Playing or paused, a video follows the same rules.
         state.start_clock(VIDEO, &path(), Some(10.0), 0.0);
         for playing in [false, true] {
             state.set_playing(VIDEO, playing);
-            assert!(!state.strip_shown(VIDEO, false));
-            assert!(state.strip_shown(VIDEO, true));
+            assert!(!state.strip_revealed(VIDEO));
             state.reveal(VIDEO);
-            assert!(state.strip_shown(VIDEO, false));
+            assert!(state.strip_revealed(VIDEO));
             state.tick_reveals(VIDEO_CONTROLS_AUTO_HIDE_SECONDS);
-            assert!(!state.strip_shown(VIDEO, false));
+            assert!(!state.strip_revealed(VIDEO));
         }
         state.begin_scrub(VIDEO, ScrubGrab::Knob(0.0));
-        assert!(state.strip_shown(VIDEO, false));
+        assert!(state.strip_revealed(VIDEO));
     }
 
     #[test]
@@ -2117,7 +2172,7 @@ mod tests {
         state.begin_volume_drag(VIDEO, &path(), 0.4, &mut settings);
         assert_eq!(settings.video(PATH).volume, 0.4);
         assert!(state.clock_advancing(VIDEO));
-        assert!(state.strip_shown(VIDEO, false));
+        assert!(state.strip_revealed(VIDEO));
         state.drag_slider_to(1.3, &mut settings);
         assert_eq!(settings.video(PATH).volume, 1.0);
         state.drag_slider_to(0.8, &mut settings);
@@ -2128,7 +2183,7 @@ mod tests {
         state.forget(VIDEO);
         let renumbered = VIDEO + 1;
         state.start_clock(renumbered, &path(), Some(10.0), 0.0);
-        let status = state.strip_status(renumbered, 10.0, true, &settings.video(PATH));
+        let status = state.strip_status(renumbered, Some(10.0), true, &settings.video(PATH));
         assert_eq!(status.volume, 0.8);
     }
 
@@ -2138,7 +2193,7 @@ mod tests {
         let mut video = VideoFileSettings::default();
         video.set_volume(0.6);
         video.toggle_mute();
-        let status = state.strip_status(VIDEO, 10.0, true, &video);
+        let status = state.strip_status(VIDEO, Some(10.0), true, &video);
         assert!(status.muted);
         assert_eq!(status.volume, 0.0);
     }
@@ -2148,7 +2203,7 @@ mod tests {
         let mut settings = MediaSettings::in_memory();
         let mut state = state_with_playing_video();
         state.hover_volume(VIDEO);
-        let status = state.strip_status(VIDEO, 10.0, true, &VideoFileSettings::default());
+        let status = state.strip_status(VIDEO, Some(10.0), true, &VideoFileSettings::default());
         assert!(status.volume_popup_open);
         state.tick_reveals(VIDEO_VOLUME_POPUP_LINGER_SECONDS * 0.5);
         assert!(state.volume_popup_open(VIDEO));
@@ -2171,11 +2226,11 @@ mod tests {
         let mut state = state_with_playing_video();
         let resume_point =
             |state: &VideoControlsState| state.clock(VIDEO).expect("started").resume_point();
-        assert_eq!(resume_point(&state), None);
+        assert_eq!(resume_point(&state), Some(None));
         state.seek_by(VIDEO, 3.0);
-        assert_eq!(resume_point(&state), Some(3.0));
+        assert_eq!(resume_point(&state), Some(Some(3.0)));
         state.seek_by(VIDEO, 4.0);
-        assert_eq!(resume_point(&state), None);
+        assert_eq!(resume_point(&state), Some(None));
     }
 
     #[test]
@@ -2203,14 +2258,15 @@ mod tests {
             resume_seconds: Some(4.0),
             ..VideoFileSettings::default()
         };
-        let status = state.strip_status(VIDEO, 10.0, true, &video);
+        let status = state.strip_status(VIDEO, Some(10.0), true, &video);
         assert_eq!(status.normalized_time, 0.4);
-        assert_eq!(status.time_label, "0:04 / 0:10");
+        assert_eq!(status.elapsed, "0:04");
+        assert_eq!(status.total.as_deref(), Some("0:10"));
         assert!(!status.playing);
 
-        let forgetting = state.strip_status(VIDEO, 10.0, false, &video);
+        let forgetting = state.strip_status(VIDEO, Some(10.0), false, &video);
         assert_eq!(forgetting.normalized_time, 0.0);
-        assert_eq!(forgetting.time_label, "0:00 / 0:10");
+        assert_eq!(forgetting.elapsed, "0:00");
     }
 
     #[test]
@@ -2329,7 +2385,7 @@ mod tests {
         state.begin_scrub(VIDEO, ScrubGrab::Knob(0.0));
         state.forget(VIDEO);
         assert!(state.clock(VIDEO).is_none());
-        assert!(!state.strip_shown(VIDEO, false));
+        assert!(!state.strip_revealed(VIDEO));
         assert!(!state.volume_popup_open(VIDEO));
         assert_eq!(state.scrubbing_video(), None);
     }

@@ -3,13 +3,14 @@ use crate::folders::{FolderKey, ManualPlacement};
 use crate::{
     catalog_load::{
         apply_control_submit_requests,
-        tests::{catalog_app, test_snapshot},
+        tests::{catalog_app, fills_the_view, part_of_view_filled, settle_folders, test_snapshot},
     },
     effects::absolute_test_path,
     image_loading::make_test_resident,
     manual_spacing::SelectionState,
-    tests::test_scene,
+    test_fixtures::empty_scene as test_scene,
 };
+use bevy::winit::{UpdateMode, WinitSettings};
 use spatial_api::{ControlValue, ControlValues, PointStatus, SourceEntry, ViewKeyInput};
 use spatial_viewer_ui::StartMenuState;
 use std::{
@@ -116,8 +117,8 @@ fn session_app() -> App {
     app.insert_resource(ArrangementStore::in_memory())
         .init_resource::<ViewSettings>()
         .init_resource::<ViewerNotices>()
-        .init_resource::<TrajectoryPaths>()
-        .init_resource::<CameraFlight>()
+        .init_resource::<crate::trajectories::TrajectoryPaths>()
+        .init_resource::<crate::fit_view::CameraFlight>()
         .init_resource::<SessionHudState>()
         .add_systems(
             Update,
@@ -132,6 +133,37 @@ fn install_test_stream(app: &mut App) -> crossbeam_channel::Sender<StreamUpdate>
     session.source_request = Some(ProjectionRequest::new(10));
     app.insert_resource(session);
     send
+}
+
+#[test]
+fn host_snapshot_wakes_the_viewer_on_the_frame_that_applies_it() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    app.add_plugins(crate::frame_pacing::schedule_frames);
+    for _ in 0..24 {
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_millis(50));
+        app.update();
+    }
+    assert!(matches!(
+        app.world().resource::<WinitSettings>().focused_mode,
+        UpdateMode::Reactive { .. }
+    ));
+    send(&stream, snapshot(1, 1, &[(1, [0.; 3])]));
+    app.update();
+    assert_eq!(
+        app.world()
+            .resource::<ExplorerScene>()
+            .projection
+            .points
+            .len(),
+        1
+    );
+    assert_eq!(
+        app.world().resource::<WinitSettings>().focused_mode,
+        UpdateMode::Continuous
+    );
 }
 
 fn connect_test_stream(session: &mut SessionStreamTask) -> crossbeam_channel::Sender<StreamUpdate> {
@@ -234,6 +266,19 @@ fn startup_snapshot(panel: ControlPanel, settled: bool) -> CatalogStreamEvent {
         *complete = settled;
     }
     event
+}
+
+#[test]
+fn a_view_that_holds_still_does_not_move_whatever_the_length_of_its_rotation() {
+    let mut cadence = ViewportCadence::default();
+    // What rounding leaves of a rotation turned many times over.
+    let pose =
+        Transform::from_rotation(crate::camera_look::fly_camera_rotation(0.7, -0.3) * 0.999_99);
+    let at = Duration::from_millis;
+    cadence.update_motion(at(0), &pose, true, false);
+    assert!(!cadence.update_motion(at(16), &pose, true, false));
+    let turned = pose.with_rotation(Quat::from_rotation_y(0.01) * pose.rotation);
+    assert!(cadence.update_motion(at(32), &turned, true, false));
 }
 
 #[test]
@@ -352,10 +397,12 @@ fn stop_before_the_first_baseline_cancels_the_new_host_session() {
         let (route, _) = read_request(&mut stream);
         assert!(route.starts_with("POST /catalog/stream"));
         posted.send(()).unwrap();
-        stopped.recv_timeout(Duration::from_secs(2)).unwrap();
+        stopped
+            .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
+            .unwrap();
         write_stream(&mut stream, &[snapshot(1, 1, &[])], false);
         assert!(listener.set_nonblocking(true).is_ok());
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let deadline = std::time::Instant::now() + crate::test_fixtures::TEST_HANG_TIMEOUT;
         let mut cancel = loop {
             match listener.accept() {
                 Ok((socket, _)) => break socket,
@@ -384,7 +431,9 @@ fn stop_before_the_first_baseline_cancels_the_new_host_session() {
         .capabilities
         .insert(CAPABILITY_SESSION_LOAD_CONTROL.into());
     session.start(client.clone(), ProjectionRequest::new(10), None);
-    requested.recv_timeout(Duration::from_secs(2)).unwrap();
+    requested
+        .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
+        .unwrap();
     session.stop_loading(&client);
     send_baseline.send(()).unwrap();
     server.join().unwrap();
@@ -425,7 +474,7 @@ fn initial_baseline_keeps_stop_available_while_progressive_points_arrive() {
     );
     let menu = app.world().resource::<StartMenuState>();
     assert!(menu.loading);
-    assert_eq!(menu.status, "Fetching page 2");
+    assert_eq!(menu.status.text, "Fetching page 2");
 
     let mut settled = delta(1, 1);
     if let CatalogStreamEvent::Delta { complete, .. } = &mut settled {
@@ -461,7 +510,7 @@ fn source_error_stays_visible_when_the_load_settles() {
     app.update();
     let menu = app.world().resource::<StartMenuState>();
     assert!(!menu.loading);
-    assert_eq!(menu.status, "Fixture ingest failed");
+    assert_eq!(menu.status, StatusLine::error("Fixture ingest failed"));
 }
 
 #[test]
@@ -476,7 +525,7 @@ fn capabilities_gate_session_mode_and_allow_rootless_startup() {
         )
         .is_none());
     }
-    let mut app = App::new();
+    let mut app = crate::test_fixtures::bare_app();
     let mut menu = StartMenuState::default();
     assert!(!menu.has_sources());
     menu.rootless = session().rootless();
@@ -569,7 +618,7 @@ fn promotion_and_resync_keep_resident_siblings_and_release_only_removed_assets()
     let session = app.world().resource::<SessionStreamTask>();
     assert_eq!(session.frame.as_ref().unwrap().epoch, 2);
     assert_eq!(session.last_activity_seq, 1);
-    assert_eq!(session.gpu_policy(mib_bytes(6144)), (mib_bytes(512), false));
+    assert_eq!(session.gpu_policy(), (Some(mib_bytes(512)), false));
 
     let mut remove = delta(2, 1);
     if let CatalogStreamEvent::Delta {
@@ -871,6 +920,7 @@ fn saved_camera_waits_for_completion_and_respects_user_movement() {
             position: [5000.0, 2.0, 3.0],
             yaw: 0.4,
             pitch: 0.1,
+            roll: 0.0,
             base_speed: 8.0,
         };
         app.world_mut()
@@ -1130,7 +1180,7 @@ fn rootless_startup_restores_saved_sources_and_prefers_performance_roots() {
     for roots in [None, Some(r#"["/performance"]"#)] {
         let saved = || vec![spatial_viewer_ui::local_folder_entry("/saved")];
         let sources = crate::startup_sources(roots, saved).unwrap();
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         let mut menu = StartMenuState::default();
         menu.rootless = true;
         app.insert_resource(menu)
@@ -1161,7 +1211,7 @@ fn rootless_startup_restores_saved_sources_and_prefers_performance_roots() {
 
 fn read_request(socket: &mut TcpStream) -> (String, Vec<u8>) {
     socket
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(crate::test_fixtures::TEST_HANG_TIMEOUT))
         .unwrap();
     let mut reader = BufReader::new(socket);
     let mut request = String::new();
@@ -1207,15 +1257,9 @@ fn write_stream(socket: &mut TcpStream, events: &[CatalogStreamEvent], keep_open
 }
 
 fn advance_until(app: &mut App, condition: impl Fn(&App) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        app.update();
-        if condition(app) {
-            return;
-        }
-        assert!(Instant::now() < deadline, "session event did not arrive");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    crate::test_fixtures::advance_frames_until(app, "session event did not arrive", |app| {
+        condition(app)
+    });
 }
 
 /// A session snapshot whose panel holds one slider, `size`.
@@ -1341,7 +1385,9 @@ fn control_posts_complete_during_an_open_stream_with_only_error_feedback() {
             reply(&mut socket, status, response);
         }
         // Keep the stream open until the viewer has handled the responses.
-        handled.recv_timeout(Duration::from_secs(5)).unwrap();
+        handled
+            .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
+            .unwrap();
         writeln!(stream, "{{\"kind\":\"heartbeat\"}}").unwrap();
     });
 
@@ -1451,7 +1497,7 @@ fn transport_reconnect_echoes_last_frame_and_expiration_opens_a_fresh_session() 
         !session.connected && session.frame.is_some()
     });
     let session = app.world().resource::<SessionStreamTask>();
-    assert_eq!(session.gpu_policy(mib_bytes(6144)), (mib_bytes(512), false));
+    assert_eq!(session.gpu_policy(), (Some(mib_bytes(512)), false));
     assert_eq!(session.retry, 1);
     advance_until(&mut app, |app| {
         app.world()
@@ -1462,7 +1508,7 @@ fn transport_reconnect_echoes_last_frame_and_expiration_opens_a_fresh_session() 
     });
     let session = app.world().resource::<SessionStreamTask>();
     assert_eq!(session.last_activity_seq, 0);
-    assert_eq!(session.gpu_policy(mib_bytes(6144)), (mib_bytes(512), false));
+    assert_eq!(session.gpu_policy(), (Some(mib_bytes(512)), false));
     assert_eq!(
         app.world().resource::<ExplorerScene>().projection.points[0].image_id,
         9
@@ -1648,31 +1694,53 @@ fn ack_only_viewport_sends_yield_and_settlement_without_camera_reports() {
 
 #[test]
 fn a_yielded_gpu_caps_the_frame_rate_input_can_ask_for() {
-    let mut app = App::new();
-    app.insert_resource(session())
-        .add_systems(First, pace_yielded_frames);
-    // Input events make winit update the app again as soon as it returns.
-    let mut updates = |yielding: bool, count: usize| -> Vec<Duration> {
-        app.world_mut()
-            .resource_mut::<SessionStreamTask>()
-            .manual_yield = yielding;
-        let update = |_| {
-            let start = Instant::now();
-            app.update();
-            start.elapsed()
-        };
-        (0..count).map(update).collect()
+    use std::cell::Cell;
+
+    let clock = Cell::new(Instant::now());
+    let mut last_frame = None;
+    let mut run_steps = |yielding: bool, count: usize| -> Vec<Duration> {
+        let mut sleeps = Vec::with_capacity(count);
+        for _ in 0..count {
+            let mut slept = Duration::ZERO;
+            pace_yielded_frames_with(
+                yielding,
+                &mut last_frame,
+                || clock.get(),
+                |delay| {
+                    slept += delay;
+                    clock.set(clock.get() + delay);
+                },
+            );
+            sleeps.push(slept);
+        }
+        sleeps
     };
 
-    updates(false, 1);
-    // The first yielded frame is not held.
-    let yielded: Duration = updates(true, 5).iter().sum();
-    assert!(yielded >= YIELD_FRAME_INTERVAL * 4, "{yielded:?}");
+    assert_eq!(run_steps(false, 1), vec![Duration::ZERO]);
+    // The first yielded frame is not held; each immediate follow-up waits a
+    // full interval.
+    let yielded = run_steps(true, 5);
+    assert_eq!(yielded[0], Duration::ZERO);
+    assert_eq!(
+        yielded[1..],
+        vec![YIELD_FRAME_INTERVAL; 4],
+        "expected every follow-up yielded frame to sleep {YIELD_FRAME_INTERVAL:?}: {yielded:?}"
+    );
+    // An idle gap longer than the interval needs no extra hold.
+    clock.set(clock.get() + YIELD_FRAME_INTERVAL + Duration::from_millis(5));
+    assert_eq!(run_steps(true, 1), vec![Duration::ZERO]);
+    // Resuming drops the cap immediately.
+    assert_eq!(run_steps(false, 20), vec![Duration::ZERO; 20]);
 
-    // A busy machine can stall some of these, but a cap would hold all but one.
-    let resumed = updates(false, 20);
-    let held = resumed.iter().filter(|time| **time >= YIELD_FRAME_INTERVAL);
-    assert!(held.count() < 19, "{resumed:?}");
+    // Also exercise the real Bevy system wiring (unyielding -> first yielded frame).
+    let mut app = crate::test_fixtures::bare_app();
+    app.insert_resource(session())
+        .add_systems(First, pace_yielded_frames);
+    app.update();
+    app.world_mut()
+        .resource_mut::<SessionStreamTask>()
+        .manual_yield = true;
+    app.update();
 }
 
 #[test]
@@ -1696,7 +1764,7 @@ fn paused_viewport_immediately_reports_enforced_budget_and_ack_transitions() {
     app.insert_resource(session)
         .insert_resource(BillboardControls::new(6144, 0))
         .insert_resource(menu)
-        .init_resource::<WinitSettings>()
+        .add_plugins(crate::frame_pacing::schedule_frames)
         .init_resource::<SessionHudState>()
         .init_resource::<ControlBindings>()
         .init_resource::<ControlInputState>()
@@ -1716,12 +1784,7 @@ fn paused_viewport_immediately_reports_enforced_budget_and_ack_transitions() {
     assert!(!report.yielded);
     assert!(!report.lend_gpu);
     assert!(!app.world().resource::<ImageLoadingState>().uploads_paused());
-    assert!(
-        !app.world()
-            .resource::<SessionStreamTask>()
-            .gpu_policy(mib_bytes(6144))
-            .1
-    );
+    assert!(!app.world().resource::<SessionStreamTask>().gpu_policy().1);
     assert_eq!(
         app.world().resource::<WinitSettings>().focused_mode,
         WinitSettings::game().focused_mode
@@ -1730,6 +1793,9 @@ fn paused_viewport_immediately_reports_enforced_budget_and_ack_transitions() {
     app.world_mut()
         .resource_mut::<SessionHudState>()
         .lend_gpu_to_plugins = true;
+    // An unrelated draw (e.g. scenery or a pending seek) must not raise
+    // the yielded cadence when the camera is stationary.
+    app.world_mut().trigger(crate::frame_pacing::Draw);
     app.update();
     let report = take_report();
     assert_eq!(
@@ -1914,7 +1980,9 @@ fn viewport_reports_decode_backlog_transitions_and_task_controls_are_async() {
         let (line, body) = read_request(&mut socket);
         let control: TaskControlRequest = serde_json::from_slice(&body).unwrap();
         reported.send((line, control)).unwrap();
-        released.recv_timeout(Duration::from_secs(5)).unwrap();
+        released
+            .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
+            .unwrap();
         reply(&mut socket, "200 OK", "{}");
     });
 
@@ -1963,7 +2031,9 @@ fn viewport_reports_decode_backlog_transitions_and_task_controls_are_async() {
     let viewport = take();
     assert_eq!(viewport.decode_backlog, 0);
     assert!(viewport.lend_gpu);
-    let (line, control) = report.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (line, control) = report
+        .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
+        .unwrap();
     assert!(line.starts_with("POST /tasks/control "));
     assert_eq!(
         control,
@@ -2038,10 +2108,8 @@ fn resumed_epoch_without_activity_restores_safe_ceiling_and_busy_epoch_reapplies
     send(&stream, activity(1, 1, true, Some(0)));
     app.update();
     assert_eq!(
-        app.world()
-            .resource::<SessionStreamTask>()
-            .gpu_policy(mib_bytes(6144)),
-        (0, true)
+        app.world().resource::<SessionStreamTask>().gpu_policy(),
+        (Some(0), true)
     );
 
     // Transport disconnect holds the lowered ceiling until a new epoch connects.
@@ -2052,10 +2120,8 @@ fn resumed_epoch_without_activity_restores_safe_ceiling_and_busy_epoch_reapplies
         .resource_mut::<StartMenuState>()
         .set_status("Session disconnected, reconnecting");
     assert_eq!(
-        app.world()
-            .resource::<SessionStreamTask>()
-            .gpu_policy(mib_bytes(6144)),
-        (0, true)
+        app.world().resource::<SessionStreamTask>().gpu_policy(),
+        (Some(0), true)
     );
 
     // Epoch 2 reconnects after the server finished work (no Activity follows):
@@ -2075,10 +2141,10 @@ fn resumed_epoch_without_activity_restores_safe_ceiling_and_busy_epoch_reapplies
     );
     app.update();
     let session = app.world().resource::<SessionStreamTask>();
-    assert_eq!(session.gpu_policy(mib_bytes(6144)), (mib_bytes(512), false));
+    assert_eq!(session.gpu_policy(), (Some(mib_bytes(512)), false));
     assert_eq!(session.connection_status, None);
     assert_eq!(
-        app.world().resource::<StartMenuState>().status,
+        app.world().resource::<StartMenuState>().status.text,
         "Session connected."
     );
 
@@ -2088,10 +2154,8 @@ fn resumed_epoch_without_activity_restores_safe_ceiling_and_busy_epoch_reapplies
     send(&stream, activity(3, 1, true, Some(128)));
     app.update();
     assert_eq!(
-        app.world()
-            .resource::<SessionStreamTask>()
-            .gpu_policy(mib_bytes(6144)),
-        (mib_bytes(128), true)
+        app.world().resource::<SessionStreamTask>().gpu_policy(),
+        (Some(mib_bytes(128)), true)
     );
 }
 
@@ -2121,35 +2185,23 @@ fn session_without_explicit_ceiling_follows_slider_and_yields_on_activity() {
     send(&stream, snapshot(1, 1, &[(1, [0.0; 3])]));
     app.update();
     assert_eq!(
-        app.world()
-            .resource::<SessionStreamTask>()
-            .gpu_policy(mib_bytes(6144)),
-        (mib_bytes(6144), false)
-    );
-    assert_eq!(
-        app.world()
-            .resource::<SessionStreamTask>()
-            .gpu_policy(mib_bytes(10_240)),
-        (mib_bytes(10_240), false)
+        app.world().resource::<SessionStreamTask>().gpu_policy(),
+        (None, false)
     );
 
     send(&stream, activity(1, 1, true, Some(512)));
     app.update();
     assert_eq!(
-        app.world()
-            .resource::<SessionStreamTask>()
-            .gpu_policy(mib_bytes(6144)),
-        (mib_bytes(512), true)
+        app.world().resource::<SessionStreamTask>().gpu_policy(),
+        (Some(mib_bytes(512)), true)
     );
 
     // Clean reconnect without busy activity restores the full slider budget.
     send(&stream, snapshot(2, 1, &[(1, [0.0; 3])]));
     app.update();
     assert_eq!(
-        app.world()
-            .resource::<SessionStreamTask>()
-            .gpu_policy(mib_bytes(6144)),
-        (mib_bytes(6144), false)
+        app.world().resource::<SessionStreamTask>().gpu_policy(),
+        (None, false)
     );
 }
 
@@ -2374,7 +2426,12 @@ fn viewport_retries_busy_and_transport_errors_but_drops_client_errors() {
         ..Default::default()
     };
     sender.send(request.clone());
-    assert_eq!(requests.recv_timeout(Duration::from_secs(3)).unwrap(), 1);
+    assert_eq!(
+        requests
+            .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
+            .unwrap(),
+        1
+    );
     assert_eq!(
         requests.recv_timeout(Duration::from_millis(600)),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout)
@@ -2383,7 +2440,12 @@ fn viewport_retries_busy_and_transport_errors_but_drops_client_errors() {
     request.rejection_ack = 0;
     sender.send(request);
     for _ in 0..3 {
-        assert_eq!(requests.recv_timeout(Duration::from_secs(3)).unwrap(), 0);
+        assert_eq!(
+            requests
+                .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
+                .unwrap(),
+            0
+        );
     }
     server.join().unwrap();
 }
@@ -2625,7 +2687,9 @@ fn delayed_legacy_axes_restores_camera_when_default_pose_is_untouched() {
         let (mut ask, _) = listener.accept().unwrap();
         read_request(&mut ask);
         asked_tx.send(()).unwrap();
-        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        release_rx
+            .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
+            .unwrap();
         reply(
             &mut ask,
             "200 OK",
@@ -2647,6 +2711,7 @@ fn delayed_legacy_axes_restores_camera_when_default_pose_is_untouched() {
         position: [12.0, 4.5, -7.25],
         yaw: 0.75,
         pitch: -0.25,
+        roll: 0.0,
         base_speed: 6.0,
     };
     let numbered_key = ArrangementStore::view_key(
@@ -2682,7 +2747,9 @@ fn delayed_legacy_axes_restores_camera_when_default_pose_is_untouched() {
     send(&stream, opened);
 
     app.update();
-    asked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    asked_rx
+        .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
+        .unwrap();
     // Run several idle frames with remember_camera_pose active before the
     // axis lookup answers: the default placed camera must not be saved.
     for _ in 0..4 {
@@ -2718,14 +2785,15 @@ fn delayed_legacy_axes_restores_camera_when_default_pose_is_untouched() {
         Some(legacy_cam)
     );
     let origin = app.world().resource::<ExplorerScene>().folders.origin;
-    let mut query = app.world_mut().query::<(&Transform, &FlyCamera)>();
-    let (transform, camera) = query.single(app.world()).unwrap();
+    let mut query = app
+        .world_mut()
+        .query_filtered::<&Transform, With<FlyCamera>>();
+    let transform = query.single(app.world()).unwrap();
     assert_eq!(
         transform.translation,
         origin + Vec3::from_array(legacy_cam.position)
     );
-    assert_eq!(camera.yaw, legacy_cam.yaw);
-    assert_eq!(camera.pitch, legacy_cam.pitch);
+    assert_eq!(transform.rotation, legacy_cam.rotation());
     assert_eq!(
         app.world().resource::<NavigationSettings>().base_speed,
         legacy_cam.base_speed
@@ -2744,12 +2812,14 @@ fn remember_camera_pose_skips_nonzero_origin_rounding_echo_and_honors_user_move(
         position: [1.1, 1.1, 1.1],
         yaw: 0.2,
         pitch: -0.1,
+        roll: 0.0,
         base_speed: 3.0,
     };
     let exact_cam = SavedCamera {
         position: [8.0, 2.0, -4.0],
         yaw: 1.0,
         pitch: 0.1,
+        roll: 0.0,
         base_speed: 5.0,
     };
     let source = crate::sources_store::local_root_entry(FOLDER);
@@ -2791,7 +2861,9 @@ fn remember_camera_pose_skips_nonzero_origin_rounding_echo_and_honors_user_move(
             let (mut ask, _) = listener.accept().unwrap();
             read_request(&mut ask);
             asked_tx.send(()).unwrap();
-            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            release_rx
+                .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
+                .unwrap();
             reply(
                 &mut ask,
                 "200 OK",
@@ -2829,7 +2901,9 @@ fn remember_camera_pose_skips_nonzero_origin_rounding_echo_and_honors_user_move(
         }
         send(&stream, opened);
         app.update();
-        asked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        asked_rx
+            .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
+            .unwrap();
 
         // Simulate a non-zero folder origin at which `(origin + pos) - origin != pos`.
         let origin = Vec3::splat(3.3);
@@ -2839,18 +2913,18 @@ fn remember_camera_pose_skips_nonzero_origin_rounding_echo_and_honors_user_move(
             .folders
             .origin = origin;
         {
-            let mut query = app.world_mut().query::<(&mut Transform, &mut FlyCamera)>();
-            let (mut transform, mut camera) = query.single_mut(app.world_mut()).unwrap();
+            let mut query = app
+                .world_mut()
+                .query_filtered::<&mut Transform, With<FlyCamera>>();
+            let mut transform = query.single_mut(app.world_mut()).unwrap();
             transform.translation = placed_translation;
-            camera.yaw = partial_cam.yaw;
-            camera.pitch = partial_cam.pitch;
+            transform.rotation = partial_cam.rotation();
         }
         app.world_mut()
             .resource_mut::<crate::catalog_load::InitialPlayerPlacement>()
             .record_placed(
                 placed_translation,
-                partial_cam.yaw,
-                partial_cam.pitch,
+                partial_cam.rotation(),
                 partial_cam.base_speed,
             );
         for _ in 0..3 {
@@ -2873,11 +2947,8 @@ fn remember_camera_pose_skips_nonzero_origin_rounding_echo_and_honors_user_move(
         }
 
         release_tx.send(()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            app.update();
-            if app
-                .world()
+        advance_until(&mut app, |app| {
+            app.world()
                 .resource::<ArrangementStore>()
                 .legacy_axes_probes(
                     &view,
@@ -2888,11 +2959,7 @@ fn remember_camera_pose_skips_nonzero_origin_rounding_echo_and_honors_user_move(
                     },
                 )
                 .is_empty()
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        });
         server.join().unwrap();
 
         if move_camera {
@@ -2947,7 +3014,9 @@ fn delayed_legacy_axes_with_remember_camera_off_keeps_moved_camera_on_snapshot()
         let (mut ask, _) = listener.accept().unwrap();
         read_request(&mut ask);
         asked_tx.send(()).unwrap();
-        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        release_rx
+            .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
+            .unwrap();
         reply(
             &mut ask,
             "200 OK",
@@ -2989,6 +3058,7 @@ fn delayed_legacy_axes_with_remember_camera_off_keeps_moved_camera_on_snapshot()
                 position: [1.0, 2.0, 3.0],
                 yaw: 0.4,
                 pitch: -0.2,
+                roll: 0.0,
                 base_speed: 4.0,
             },
         );
@@ -3016,7 +3086,9 @@ fn delayed_legacy_axes_with_remember_camera_off_keeps_moved_camera_on_snapshot()
     };
     send(&stream, make_snapshot(1));
     app.update();
-    asked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    asked_rx
+        .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
+        .unwrap();
 
     // User moves the camera while Remember Camera is off.
     let moved = Vec3::new(9.0, 7.0, 5.0);
@@ -3029,7 +3101,6 @@ fn delayed_legacy_axes_with_remember_camera_off_keeps_moved_camera_on_snapshot()
     // Deliver the lookup answer alongside a same-view snapshot.
     release_tx.send(()).unwrap();
     server.join().unwrap();
-    std::thread::sleep(Duration::from_millis(20));
     send(&stream, make_snapshot(2));
     advance_until(&mut app, |app| {
         app.world()
@@ -3072,7 +3143,9 @@ fn delayed_legacy_axes_without_projection_update_refreshes_scene_layout() {
         let (mut ask, _) = listener.accept().unwrap();
         read_request(&mut ask);
         asked_tx.send(()).unwrap();
-        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        release_rx
+            .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
+            .unwrap();
         reply(
             &mut ask,
             "200 OK",
@@ -3128,7 +3201,9 @@ fn delayed_legacy_axes_without_projection_update_refreshes_scene_layout() {
     }
     send(&stream, opened);
     app.update();
-    asked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    asked_rx
+        .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
+        .unwrap();
     assert!(
         (app.world().resource::<ExplorerScene>().image_points[0]
             .position
@@ -3303,7 +3378,7 @@ fn source_approval_request_prompts_independently_of_item_actions_and_posts_user_
     app.update();
 
     let posted = body_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
         .expect("POST /sources/approval should arrive");
     let parsed: serde_json::Value = serde_json::from_str(&posted).unwrap();
     assert_eq!(parsed["session_id"], "session-1");
@@ -3334,7 +3409,7 @@ fn source_approval_request_prompts_independently_of_item_actions_and_posts_user_
     app.update();
 
     let denied = body_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
         .expect("dismissed approval must POST deny");
     let parsed_deny: serde_json::Value = serde_json::from_str(&denied).unwrap();
     assert_eq!(parsed_deny["request_id"], "req-dismiss");
@@ -3388,7 +3463,7 @@ fn source_approval_fails_closed_when_confirmation_ui_unavailable() {
     app.update();
 
     let posted = body_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
         .expect("unavailable confirmation UI must fail closed with deny");
     let parsed: serde_json::Value = serde_json::from_str(&posted).unwrap();
     assert_eq!(parsed["request_id"], "req-no-ui");
@@ -3773,7 +3848,7 @@ fn same_budget_gpu_yield_releases_atlas_staging_ring_and_acks_without_manual_que
         assert_eq!(bridge.staging_ring_bytes(), mib_bytes(24));
         assert!(!bridge.has_pending_staging_release());
 
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         let hud = SessionHudState {
             lend_gpu_to_plugins: true,
             ..Default::default()
@@ -3868,7 +3943,7 @@ fn finish_pending_page(app: &mut App) -> Option<FolderLayoutInput> {
         .expect("a page is being laid out");
     let next = pending
         .next
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
         .expect("the page is laid out");
     let forecast = match &next.points {
         NextPoints::LaidOut(page) => Some(page.forecast.clone()),
@@ -3971,7 +4046,6 @@ fn a_large_page_reaches_the_scene_whole_in_a_later_frame() {
 fn a_large_page_swap_keeps_what_the_user_has_going() {
     let mut app = session_app();
     app.init_resource::<crate::arrangement_history::ArrangementHistory>()
-        .init_resource::<crate::live_windows::WindowArrangement>()
         .init_resource::<SelectionState>();
     let stream = install_test_stream(&mut app);
     send(
@@ -3990,9 +4064,8 @@ fn a_large_page_swap_keeps_what_the_user_has_going() {
         app.world_mut()
             .run_system_cached(
                 |mut history: ResMut<crate::arrangement_history::ArrangementHistory>,
-                 task: Res<CatalogLoadTask>,
-                 windows: Res<crate::live_windows::WindowArrangement>| {
-                    history.record(&task.arrangement(), &windows);
+                 task: Res<CatalogLoadTask>| {
+                    history.record(&task.arrangement());
                 },
             )
             .unwrap();
@@ -4282,10 +4355,16 @@ fn show_random_pages(seed: u64, revisions_change: bool) {
 
 #[test]
 fn random_pages_end_in_the_newest_points_and_coordinates() {
-    for seed in 1..=20 {
-        show_random_pages(seed, false);
-        show_random_pages(seed, true);
-    }
+    std::thread::scope(|scope| {
+        for first in 1..=4 {
+            scope.spawn(move || {
+                for seed in (first..=20).step_by(4) {
+                    show_random_pages(seed, false);
+                    show_random_pages(seed, true);
+                }
+            });
+        }
+    });
 }
 
 /// Stops the load and loads the same sources again. Returns the stream of
@@ -4585,13 +4664,15 @@ fn a_folder_change_landing_before_the_page_counts_its_labels_once() {
     let page = std::mem::replace(&mut pending.next, receive);
     let mut task = app.world_mut().resource_mut::<CatalogLoadTask>();
     task.start_relayout(before, opened);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !app.world_mut().resource_mut::<CatalogLoadTask>().is_idle() {
-        assert!(Instant::now() < deadline, "the folder never opened");
-        std::thread::sleep(Duration::from_millis(1));
-        app.update();
-    }
-    let page = page.recv_timeout(Duration::from_secs(10)).unwrap();
+    crate::test_fixtures::advance_frames_until_some(&mut app, "the folder never opened", |app| {
+        app.world_mut()
+            .resource_mut::<CatalogLoadTask>()
+            .is_idle()
+            .then_some(())
+    });
+    let page = page
+        .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
+        .unwrap();
     assert!(send_page.send(page).is_ok());
     settle(&mut app);
 
@@ -4633,4 +4714,73 @@ fn a_stopped_sessions_rejections_do_not_hide_the_next_ones() {
 
     let controls = app.world().resource::<ControlPanelState>();
     assert_eq!(controls.last_error.as_deref(), Some("new"));
+}
+
+fn camera(app: &mut App) -> Entity {
+    let world = app.world_mut();
+    let mut cameras = world.query_filtered::<Entity, With<FlyCamera>>();
+    cameras.single(world).unwrap()
+}
+
+#[test]
+fn resetting_the_layout_of_a_session_shows_the_whole_of_it_again() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    let points = [(1, [0.0; 3]), (2, [30.0, 0.0, 0.0])];
+    send(&stream, snapshot(1, 1, &points));
+    app.update();
+    let camera = camera(&mut app);
+    assert!(fills_the_view(part_of_view_filled(&app, camera)));
+
+    // One is dragged far off, so the view that shows it all is another one
+    // than after the reset.
+    let far = Vec3::new(3000.0, 0.0, 0.0);
+    let catalog = app.world().resource::<CatalogLoadTask>();
+    catalog.arrangement().place(2, ManualPlacement::Loose(far));
+    let mut folders = app.world_mut().resource_mut::<FolderViewState>();
+    folders.relayout(None);
+    settle_folders(&mut app);
+    let scene = app.world().resource::<ExplorerScene>();
+    assert!(scene.image_points.iter().any(|point| point.position == far));
+
+    app.world_mut()
+        .get_mut::<Transform>(camera)
+        .unwrap()
+        .translation = Vec3::new(1.0, 2.0, 300.0);
+    let catalog = app.world().resource::<CatalogLoadTask>();
+    catalog.arrangement().clear();
+    app.world_mut()
+        .resource_mut::<crate::catalog_load::InitialPlayerPlacement>()
+        .reset_with_relayout();
+    // The session has nothing new while the layout is worked out.
+    crate::test_fixtures::advance_frames(&mut app, 3);
+    app.world_mut()
+        .resource_mut::<FolderViewState>()
+        .reset_to_first_open();
+    settle_folders(&mut app);
+    assert!(fills_the_view(part_of_view_filled(&app, camera)));
+}
+
+#[test]
+fn a_session_fits_its_catalog_again_for_new_items_only() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    send(&stream, snapshot(1, 1, &[(1, [0.0; 3])]));
+    app.update();
+    let camera = camera(&mut app);
+    let last_placed = |app: &App| {
+        let camera = app.world().entity(camera);
+        camera.get_ref::<Transform>().unwrap().last_changed()
+    };
+    let first = last_placed(&app);
+    crate::test_fixtures::advance_frames(&mut app, 3);
+    assert!(last_placed(&app) == first, "nothing came, so nothing moves");
+    let more = [(1, [0.0; 3]), (2, [30.0, 0.0, 0.0])];
+    send(&stream, snapshot(2, 1, &more));
+    app.world_mut()
+        .resource_mut::<SessionStreamTask>()
+        .last_projection_rebuild = None;
+    app.update();
+    assert!(last_placed(&app) != first);
+    assert!(fills_the_view(part_of_view_filled(&app, camera)));
 }

@@ -150,7 +150,7 @@ mod tests {
 
     #[test]
     fn held_scenery_time_replaces_the_shader_clock_and_stops_it() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         let mut time = Time::<()>::default();
         time.advance_by(Duration::from_secs(3));
         time.advance_by(Duration::from_millis(16));

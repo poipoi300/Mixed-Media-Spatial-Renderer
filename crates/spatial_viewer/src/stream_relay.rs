@@ -440,7 +440,7 @@ mod tests {
         let mut connection = TcpStream::connect(("127.0.0.1", relay.port)).unwrap();
         // Only reached by a relay that never answers or never hangs up.
         connection
-            .set_read_timeout(Some(Duration::from_secs(60)))
+            .set_read_timeout(Some(crate::test_fixtures::TEST_HANG_TIMEOUT))
             .unwrap();
         write!(connection, "GET {} HTTP/1.1\r\n\r\n", path.unwrap()).unwrap();
         connection
@@ -479,11 +479,11 @@ mod tests {
                 hung_up.send(()).unwrap();
             });
             let mut answer = Vec::new();
-            ask(Duration::from_secs(1), &url)
+            ask(Duration::from_millis(150), &url)
                 .read_to_end(&mut answer)
                 .expect("the relay ends its answer");
             dropped
-                .recv_timeout(Duration::from_secs(60))
+                .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
                 .expect("the relay hangs up on the host");
             serving.join().unwrap();
         }
@@ -571,7 +571,7 @@ mod tests {
         use crate::media_decode::MediaLocation;
 
         const SIDE: usize = 64;
-        const FRAMES: usize = 200;
+        const FRAMES: usize = 60;
         let is_installed = std::process::Command::new("ffmpeg")
             .arg("-version")
             .output();

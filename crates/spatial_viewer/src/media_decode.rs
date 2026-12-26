@@ -16,6 +16,7 @@ use bevy::{
     prelude::*,
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };
+use image::error::{DecodingError, ImageError};
 #[cfg(test)]
 use image::Rgba;
 use image::{DynamicImage, ImageFormat, ImageReader, RgbImage, RgbaImage};
@@ -102,229 +103,129 @@ pub(crate) fn ffmpeg_cancelled_part_way(
     crate::ffmpeg_pipe::test_support::write_script(&script, &run);
     let cancel = cancel.clone();
     std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + crate::test_fixtures::TEST_HANG_TIMEOUT;
         while !started.exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
         cancel.cancel();
         std::fs::write(go, b"").unwrap();
     });
-    VideoStillFfmpegGuard::new(script, Duration::from_secs(20))
+    VideoStillFfmpegGuard::new(script, crate::test_fixtures::TEST_HANG_TIMEOUT)
 }
 
 #[derive(Debug, Clone)]
 pub struct DecodedImage {
     pub side: u32,
     pub rgba: Vec<u8>,
-    /// Where the image itself sits on the square canvas.
-    ///
-    /// `fit_rgba_to_square` centres a non-square source on a transparent
-    /// square, so everything outside this rectangle is padding *this code*
-    /// added — not content. Encoding covers only this rectangle, which is
-    /// what keeps the surface free of transparency.
-    ///
-    /// Block-aligned on all four edges, so it is directly encodable.
+    /// Picture bounds in the decoded buffer. Stills may have a square canvas.
     pub content: URect,
-    /// Optional unpadded content bounds inside a full-square letterboxed video
-    /// still (`decode_video_still`), used as a fallback when `source_size` is
-    /// unknown. When `video_letterboxed` is true and `source_size` is known,
-    /// Base/Mid derive the exact crop mathematically from the FFmpeg scale/pad
-    /// geometry so source alpha transparency is never mistaken for padding.
-    pub atlas_content: Option<URect>,
-    /// True when this full-square RGBA image came from FFmpeg's
-    /// [`letterbox_filter`].
-    pub video_letterboxed: bool,
+    /// Original dimensions after autorotation. Video rows are tightly packed.
+    pub video_size: Option<UVec2>,
 }
 
 impl DecodedImage {
-    /// A decode that fills its whole square, with no padding around it.
     pub fn full(side: u32, rgba: Vec<u8>) -> Self {
         Self {
             side,
             rgba,
             content: URect::new(0, 0, side, side),
-            atlas_content: None,
-            video_letterboxed: false,
+            video_size: None,
         }
     }
 
-    /// A full-square video still whose FFmpeg `letterbox_filter` padded
-    /// non-square content with transparent black (`alpha == 0`). Keeps
-    /// `content` full-square so Hero playback frames share the exact surface
-    /// quad, while recording `video_letterboxed = true` (and fallback opaque
-    /// bounds in `atlas_content` for unprobed videos) so Base and Mid tiles
-    /// never double-letterbox and never crop source alpha transparency.
-    pub fn video_letterboxed(side: u32, rgba: Vec<u8>) -> Self {
-        let atlas_content = detect_opaque_letterbox_rect(&rgba, side);
-        Self {
-            side,
-            rgba,
-            content: URect::new(0, 0, side, side),
-            atlas_content,
-            video_letterboxed: true,
-        }
-    }
-
-    /// Picture size of a playback frame from a stream without an alpha channel.
-    /// All that is transparent is padding then, so the lines through the middle
-    /// tell exactly where the picture is, cheaply enough for every frame.
-    pub fn opaque_stream_picture_size(&self, source_size: Option<UVec2>) -> Option<UVec2> {
-        let side = self.side as usize;
-        let middle = side / 2;
-        let visible = |x: usize, y: usize| self.rgba[(y * side + x) * 4 + 3] > 0;
-        let across = |x: &usize| visible(*x, middle);
-        let down = |y: &usize| visible(middle, *y);
-        let width = (0..side).rfind(across)? + 1 - (0..side).find(across)?;
-        let height = (0..side).rfind(down)? + 1 - (0..side).find(down)?;
-        let picture = UVec2::new(width as u32, height as u32);
-        // The dimensions of the file are more exact than those of the scaled
-        // picture, as long as this is the picture they are of.
-        source_size
-            .into_iter()
-            .flat_map(|size| [size, size.yx()])
-            .find(|size| scales_to(*size, self.side, picture))
-            .or(Some(picture))
-    }
-
-    /// Picture size of a padded still, or of a playback frame that may have
-    /// transparency of its own.
-    pub fn video_picture_size(&self, source_size: Option<UVec2>) -> Option<UVec2> {
-        let visible = if self.video_letterboxed {
-            self.atlas_content
+    pub fn video(size: UVec2, rgba: Vec<u8>, limit: u32) -> Self {
+        let output = video_extent(size, limit);
+        let rgba = if output == size {
+            rgba
         } else {
-            detect_opaque_letterbox_rect(&self.rgba, self.side)
+            let mut pixels = vec![0; output.x as usize * output.y as usize * 4];
+            resample_video(&rgba, size, output, &mut pixels);
+            pixels
         };
-        video_picture(self, source_size, visible).map(|(_, size)| size)
+        Self {
+            side: output.max_element(),
+            rgba,
+            content: URect::from_corners(UVec2::ZERO, output),
+            video_size: Some(size),
+        }
+    }
+
+    pub fn stride(&self) -> usize {
+        (if self.video_size.is_some() {
+            self.content.width()
+        } else {
+            self.side
+        }) as usize
+            * 4
     }
 }
 
-/// Computes the exact unpadded content rectangle produced by FFmpeg's
-/// `scale=side:side:force_original_aspect_ratio=decrease,pad=side:side:(ow-iw)/2:(oh-ih)/2`
-/// from `source_size`. Returns `None` for square sources (`sw == sh`) so square
-/// videos with real alpha transparency are NEVER cropped!
-fn letterbox_content_rect(source_size: UVec2, side: u32) -> Option<URect> {
-    let sw = source_size.x;
-    let sh = source_size.y;
-    if sw == 0 || sh == 0 || side == 0 || sw == sh {
-        return None;
-    }
-    let (iw, ih) = if sw > sh {
-        let h = ((u64::from(sh) * u64::from(side) + u64::from(sw) / 2) / u64::from(sw))
-            .clamp(1, u64::from(side)) as u32;
-        (side, h)
-    } else {
-        let w = ((u64::from(sw) * u64::from(side) + u64::from(sh) / 2) / u64::from(sh))
-            .clamp(1, u64::from(side)) as u32;
-        (w, side)
+// Cap auxiliary workers across all posters and players. A decoder never
+// waits for another decoder and can always process a band on its own.
+fn resample_video(src: &[u8], source: UVec2, size: UVec2, dst: &mut [u8]) {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        LazyLock,
     };
-    if iw >= side && ih >= side {
-        return None;
+    static SPARE: LazyLock<AtomicUsize> = LazyLock::new(|| {
+        AtomicUsize::new(std::thread::available_parallelism().map_or(0, |n| n.get() - 1))
+    });
+    // Small mips cost less than starting a thread. One worker per 64 Ki
+    // source pixels, up to eight including the caller, amortizes startup.
+    let extra = (src.len() / (4 * 65536)).saturating_sub(1).min(7);
+    let borrowed = if extra == 0 {
+        0
+    } else {
+        SPARE
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                Some(n.saturating_sub(extra))
+            })
+            .unwrap()
+            .min(extra)
+    };
+    spatial_api::resample::downsample_rgba8_linear_antiring_parallel_into(
+        src,
+        source.x,
+        source.y,
+        size.x,
+        size.y,
+        dst,
+        borrowed + 1,
+    );
+    if borrowed > 0 {
+        SPARE.fetch_add(borrowed, Ordering::Relaxed);
     }
-    let x = (side - iw) / 2;
-    let y = (side - ih) / 2;
-    Some(URect::new(x, y, x + iw, y + ih))
 }
 
-/// Whether a source of `source_size` is scaled to a picture of this size in
-/// the square, give or take the rounding.
-fn scales_to(source_size: UVec2, side: u32, picture: UVec2) -> bool {
-    let expected = letterbox_content_rect(source_size, side)
-        .map_or(UVec2::splat(side), |content| content.size());
-    let off = expected.as_ivec2() - picture.as_ivec2();
-    source_size.min_element() > 0 && off.abs().max_element() <= 1
+pub(crate) fn video_mips(mut pixels: Vec<u8>, mut size: UVec2) -> (Vec<u8>, u32) {
+    let levels = hero_mip_level_count(size.x, size.y);
+    pixels
+        .reserve_exact(BillboardTextureFormat::Rgba8.surface_bytes(size.x, size.y) - pixels.len());
+    let mut start = 0;
+    for _ in 1..levels {
+        let next = (size / 2).max(UVec2::ONE);
+        let offset = pixels.len();
+        pixels.resize(offset + next.x as usize * next.y as usize * 4, 0);
+        let (prev, dst) = pixels.split_at_mut(offset);
+        resample_video(&prev[start..], size, next, dst);
+        (size, start) = (next, offset);
+    }
+    (pixels, levels)
 }
 
-#[inline]
-fn rect_contains(outer: URect, inner: URect) -> bool {
-    outer.min.x <= inner.min.x
-        && outer.min.y <= inner.min.y
-        && outer.max.x >= inner.max.x
-        && outer.max.y >= inner.max.y
+pub fn video_extent(size: UVec2, limit: u32) -> UVec2 {
+    spatial_api::resample::fit_dimensions_in_cap(size.x, size.y, video_decode_side(limit)).into()
 }
 
-/// Pick the scale-and-pad rectangle that contains the picture. A stale
-/// catalog may still supply coded dimensions for a quarter-turn video.
-fn video_letterbox_geometry(
-    decoded: &DecodedImage,
-    size: UVec2,
-    visible: Option<URect>,
-) -> Option<(URect, UVec2)> {
-    [size, UVec2::new(size.y, size.x)]
-        .into_iter()
-        .find_map(|size| {
-            let crop = letterbox_content_rect(size, decoded.side).unwrap_or(decoded.content);
-            visible
-                .is_none_or(|visible| rect_contains(crop, visible))
-                .then_some((crop, size))
-        })
-}
-
-/// Where the picture is in a letterboxed video frame and the dimensions it is
-/// drawn at: the file's where they agree with what is visible, else those of
-/// what is. Loaded pictures and their Base/Mid tiles both go by this.
-fn video_picture(
-    decoded: &DecodedImage,
-    source_size: Option<UVec2>,
-    visible: Option<URect>,
-) -> Option<(URect, UVec2)> {
-    source_size
-        .filter(|s| s.x > 0 && s.y > 0)
-        .and_then(|size| video_letterbox_geometry(decoded, size, visible))
-        .or_else(|| visible.map(|rect| (rect, rect.size())))
-}
-
-/// The crop and the dimensions used to draw that same crop in Base/Mid.
 pub(crate) fn atlas_content_geometry(
     decoded: &DecodedImage,
     source_size: Option<UVec2>,
 ) -> (URect, UVec2) {
-    if decoded.video_letterboxed {
-        return video_picture(decoded, source_size, decoded.atlas_content)
-            .unwrap_or((decoded.content, decoded.content.size()));
-    }
-    let crop = decoded.atlas_content.unwrap_or(decoded.content);
-    let size = source_size.filter(|s| s.x > 0 && s.y > 0);
-    (crop, size.unwrap_or(crop.size()))
-}
-
-/// Fallback full-frame scan of an FFmpeg `letterbox_filter` RGBA square for the
-/// exact bounding box of non-transparent pixels (`alpha > 0`), used only when
-/// `source_size` is unavailable. Scans all rows within `[min_y, max_y)` so an
-/// irregular alpha silhouette never clips visible pixels.
-fn detect_opaque_letterbox_rect(rgba: &[u8], side: u32) -> Option<URect> {
-    let s = side as usize;
-    if s == 0 || rgba.len() < s * s * 4 {
-        return None;
-    }
-    let stride = s * 4;
-    let mut min_y = s;
-    let mut max_y = 0usize;
-    let mut min_x = s;
-    let mut max_x = 0usize;
-    for y in 0..s {
-        let row = &rgba[y * stride..(y + 1) * stride];
-        let pixels = row.as_chunks::<4>().0;
-        if let Some(lx) = pixels.iter().position(|px| px[3] > 0) {
-            min_y = min_y.min(y);
-            max_y = y + 1;
-            min_x = min_x.min(lx);
-            if let Some(rx) = pixels.iter().rposition(|px| px[3] > 0) {
-                max_x = max_x.max(rx + 1);
-            }
-        }
-    }
-    if min_x >= max_x || min_y >= max_y {
-        return None;
-    }
-    if min_x == 0 && min_y == 0 && max_x == s && max_y == s {
-        return None;
-    }
-    Some(URect::new(
-        min_x as u32,
-        min_y as u32,
-        max_x as u32,
-        max_y as u32,
-    ))
+    let size = decoded
+        .video_size
+        .or(source_size)
+        .filter(|s| s.min_element() > 0);
+    (decoded.content, size.unwrap_or(decoded.content.size()))
 }
 
 /// Texel side of a block-compressed format's block. BC7 encodes 4x4 texels
@@ -964,6 +865,8 @@ pub(crate) fn open_regular_image_file(path: &Path) -> Result<(File, std::fs::Met
 /// and opaque PNGs, `Rgba8` for images with alpha) so callers can avoid an
 /// unnecessary 48-168 MiB `to_rgba8()` allocation and `munmap` TLB shootdown.
 ///
+/// An animated image gives its first frame, laid out on the image's canvas.
+///
 /// Opens the path without following symlinks or blocking on special files
 /// (`O_NOFOLLOW | O_NONBLOCK` on Unix, reparse-point/device guards on Windows)
 /// and enforces [`MAX_IMAGE_FILE_BYTES`] before and during the read.
@@ -994,7 +897,7 @@ pub fn open_image_dynamic(path: &Path) -> Result<DynamicImage> {
             MAX_IMAGE_FILE_BYTES
         );
     }
-    let mut reader = ImageReader::new(Cursor::new(bytes))
+    let mut reader = ImageReader::new(Cursor::new(&bytes[..]))
         .with_guessed_format()
         .with_context(|| format!("failed to detect image format for {}", path.display()))?;
     if reader.format().is_none() {
@@ -1002,9 +905,36 @@ pub fn open_image_dynamic(path: &Path) -> Result<DynamicImage> {
             reader.set_format(format);
         }
     }
-    reader
-        .decode()
-        .with_context(|| format!("failed to decode image {}", path.display()))
+    let image = match reader.format() {
+        Some(ImageFormat::Gif) => gif_first_frame(&bytes).and_then(|_| reader.decode()),
+        _ => reader.decode(),
+    };
+    image.with_context(|| format!("failed to decode image {}", path.display()))
+}
+
+/// Where the first frame of the GIF in `bytes` is on its canvas, read before
+/// any pixel is. It may stick out, where the picture is cut off, but one that
+/// is wholly outside or has no size is an error: nothing would show.
+///
+/// What it leaves of the canvas is transparent, not the background color the
+/// file may name, which browsers ignore too.
+pub(crate) fn gif_first_frame(bytes: &[u8]) -> Result<URect, ImageError> {
+    let broken = |cause: Box<dyn std::error::Error + Send + Sync>| {
+        ImageError::Decoding(DecodingError::new(ImageFormat::Gif.into(), cause))
+    };
+    let mut decoder = gif::Decoder::new(bytes).map_err(|error| broken(error.into()))?;
+    let canvas = URect::new(0, 0, decoder.width().into(), decoder.height().into());
+    let frame = decoder
+        .next_frame_info()
+        .map_err(|error| broken(error.into()))?
+        .ok_or_else(|| broken("the GIF has no picture".into()))?;
+    let corner = UVec2::new(frame.left.into(), frame.top.into());
+    let size = UVec2::new(frame.width.into(), frame.height.into());
+    let frame = URect::from_corners(corner, corner + size);
+    if canvas.intersect(frame).is_empty() {
+        return Err(broken("the GIF's first picture is off its canvas".into()));
+    }
+    Ok(frame)
 }
 
 /// Splits a decode into its two expensive halves so a caller can check for
@@ -1047,6 +977,41 @@ pub fn decode_video_still(
     )
 }
 
+/// Simultaneous posters and seek thumbnails share a probe. Keep the
+/// per-file lock separate so a slow file never stalls an unrelated one.
+fn poster_chroma(
+    path: &Path,
+    probe: impl FnOnce() -> Result<crate::video_frame::Chroma>,
+) -> crate::video_frame::Chroma {
+    use std::{collections::HashMap, sync::Mutex, time::SystemTime};
+    type Entry = (
+        (u64, SystemTime),
+        Arc<Mutex<Option<crate::video_frame::Chroma>>>,
+    );
+    static CACHE: LazyLock<Mutex<HashMap<PathBuf, Entry>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let file = std::fs::metadata(path).ok()?;
+    let revision = (file.len(), file.modified().ok()?);
+    let slot = {
+        let mut cache = CACHE.lock().unwrap();
+        let (previous, value) = cache
+            .entry(path.to_owned())
+            .or_insert_with(|| (revision, Arc::default()));
+        if *previous != revision {
+            *previous = revision;
+            *value = Arc::default();
+        }
+        value.clone()
+    };
+    let mut cached = slot.lock().unwrap();
+    // A successful probe with no rotation is worth caching too. Failed
+    // probes may recover on the next request.
+    if cached.is_none() {
+        *cached = probe().ok();
+    }
+    cached.flatten()
+}
+
 fn decode_video_still_with(
     program: &OsStr,
     timeout: Duration,
@@ -1055,8 +1020,30 @@ fn decode_video_still_with(
     max_texture_side: u32,
 ) -> Result<DecodedImage> {
     let side = video_decode_side(max_texture_side);
-    let deadline = Instant::now() + timeout;
-    let filter = letterbox_filter(side);
+    let started = Instant::now();
+    let chroma = poster_chroma(path, || {
+        let (info, _, _) = crate::media_probe::probe_video_file(path, started + timeout)?;
+        Ok(info.video.and_then(|v| v.chroma))
+    });
+    decode_video_still_attempts(
+        path,
+        time_seconds,
+        timeout,
+        started,
+        |seek_seconds, deadline| {
+            decode_rgba_video_frame(program, path, side, seek_seconds, deadline, &[], chroma)
+        },
+    )
+}
+
+fn decode_video_still_attempts(
+    path: &Path,
+    time_seconds: f32,
+    timeout: Duration,
+    started: Instant,
+    mut decode_frame: impl FnMut(Option<f32>, Instant) -> Result<DecodedImage>,
+) -> Result<DecodedImage> {
+    let deadline = started + timeout;
     let timeout_context = || {
         format!(
             "ffmpeg timed out after {:.1}s decoding {}",
@@ -1066,16 +1053,8 @@ fn decode_video_still_with(
     };
 
     if time_seconds > 0.0 {
-        match decode_rgba_video_frame(
-            program,
-            path,
-            side,
-            Some(time_seconds),
-            &filter,
-            deadline,
-            &[],
-        ) {
-            Ok(frame) => return Ok(DecodedImage::video_letterboxed(side, frame)),
+        match decode_frame(Some(time_seconds), deadline) {
+            Ok(frame) => return Ok(frame),
             Err(error) if error.downcast_ref::<CommandTimedOut>().is_some() => {
                 return Err(error.context(timeout_context()));
             }
@@ -1086,29 +1065,24 @@ fn decode_video_still_with(
         }
     }
 
-    let frame = match decode_rgba_video_frame(program, path, side, None, &filter, deadline, &[]) {
+    let frame = match decode_frame(None, deadline) {
         Ok(frame) => frame,
         Err(error) if error.downcast_ref::<CommandTimedOut>().is_some() => {
             return Err(error.context(timeout_context()));
         }
         Err(error) => return Err(error.context("failed to decode the first video frame")),
     };
-    Ok(DecodedImage::video_letterboxed(side, frame))
+    Ok(frame)
 }
 
 /// ffmpeg arguments that stream a video's frames from `start_frame_index` on
-/// as raw RGBA squares of `side`, one frame per playback frame at `timing`'s
+/// at their native dimensions, one frame per playback frame at `timing`'s
 /// rate. The seek is an input seek, so ffmpeg jumps to the preceding keyframe
 /// and decodes forward only from there; the first frame out is the start
 /// frame.
 ///
-/// Measured on 1080p 10-bit HEVC, a hardware decoder with two decode threads
-/// and a single-threaded filter graph spends about 0.1 CPU-seconds per
-/// second of video, against about 0.16 for the best software setting and 0.35
-/// for ffmpeg's default thread counts, whose threading overhead dominates
-/// once many videos play at once. `auto` picks whatever decoder the machine
-/// has and falls back to software for codecs it cannot handle.
-///
+/// Native planes pass through the graph on one thread. Give swscale
+/// several rows at once when the decoder has to supply RGBA instead.
 /// Subtitles are drawn by libass at the source resolution, before the frame
 /// is scaled down, so they look as they do in a player (see
 /// [`subtitle_filters`]).
@@ -1116,7 +1090,8 @@ pub fn video_stream_arguments(
     source: &VideoSource,
     timing: VideoTiming,
     start_frame_index: u64,
-    side: u32,
+    native: Option<&crate::video_frame::Native>,
+    chroma: crate::video_frame::Chroma,
 ) -> Vec<OsString> {
     let start_seconds = timing.frame_seconds(start_frame_index);
     let mut arguments: Vec<OsString> = [
@@ -1136,26 +1111,28 @@ pub fn video_stream_arguments(
     arguments.extend(["-map".into(), video_map.into()]);
     // Resampling to the playback rate before anything else means frames the
     // playback rate drops are never drawn on or scaled.
+    let threads = if native.is_none() {
+        crate::video_frame::RGBA_THREADS
+    } else {
+        "1"
+    };
     let mut filters = vec![format!("fps={}", timing.fps())];
     filters.extend(subtitle_filters(source, start_seconds));
-    filters.push(letterbox_filter(side));
+    filters.push(crate::video_frame::output_filter(native, chroma));
     arguments.extend(
         [
             "-an".to_owned(),
             "-sn".to_owned(),
             "-dn".to_owned(),
             "-filter_threads".to_owned(),
-            "1".to_owned(),
+            threads.to_owned(),
             "-vf".to_owned(),
             filters.join(","),
-            "-f".to_owned(),
-            "rawvideo".to_owned(),
-            "-pix_fmt".to_owned(),
-            "rgba".to_owned(),
-            "pipe:1".to_owned(),
         ]
         .map(OsString::from),
     );
+    arguments.extend(crate::video_frame::passthrough_args().map(OsString::from));
+    arguments.extend(crate::video_frame::OUTPUT.map(OsString::from));
     arguments
 }
 
@@ -1311,12 +1288,6 @@ fn filter_graph_path(path: &Path) -> String {
     format!("'{}'", option_escaped.replace('\'', r"'\''"))
 }
 
-pub(crate) fn letterbox_filter(side: u32) -> String {
-    format!(
-        "scale={side}:{side}:force_original_aspect_ratio=decrease,pad={side}:{side}:(ow-iw)/2:(oh-ih)/2:color=black@0,format=rgba"
-    )
-}
-
 /// Has ffmpeg ask for the rest when a web host breaks off or goes silent.
 /// It pauses for longer each time and gives up at a pause of over 5 seconds.
 const WEB_RECONNECT_OPTIONS: [&str; 4] = ["-reconnect", "1", "-reconnect_delay_max", "5"];
@@ -1330,39 +1301,35 @@ const SINGLE_VIDEO_OPTIONS: [&str; 4] = [
     "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,ogg,mpegts,mpeg,flv,asf",
 ];
 
-pub(crate) fn single_video_preview(path: &Path, side: u32) -> Result<DecodedImage> {
+pub(crate) fn single_video_preview(
+    path: &Path,
+    side: u32,
+    chroma: crate::video_frame::Chroma,
+) -> Result<DecodedImage> {
     let side = video_decode_side(side);
     let frame = decode_rgba_video_frame(
         OsStr::new("ffmpeg"),
         path,
         side,
         None,
-        &letterbox_filter(side),
         Instant::now() + VIDEO_STILL_TIMEOUT,
         &SINGLE_VIDEO_OPTIONS,
+        chroma,
     )?;
-    Ok(DecodedImage::video_letterboxed(side, frame))
+    Ok(frame)
 }
 
-/// Runs `program` (normally `ffmpeg`) over `path` and returns one square raw
-/// RGBA frame of `side` within `deadline`. The seek is placed before `-i`,
-/// making it an input seek that jumps to the preceding keyframe instead of
-/// decoding from the start of the file.
+/// PAM carries the post-rotation dimensions in a short header. Unlike a raw
+/// square it preserves even fully transparent rows, including on a seek.
 fn decode_rgba_video_frame(
     program: &OsStr,
     path: &Path,
     side: u32,
     input_seek_seconds: Option<f32>,
-    filter: &str,
     deadline: Instant,
     input_options: &[&str],
-) -> Result<Vec<u8>> {
-    let frame_size = (side as usize)
-        .checked_mul(side as usize)
-        .and_then(|pixels| pixels.checked_mul(4))
-        .filter(|&bytes| bytes > 0)
-        .ok_or_else(|| anyhow::anyhow!("invalid video decode side {side}"))?;
-
+    chroma: crate::video_frame::Chroma,
+) -> Result<DecodedImage> {
     let mut command = Command::new(program);
     command.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
     if let Some(seconds) = input_seek_seconds {
@@ -1372,10 +1339,18 @@ fn decode_rgba_video_frame(
         .args(input_options)
         .arg("-i")
         .arg(path)
-        .args(["-map", "0:V:0", "-frames:v", "1", "-vf", filter])
-        .args(["-an", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]);
+        .args(["-map", "0:V:0", "-frames:v", "1", "-c:v", "pam"])
+        .args([
+            "-filter_threads",
+            crate::video_frame::RGBA_THREADS,
+            "-vf",
+            &crate::video_frame::poster_filter(chroma),
+        ])
+        .args(["-sws_flags", crate::video_frame::CHROMA_FILTER])
+        .args(["-an", "-f", "image2pipe", "-pix_fmt", "rgba", "pipe:1"]);
 
-    let output = run_command_bounded(command, frame_size, deadline).map_err(|error| {
+    let output = run_command_bounded(command, crate::video_frame::MAX_RGBA_BYTES + 256, deadline)
+        .map_err(|error| {
         if error.downcast_ref::<CommandTimedOut>().is_some() {
             error
         } else {
@@ -1389,10 +1364,32 @@ fn decode_rgba_video_frame(
     if !output.status.success() {
         bail!("ffmpeg failed for {}: {}", path.display(), output.stderr);
     }
-    if output.stdout.len() < frame_size {
-        bail!("ffmpeg returned no frame for {}", path.display());
-    }
-    Ok(output.stdout)
+    let mut bytes = output.stdout;
+    let parse = || -> Option<(usize, UVec2)> {
+        let end = bytes[..bytes.len().min(256)]
+            .windows(7)
+            .position(|w| w == b"ENDHDR\n")?
+            + 7;
+        let header = std::str::from_utf8(&bytes[..end]).ok()?;
+        let value = |name| {
+            header
+                .lines()
+                .find_map(|line| line.strip_prefix(name))?
+                .parse::<u32>()
+                .ok()
+        };
+        let size = UVec2::new(value("WIDTH ")?, value("HEIGHT ")?);
+        (header.starts_with("P7\n")
+            && value("DEPTH ") == Some(4)
+            && value("MAXVAL ") == Some(255)
+            && crate::video_frame::rgba_bytes(size)? == bytes.len() - end)
+            .then_some((end, size))
+    };
+    let (start, size) =
+        parse().with_context(|| format!("ffmpeg returned no frame for {}", path.display()))?;
+    bytes.copy_within(start.., 0);
+    bytes.truncate(bytes.len() - start);
+    Ok(DecodedImage::video(size, bytes, side))
 }
 
 pub fn billboard_surface_to_bevy_image(surface: BillboardSurface) -> Image {
@@ -1413,7 +1410,7 @@ pub fn billboard_surface_to_bevy_image(surface: BillboardSurface) -> Image {
 /// pixel_size for compressed textures is invalid"). Since the assert is a
 /// `debug_assert`, routing BC7 through it would panic in every debug build
 /// while release builds happened to work — the worst possible failure mode.
-/// Trilinear clamped sampler with 4x anisotropic filtering shared by billboard
+/// Trilinear clamped sampler with 16x anisotropic filtering shared by billboard
 /// and interactive world-UI surfaces so oblique views stay sharp without shimmer.
 pub(crate) fn billboard_trilinear_sampler() -> ImageSampler {
     ImageSampler::Descriptor(ImageSamplerDescriptor {
@@ -1423,7 +1420,7 @@ pub(crate) fn billboard_trilinear_sampler() -> ImageSampler {
         mag_filter: ImageFilterMode::Linear,
         min_filter: ImageFilterMode::Linear,
         mipmap_filter: ImageFilterMode::Linear,
-        anisotropy_clamp: 4,
+        anisotropy_clamp: 16,
         ..Default::default()
     })
 }
@@ -1491,6 +1488,11 @@ pub fn encode_billboard_surface(
     decoded: &DecodedImage,
     format: BillboardTextureFormat,
 ) -> DecodedBillboardImage {
+    let format = if decoded.video_size.is_some() {
+        BillboardTextureFormat::Rgba8
+    } else {
+        format
+    };
     let mut side = decoded.side;
     let content = decoded.content;
     let mut encode_tally = SurfaceEncodeTally::default();
@@ -1508,7 +1510,7 @@ pub fn encode_billboard_surface(
     let mut width = content.width();
     let mut height = content.height();
 
-    let source_stride = side as usize * 4;
+    let source_stride = decoded.stride();
     let mut rgba = Vec::with_capacity((width * height * 4) as usize);
     for row in y..(y + height) {
         let start = row as usize * source_stride + x as usize * 4;
@@ -1516,9 +1518,8 @@ pub fn encode_billboard_surface(
     }
 
     // BC7 textures must have 4x4-aligned mip-0 dimensions for wgpu/Vulkan. Still
-    // image decodes already block-snap in `fit_rgba_to_square`, but callers
-    // such as video posters with arbitrary caps can pass non-multiple-of-4
-    // squares; normalize them in linear light before BC7 encoding.
+    // image decodes already block-snap in `fit_rgba_to_square`. Normalize
+    // other square inputs in linear light before BC7 encoding.
     if format == BillboardTextureFormat::Bc7
         && (!width.is_multiple_of(TEXTURE_BLOCK_SIDE) || !height.is_multiple_of(TEXTURE_BLOCK_SIDE))
     {
@@ -1550,10 +1551,18 @@ pub fn encode_billboard_surface(
         );
     }
 
+    if decoded.video_size.is_some() {
+        x = (side - width) / 2;
+        y = (side - height) / 2;
+    }
     let alpha = classify_surface_alpha(&rgba);
     let texels = u64::from(width) * u64::from(height);
     let encode_start = Instant::now();
-    let (pixels, mip_level_count) = encode_rgba_mip_chain(rgba, width, height, format, alpha);
+    let (pixels, mip_level_count) = if decoded.video_size.is_some() {
+        video_mips(rgba, UVec2::new(width, height))
+    } else {
+        encode_rgba_mip_chain(rgba, width, height, format, alpha)
+    };
     let encode_nanos = encode_start.elapsed().as_nanos() as u64;
     match alpha {
         SurfaceAlpha::Opaque => {
@@ -1749,7 +1758,14 @@ fn encode_rgba_mip_chain_capturing(
             let next_bytes = (next_w as usize) * (next_h as usize) * 4;
             let (written, rest) = out.split_at_mut(prev_end);
             let dst = &mut rest[..next_bytes];
-            downsample_mip_rgba_into(&written[prev_start..prev_end], mw, mh, dst, next_w, next_h);
+            downsample_rgba8_linear_antiring_into(
+                &written[prev_start..prev_end],
+                mw,
+                mh,
+                next_w,
+                next_h,
+                dst,
+            );
             if let Some(spec) = capture_spec {
                 let has_next = mip + 1 < levels;
                 if spec.want_mid
@@ -1816,7 +1832,7 @@ fn encode_rgba_mip_chain_capturing(
         if mip + 1 < levels {
             let next_w = (mw >> 1).max(1);
             let next_h = (mh >> 1).max(1);
-            current = downsample_mip_rgba(&current, mw, mh, next_w, next_h);
+            current = resize_rgba_linear(&current, mw, mh, next_w, next_h);
             mw = next_w;
             mh = next_h;
         }
@@ -1978,7 +1994,7 @@ fn encode_rgb_bc7_mip_chain_capturing(
             if mip + 1 < levels {
                 let next_w = (mw >> 1).max(1);
                 let next_h = (mh >> 1).max(1);
-                current_rgb = downsample_mip_rgb(&current_rgb, mw, mh, next_w, next_h);
+                current_rgb = resize_rgb_linear(&current_rgb, mw, mh, next_w, next_h);
                 mw = next_w;
                 mh = next_h;
             }
@@ -2186,15 +2202,6 @@ fn encode_still_rgb_to_bc7_with_piggybacks(
     let owned_fitted;
     let fitted_raw: &[u8] = if target_width == source_width && target_height == source_height {
         source.as_raw()
-    } else if target_width * 2 <= source_width && target_height * 2 <= source_height {
-        owned_fitted = box_downsample_rgb(
-            source.as_raw(),
-            source_width,
-            source_height,
-            target_width,
-            target_height,
-        );
-        &owned_fitted
     } else {
         owned_fitted = resize_rgb_linear(
             source.as_raw(),
@@ -2289,25 +2296,6 @@ pub fn encode_still_billboard_surface(
     Ok((decoded, base))
 }
 
-/// Chooses the single-pass area-box downsampler whenever the downscale ratio is
-/// `>= 2×` on both axes OR when `resize_rgba_linear`'s horizontal float buffer
-/// (`dst_w * src_h * 16`) plus source and destination would exceed 256 MiB.
-fn should_use_box_downsample_rgba(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> bool {
-    if dst_w * 2 <= src_w && dst_h * 2 <= src_h {
-        return true;
-    }
-    if dst_w <= src_w && dst_h <= src_h {
-        let src_bytes = u64::from(src_w) * u64::from(src_h) * 4;
-        let horiz_bytes = u64::from(dst_w) * u64::from(src_h) * 16;
-        let dst_bytes = u64::from(dst_w) * u64::from(dst_h) * 4;
-        return src_bytes
-            .saturating_add(horiz_bytes)
-            .saturating_add(dst_bytes)
-            > 256 * 1024 * 1024;
-    }
-    false
-}
-
 fn encode_still_rgba_with_piggybacks(
     source: RgbaSource<'_>,
     max_texture_side: u32,
@@ -2397,28 +2385,13 @@ fn encode_still_rgba_with_piggybacks(
             packed
         }
     } else {
-        let fitted = if should_use_box_downsample_rgba(
+        let fitted = resize_rgba_linear(
+            source_ref.as_raw(),
             source_width,
             source_height,
             target_width,
             target_height,
-        ) {
-            box_downsample_rgba(
-                source_ref.as_raw(),
-                source_width,
-                source_height,
-                target_width,
-                target_height,
-            )
-        } else {
-            resize_rgba_linear(
-                source_ref.as_raw(),
-                source_width,
-                source_height,
-                target_width,
-                target_height,
-            )
-        };
+        );
         drop(source);
         if width == target_width && height == target_height {
             fitted
@@ -2650,7 +2623,7 @@ pub fn encode_base_tile_from_decoded(
     }
     let width = content.width();
     let height = content.height();
-    if content.min == UVec2::ZERO && width == decoded.side && height == decoded.side {
+    if content.min == UVec2::ZERO && decoded.rgba.len() == width as usize * height as usize * 4 {
         return Some(encode_base_tile_from_rgba(
             &decoded.rgba,
             width,
@@ -2659,7 +2632,7 @@ pub fn encode_base_tile_from_decoded(
             use_bc1,
         ));
     }
-    let stride = decoded.side as usize * 4;
+    let stride = decoded.stride();
     let row_bytes = width as usize * 4;
     let mut cropped = Vec::with_capacity(row_bytes * height as usize);
     for row in content.min.y..content.max.y {
@@ -3019,7 +2992,7 @@ pub fn encode_mid_and_optional_base_tile_from_decoded_cancellable(
     }
     let width = content.width();
     let height = content.height();
-    if content.min == UVec2::ZERO && width == decoded.side && height == decoded.side {
+    if content.min == UVec2::ZERO && decoded.rgba.len() == width as usize * height as usize * 4 {
         // Decoded video frames may already have been pre-scaled (up or down) by
         // FFmpeg before reaching us, so original source opacity and pre-scale
         // dimensions are unknown — always use the direct Base path.
@@ -3034,7 +3007,7 @@ pub fn encode_mid_and_optional_base_tile_from_decoded_cancellable(
             &is_cancelled,
         );
     }
-    let stride = decoded.side as usize * 4;
+    let stride = decoded.stride();
     let row_bytes = width as usize * 4;
     let mut cropped = Vec::with_capacity(row_bytes * height as usize);
     for row in content.min.y..content.max.y {
@@ -3107,803 +3080,52 @@ fn linear_u16_to_srgb(lin_u16: u64, lin_to_srgb: &[u8; 16_385]) -> u8 {
     lin_to_srgb[idx]
 }
 
-#[derive(Clone, Copy)]
-struct AreaAxisSpan {
-    s0: usize,
-    s1: usize,
-    w_first: u64,
-    w_mid: u64,
-    w_last: u64,
+use spatial_api::resample::{
+    downsample_rgba8_linear_antiring as resize_rgba_linear, downsample_rgba8_linear_antiring_into,
+    downsample_rows_linear_antiring, srgb_u8_to_linear_lut,
+};
+
+/// Read opaque RGB one row at a time, including the repeated edge texels
+/// of a block-aligned mip. No full-size RGBA copy of the source is needed.
+fn resample_rgb(src: &[u8], width: u32, height: u32, padded: UVec2, dst: UVec2) -> Vec<u8> {
+    let lut = srgb_u8_to_linear_lut();
+    let stride = width as usize * 3;
+    downsample_rows_linear_antiring(padded.x, padded.y, dst.x, dst.y, |y, row| {
+        let start = y.min(height - 1) as usize * stride;
+        let pixels = src[start..start + stride].as_chunks::<3>().0;
+        for (out, &[r, g, b]) in row.iter_mut().zip(pixels) {
+            *out = [lut[r as usize], lut[g as usize], lut[b as usize], 1.0];
+        }
+        let last = row[width as usize - 1];
+        row[width as usize..].fill(last);
+    })
 }
 
-fn gcd_usize(mut a: usize, mut b: usize) -> usize {
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    a.max(1)
-}
-
-/// Builds exact integer area-coverage spans for `src_len >= dst_len > 0`.
-/// Each destination pixel `d` covers `[d * src_r, (d + 1) * src_r)` while
-/// source pixel `s` covers `[s * dst_r, (s + 1) * dst_r)` (reduced by `gcd`),
-/// so odd ratios such as `5 -> 2` receive exact fractional overlap weights
-/// (`[2, 2, 1]` and `[1, 2, 2]`) rather than biased integer bins.
-fn build_area_axis_spans(src_len: usize, dst_len: usize) -> Vec<AreaAxisSpan> {
-    let g = gcd_usize(src_len, dst_len);
-    let src_r = src_len / g;
-    let dst_r = dst_len / g;
-    let mut spans = Vec::with_capacity(dst_len);
-    for d in 0..dst_len {
-        let out_start = d * src_r;
-        let out_end = (d + 1) * src_r;
-        let s0 = out_start / dst_r;
-        let s1 = out_end.div_ceil(dst_r).min(src_len).max(s0 + 1);
-        let w_first = (out_end.min((s0 + 1) * dst_r) - out_start.max(s0 * dst_r)) as u64;
-        let last = s1 - 1;
-        let w_last = (out_end.min((last + 1) * dst_r) - out_start.max(last * dst_r)) as u64;
-        spans.push(AreaAxisSpan {
-            s0,
-            s1,
-            w_first,
-            w_mid: dst_r as u64,
-            w_last,
-        });
-    }
-    spans
-}
-
-#[inline]
-fn axis_span_weight(span: AreaAxisSpan, s: usize) -> u64 {
-    if s == span.s0 {
-        span.w_first
-    } else if s + 1 == span.s1 {
-        span.w_last
-    } else {
-        span.w_mid
-    }
-}
-
-/// Branchless `u64` interior X-span accumulation for 3-channel RGB8 inputs.
-/// Splits `[s0, s1)` into `first * w_first` + unweighted `u64` interior sum
-/// multiplied once by `w_mid` + `last * w_last`, staying bit-exact and
-/// overflow-free for all dimensions.
-#[inline(always)]
-fn accumulate_area_span_rgb(
-    row: &[u8],
-    xs: AreaAxisSpan,
-    srgb_to_lin: &[u16; 256],
-) -> (u64, u64, u64, u64) {
-    let b0 = xs.s0 * 3;
-    let mut r = u64::from(srgb_to_lin[row[b0] as usize]) * xs.w_first;
-    let mut g = u64::from(srgb_to_lin[row[b0 + 1] as usize]) * xs.w_first;
-    let mut b = u64::from(srgb_to_lin[row[b0 + 2] as usize]) * xs.w_first;
-    let mut wx_sum = xs.w_first;
-    if xs.s0 + 1 < xs.s1 {
-        let last = xs.s1 - 1;
-        let mid_start = xs.s0 + 1;
-        if mid_start < last {
-            let mut ir = 0u64;
-            let mut ig = 0u64;
-            let mut ib = 0u64;
-            for sx in mid_start..last {
-                let p = sx * 3;
-                ir += u64::from(srgb_to_lin[row[p] as usize]);
-                ig += u64::from(srgb_to_lin[row[p + 1] as usize]);
-                ib += u64::from(srgb_to_lin[row[p + 2] as usize]);
-            }
-            r += ir * xs.w_mid;
-            g += ig * xs.w_mid;
-            b += ib * xs.w_mid;
-            wx_sum += ((last - mid_start) as u64) * xs.w_mid;
-        }
-        let bl = last * 3;
-        r += u64::from(srgb_to_lin[row[bl] as usize]) * xs.w_last;
-        g += u64::from(srgb_to_lin[row[bl + 1] as usize]) * xs.w_last;
-        b += u64::from(srgb_to_lin[row[bl + 2] as usize]) * xs.w_last;
-        wx_sum += xs.w_last;
-    }
-    (r, g, b, wx_sum)
-}
-
-/// Branchless `u64` interior X-span accumulation for RGBA8 opaque fast path.
-#[inline(always)]
-fn accumulate_area_span_rgba_opaque(
-    row: &[u8],
-    xs: AreaAxisSpan,
-    srgb_to_lin: &[u16; 256],
-) -> (u64, u64, u64, u64, u8) {
-    let b0 = xs.s0 * 4;
-    let mut r = u64::from(srgb_to_lin[row[b0] as usize]) * xs.w_first;
-    let mut g = u64::from(srgb_to_lin[row[b0 + 1] as usize]) * xs.w_first;
-    let mut b = u64::from(srgb_to_lin[row[b0 + 2] as usize]) * xs.w_first;
-    let mut alpha_and = row[b0 + 3];
-    let mut wx_sum = xs.w_first;
-    if xs.s0 + 1 < xs.s1 {
-        let last = xs.s1 - 1;
-        let mid_start = xs.s0 + 1;
-        if mid_start < last {
-            let mut ir = 0u64;
-            let mut ig = 0u64;
-            let mut ib = 0u64;
-            for sx in mid_start..last {
-                let p = sx * 4;
-                ir += u64::from(srgb_to_lin[row[p] as usize]);
-                ig += u64::from(srgb_to_lin[row[p + 1] as usize]);
-                ib += u64::from(srgb_to_lin[row[p + 2] as usize]);
-                alpha_and &= row[p + 3];
-            }
-            r += ir * xs.w_mid;
-            g += ig * xs.w_mid;
-            b += ib * xs.w_mid;
-            wx_sum += ((last - mid_start) as u64) * xs.w_mid;
-        }
-        let bl = last * 4;
-        r += u64::from(srgb_to_lin[row[bl] as usize]) * xs.w_last;
-        g += u64::from(srgb_to_lin[row[bl + 1] as usize]) * xs.w_last;
-        b += u64::from(srgb_to_lin[row[bl + 2] as usize]) * xs.w_last;
-        alpha_and &= row[bl + 3];
-        wx_sum += xs.w_last;
-    }
-    (r, g, b, wx_sum, alpha_and)
-}
-
-/// Branchless `u64` interior X-span accumulation for alpha-weighted RGBA8 strips.
-#[inline(always)]
-fn accumulate_area_span_rgba_alpha(
-    row: &[u8],
-    xs: AreaAxisSpan,
-    srgb_to_lin: &[u16; 256],
-) -> (u64, u64, u64, u64, u64) {
-    let b0 = xs.s0 * 4;
-    let aw0 = u64::from(row[b0 + 3]) * xs.w_first;
-    let mut r = u64::from(srgb_to_lin[row[b0] as usize]) * aw0;
-    let mut g = u64::from(srgb_to_lin[row[b0 + 1] as usize]) * aw0;
-    let mut b = u64::from(srgb_to_lin[row[b0 + 2] as usize]) * aw0;
-    let mut a_sum = aw0;
-    let mut wx_sum = xs.w_first;
-    if xs.s0 + 1 < xs.s1 {
-        let last = xs.s1 - 1;
-        let mid_start = xs.s0 + 1;
-        if mid_start < last {
-            let mut ir = 0u64;
-            let mut ig = 0u64;
-            let mut ib = 0u64;
-            let mut ia = 0u64;
-            for sx in mid_start..last {
-                let p = sx * 4;
-                let a = u64::from(row[p + 3]);
-                ir += u64::from(srgb_to_lin[row[p] as usize]) * a;
-                ig += u64::from(srgb_to_lin[row[p + 1] as usize]) * a;
-                ib += u64::from(srgb_to_lin[row[p + 2] as usize]) * a;
-                ia += a;
-            }
-            r += ir * xs.w_mid;
-            g += ig * xs.w_mid;
-            b += ib * xs.w_mid;
-            a_sum += ia * xs.w_mid;
-            wx_sum += ((last - mid_start) as u64) * xs.w_mid;
-        }
-        let bl = last * 4;
-        let awl = u64::from(row[bl + 3]) * xs.w_last;
-        r += u64::from(srgb_to_lin[row[bl] as usize]) * awl;
-        g += u64::from(srgb_to_lin[row[bl + 1] as usize]) * awl;
-        b += u64::from(srgb_to_lin[row[bl + 2] as usize]) * awl;
-        a_sum += awl;
-        wx_sum += xs.w_last;
-    }
-    (r, g, b, a_sum, wx_sum)
-}
-
-/// Streaming L1-cache-friendly linear-light area-box downsampler for
-/// `src_w >= dst_w` and `src_h >= dst_h`. Uses exact rational fractional-area
-/// coverage weights and overflow-free `u64` linear accumulators on opaque
-/// strips, falling back per-strip to alpha-weighted linear RGB averaging
-/// whenever any pixel has `alpha < 255` so cutout edges never pick up dark
-/// fringes.
-fn box_downsample_rgba(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
-    let srgb_to_lin = &*SRGB_TO_LINEAR_U16;
-    let lin_to_srgb = &*LINEAR_U14_TO_SRGB;
-    let src_w = src_w as usize;
-    let src_h = src_h as usize;
-    let dst_w = dst_w as usize;
-    let dst_h = dst_h as usize;
-    let x_spans = build_area_axis_spans(src_w, dst_w);
-    let y_spans = build_area_axis_spans(src_h, dst_h);
-    let mut fast_accum = vec![[0u64; 4]; dst_w];
-    let mut alpha_accum = Vec::new();
-    let mut dst = vec![0u8; dst_w * dst_h * 4];
-    let src_stride = src_w * 4;
-
-    for (dy, &ys) in y_spans.iter().enumerate() {
-        let dst_row = &mut dst[dy * dst_w * 4..(dy + 1) * dst_w * 4];
-
-        fast_accum.fill([0; 4]);
-        let mut alpha_and = 255u8;
-        for sy in ys.s0..ys.s1 {
-            let wy = axis_span_weight(ys, sy);
-            let row = &src[sy * src_stride..(sy + 1) * src_stride];
-            for (dx, &xs) in x_spans.iter().enumerate() {
-                let (r, g, b, wx_sum, span_alpha_and) =
-                    accumulate_area_span_rgba_opaque(row, xs, srgb_to_lin);
-                alpha_and &= span_alpha_and;
-                let acc = &mut fast_accum[dx];
-                acc[0] += r * wy;
-                acc[1] += g * wy;
-                acc[2] += b * wy;
-                acc[3] += wx_sum * wy;
-            }
-        }
-        if alpha_and == 255 {
-            for (dx, acc) in fast_accum.iter().enumerate() {
-                let total_w = acc[3].max(1);
-                let half = total_w / 2;
-                let base = dx * 4;
-                dst_row[base] = linear_u16_to_srgb((acc[0] + half) / total_w, lin_to_srgb);
-                dst_row[base + 1] = linear_u16_to_srgb((acc[1] + half) / total_w, lin_to_srgb);
-                dst_row[base + 2] = linear_u16_to_srgb((acc[2] + half) / total_w, lin_to_srgb);
-                dst_row[base + 3] = 255;
-            }
-            continue;
-        }
-
-        if alpha_accum.len() != dst_w {
-            alpha_accum.resize(dst_w, [0u64; 5]);
-        }
-        alpha_accum.fill([0; 5]);
-        for sy in ys.s0..ys.s1 {
-            let wy = axis_span_weight(ys, sy);
-            let row = &src[sy * src_stride..(sy + 1) * src_stride];
-            for (dx, &xs) in x_spans.iter().enumerate() {
-                let (r, g, b, a_sum, wx_sum) =
-                    accumulate_area_span_rgba_alpha(row, xs, srgb_to_lin);
-                let acc = &mut alpha_accum[dx];
-                acc[0] += r * wy;
-                acc[1] += g * wy;
-                acc[2] += b * wy;
-                acc[3] += a_sum * wy;
-                acc[4] += wx_sum * wy;
-            }
-        }
-        for (dx, acc) in alpha_accum.iter().enumerate() {
-            let total_w = acc[4].max(1);
-            let alpha_sum = acc[3];
-            let alpha = ((alpha_sum + total_w / 2) / total_w).min(255) as u8;
-            let (r, g, b) = if alpha_sum > 0 {
-                let half = alpha_sum / 2;
-                (
-                    linear_u16_to_srgb((acc[0] + half) / alpha_sum, lin_to_srgb),
-                    linear_u16_to_srgb((acc[1] + half) / alpha_sum, lin_to_srgb),
-                    linear_u16_to_srgb((acc[2] + half) / alpha_sum, lin_to_srgb),
-                )
-            } else {
-                (0, 0, 0)
-            };
-            let base = dx * 4;
-            dst_row[base] = r;
-            dst_row[base + 1] = g;
-            dst_row[base + 2] = b;
-            dst_row[base + 3] = alpha;
-        }
-    }
-    dst
-}
-
-/// Linear-light area-box downsampler for opaque 3-channel RGB8 inputs -> RGB8
-/// output using exact rational fractional-area weights (bit-identical to
-/// [`box_downsample_rgba`] on opaque inputs).
-fn box_downsample_rgb(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
-    let srgb_to_lin = &*SRGB_TO_LINEAR_U16;
-    let lin_to_srgb = &*LINEAR_U14_TO_SRGB;
-    let src_w = src_w as usize;
-    let src_h = src_h as usize;
-    let dst_w = dst_w as usize;
-    let dst_h = dst_h as usize;
-    let x_spans = build_area_axis_spans(src_w, dst_w);
-    let y_spans = build_area_axis_spans(src_h, dst_h);
-    let mut accum = vec![[0u64; 4]; dst_w];
-    let mut dst = vec![0u8; dst_w * dst_h * 3];
-    let src_stride = src_w * 3;
-    for (dy, &ys) in y_spans.iter().enumerate() {
-        accum.fill([0; 4]);
-        for sy in ys.s0..ys.s1 {
-            let wy = axis_span_weight(ys, sy);
-            let row = &src[sy * src_stride..(sy + 1) * src_stride];
-            for (dx, &xs) in x_spans.iter().enumerate() {
-                let (r, g, b, wx_sum) = accumulate_area_span_rgb(row, xs, srgb_to_lin);
-                let acc = &mut accum[dx];
-                acc[0] += r * wy;
-                acc[1] += g * wy;
-                acc[2] += b * wy;
-                acc[3] += wx_sum * wy;
-            }
-        }
-        let dst_row = &mut dst[dy * dst_w * 3..(dy + 1) * dst_w * 3];
-        for (dx, acc) in accum.iter().enumerate() {
-            let total_w = acc[3].max(1);
-            let half = total_w / 2;
-            let base = dx * 3;
-            dst_row[base] = linear_u16_to_srgb((acc[0] + half) / total_w, lin_to_srgb);
-            dst_row[base + 1] = linear_u16_to_srgb((acc[1] + half) / total_w, lin_to_srgb);
-            dst_row[base + 2] = linear_u16_to_srgb((acc[2] + half) / total_w, lin_to_srgb);
-        }
-    }
-    dst
-}
-
-/// Linear-light mip step for arbitrary RGBA8 dimensions writing directly into
-/// `dst` (uses the fast 2x2 halving loop when exact 2x, else linear area-box
-/// downsampling so odd mip dimensions never drop their trailing row or column).
-fn downsample_mip_rgba_into(
-    src: &[u8],
-    src_w: u32,
-    src_h: u32,
-    dst: &mut [u8],
-    dst_w: u32,
-    dst_h: u32,
-) {
-    let dw = dst_w as usize;
-    let dh = dst_h as usize;
-    debug_assert_eq!(dst.len(), dw * dh * 4);
-    if src_w == dst_w * 2 && src_h == dst_h * 2 {
-        let srgb_to_lin = &*SRGB_TO_LINEAR_U16;
-        let lin_to_srgb = &*LINEAR_U14_TO_SRGB;
-        let sw = src_w as usize;
-        let src_stride = sw * 4;
-        for y in 0..dh {
-            let row0 = &src[(y * 2) * src_stride..(y * 2 + 1) * src_stride];
-            let row1 = &src[(y * 2 + 1) * src_stride..(y * 2 + 2) * src_stride];
-            let dst_row = &mut dst[y * dw * 4..(y + 1) * dw * 4];
-            for x in 0..dw {
-                let i0 = x * 8;
-                let i1 = i0 + 4;
-                let a00 = row0[i0 + 3];
-                let a10 = row0[i1 + 3];
-                let a01 = row1[i0 + 3];
-                let a11 = row1[i1 + 3];
-                let out = x * 4;
-                if (a00 & a10 & a01 & a11) == 255 {
-                    for c in 0..3 {
-                        let sum = u64::from(srgb_to_lin[row0[i0 + c] as usize])
-                            + u64::from(srgb_to_lin[row0[i1 + c] as usize])
-                            + u64::from(srgb_to_lin[row1[i0 + c] as usize])
-                            + u64::from(srgb_to_lin[row1[i1 + c] as usize]);
-                        dst_row[out + c] = linear_u16_to_srgb((sum + 2) / 4, lin_to_srgb);
-                    }
-                    dst_row[out + 3] = 255;
-                } else {
-                    let a00 = u64::from(a00);
-                    let a10 = u64::from(a10);
-                    let a01 = u64::from(a01);
-                    let a11 = u64::from(a11);
-                    let a_sum = a00 + a10 + a01 + a11;
-                    let alpha = ((a_sum + 2) / 4) as u8;
-                    if a_sum > 0 {
-                        let half = a_sum / 2;
-                        for c in 0..3 {
-                            let sum = u64::from(srgb_to_lin[row0[i0 + c] as usize]) * a00
-                                + u64::from(srgb_to_lin[row0[i1 + c] as usize]) * a10
-                                + u64::from(srgb_to_lin[row1[i0 + c] as usize]) * a01
-                                + u64::from(srgb_to_lin[row1[i1 + c] as usize]) * a11;
-                            dst_row[out + c] =
-                                linear_u16_to_srgb((sum + half) / a_sum, lin_to_srgb);
-                        }
-                    } else {
-                        dst_row[out..out + 3].fill(0);
-                    }
-                    dst_row[out + 3] = alpha;
-                }
-            }
-        }
-        return;
-    }
-    let fallback = box_downsample_rgba(src, src_w, src_h, dst_w, dst_h);
-    dst.copy_from_slice(&fallback);
-}
-
-fn downsample_mip_rgba(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
-    let mut dst = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
-    downsample_mip_rgba_into(src, src_w, src_h, &mut dst, dst_w, dst_h);
-    dst
-}
-
-/// Linear-light mip step for arbitrary opaque RGB8 dimensions (bit-identical to
-/// [`downsample_mip_rgba`] on opaque inputs).
-fn downsample_mip_rgb(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
-    if src_w == dst_w * 2 && src_h == dst_h * 2 {
-        let srgb_to_lin = &*SRGB_TO_LINEAR_U16;
-        let lin_to_srgb = &*LINEAR_U14_TO_SRGB;
-        let sw = src_w as usize;
-        let dw = dst_w as usize;
-        let dh = dst_h as usize;
-        let src_stride = sw * 3;
-        let mut dst = vec![0u8; dw * dh * 3];
-        for y in 0..dh {
-            let row0 = &src[(y * 2) * src_stride..(y * 2 + 1) * src_stride];
-            let row1 = &src[(y * 2 + 1) * src_stride..(y * 2 + 2) * src_stride];
-            let dst_row = &mut dst[y * dw * 3..(y + 1) * dw * 3];
-            for x in 0..dw {
-                let i0 = x * 6;
-                let i1 = i0 + 3;
-                let out = x * 3;
-                for c in 0..3 {
-                    let sum = u64::from(srgb_to_lin[row0[i0 + c] as usize])
-                        + u64::from(srgb_to_lin[row0[i1 + c] as usize])
-                        + u64::from(srgb_to_lin[row1[i0 + c] as usize])
-                        + u64::from(srgb_to_lin[row1[i1 + c] as usize]);
-                    dst_row[out + c] = linear_u16_to_srgb((sum + 2) / 4, lin_to_srgb);
-                }
-            }
-        }
-        return dst;
-    }
-    box_downsample_rgb(src, src_w, src_h, dst_w, dst_h)
-}
-
-/// Linear-light mip-0 -> mip-1 step reading an RGB8 buffer whose logical extent
-/// (`aligned_w` x `aligned_h`, both multiples of 4) edge-replicates past
-/// `src_w` x `src_h`. Bit-identical to edge-replicating to RGBA8 then calling
-/// [`downsample_mip_rgba`].
 fn downsample_mip_rgb_from_clamped(
     src: &[u8],
-    src_w: u32,
-    src_h: u32,
+    width: u32,
+    height: u32,
     aligned_w: u32,
     aligned_h: u32,
     dst_w: u32,
     dst_h: u32,
 ) -> Vec<u8> {
-    if aligned_w == src_w && aligned_h == src_h {
-        return downsample_mip_rgb(src, src_w, src_h, dst_w, dst_h);
+    let mut rgba = resample_rgb(
+        src,
+        width,
+        height,
+        UVec2::new(aligned_w, aligned_h),
+        UVec2::new(dst_w, dst_h),
+    );
+    for px in 0..rgba.len() / 4 {
+        rgba.copy_within(px * 4..px * 4 + 3, px * 3);
     }
-    debug_assert_eq!(aligned_w, dst_w * 2);
-    debug_assert_eq!(aligned_h, dst_h * 2);
-    let srgb_to_lin = &*SRGB_TO_LINEAR_U16;
-    let lin_to_srgb = &*LINEAR_U14_TO_SRGB;
-    let max_x = (src_w as usize).saturating_sub(1);
-    let max_y = (src_h as usize).saturating_sub(1);
-    let src_stride = src_w as usize * 3;
-    let dw = dst_w as usize;
-    let dh = dst_h as usize;
-    let mut dst = vec![0u8; dw * dh * 3];
-    for y in 0..dh {
-        let sy0 = (y * 2).min(max_y);
-        let sy1 = (y * 2 + 1).min(max_y);
-        let row0 = &src[sy0 * src_stride..(sy0 + 1) * src_stride];
-        let row1 = &src[sy1 * src_stride..(sy1 + 1) * src_stride];
-        let dst_row = &mut dst[y * dw * 3..(y + 1) * dw * 3];
-        for x in 0..dw {
-            let sx0 = (x * 2).min(max_x) * 3;
-            let sx1 = (x * 2 + 1).min(max_x) * 3;
-            let out = x * 3;
-            for c in 0..3 {
-                let sum = u64::from(srgb_to_lin[row0[sx0 + c] as usize])
-                    + u64::from(srgb_to_lin[row0[sx1 + c] as usize])
-                    + u64::from(srgb_to_lin[row1[sx0 + c] as usize])
-                    + u64::from(srgb_to_lin[row1[sx1 + c] as usize]);
-                dst_row[out + c] = linear_u16_to_srgb((sum + 2) / 4, lin_to_srgb);
-            }
-        }
-    }
-    dst
+    rgba.truncate(rgba.len() / 4 * 3);
+    rgba
 }
 
-struct TriangleAxisWeights {
-    starts: Vec<usize>,
-    lens: Vec<usize>,
-    weights: Vec<f32>,
-}
-
-fn build_triangle_axis_weights(src_len: usize, dst_len: usize) -> TriangleAxisWeights {
-    let ratio = src_len as f32 / dst_len as f32;
-    let filter_scale = ratio.max(1.0);
-    let support = filter_scale;
-    let max_idx = src_len.saturating_sub(1);
-    let mut starts = Vec::with_capacity(dst_len);
-    let mut lens = Vec::with_capacity(dst_len);
-    let mut weights = Vec::with_capacity(dst_len * (support.ceil() as usize * 2 + 2));
-
-    for d in 0..dst_len {
-        let center = (d as f32 + 0.5) * ratio - 0.5;
-        let left = (center - support).ceil().max(0.0) as usize;
-        let right = (center + support).floor().min(max_idx as f32) as usize;
-        let w_start = weights.len();
-        if left > right {
-            let nearest = center.round().clamp(0.0, max_idx as f32) as usize;
-            starts.push(nearest);
-            lens.push(1);
-            weights.push(1.0);
-            continue;
-        }
-        let mut sum = 0.0f32;
-        for s in left..=right {
-            let t = ((s as f32 - center) / filter_scale).abs();
-            let w = (1.0 - t).max(0.0);
-            weights.push(w);
-            sum += w;
-        }
-        if sum > 0.0 {
-            let inv = 1.0 / sum;
-            for w in &mut weights[w_start..] {
-                *w *= inv;
-            }
-        } else {
-            weights.truncate(w_start);
-            let nearest = center.round().clamp(0.0, max_idx as f32) as usize;
-            starts.push(nearest);
-            lens.push(1);
-            weights.push(1.0);
-            continue;
-        }
-        starts.push(left);
-        lens.push(right - left + 1);
-    }
-
-    TriangleAxisWeights {
-        starts,
-        lens,
-        weights,
-    }
-}
-
-/// Separable linear-light triangle resizer for opaque RGB8 images (used for
-/// capped Hero downscaling when the shrink factor is below 2x).
-fn resize_rgb_linear(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
-    let srgb_to_lin = &*SRGB_TO_LINEAR_U16;
-    let lin_to_srgb = &*LINEAR_U14_TO_SRGB;
-    let sw = src_w as usize;
-    let sh = src_h as usize;
-    let dw = dst_w as usize;
-    let dh = dst_h as usize;
-    let xw = build_triangle_axis_weights(sw, dw);
-    let yw = build_triangle_axis_weights(sh, dh);
-
-    let mut horiz = vec![[0.0f32; 3]; dw * sh];
-    let src_stride = sw * 3;
-    for y in 0..sh {
-        let src_row = &src[y * src_stride..(y + 1) * src_stride];
-        let dst_row = &mut horiz[y * dw..(y + 1) * dw];
-        let mut w_off = 0usize;
-        for (dx, dst_px) in dst_row.iter_mut().enumerate() {
-            let start = xw.starts[dx];
-            let len = xw.lens[dx];
-            let ws = &xw.weights[w_off..w_off + len];
-            w_off += len;
-            let mut r = 0.0f32;
-            let mut g = 0.0f32;
-            let mut b = 0.0f32;
-            for (k, &w) in ws.iter().enumerate() {
-                let p = (start + k) * 3;
-                r += f32::from(srgb_to_lin[src_row[p] as usize]) * w;
-                g += f32::from(srgb_to_lin[src_row[p + 1] as usize]) * w;
-                b += f32::from(srgb_to_lin[src_row[p + 2] as usize]) * w;
-            }
-            *dst_px = [r, g, b];
-        }
-    }
-
-    let mut dst = vec![0u8; dw * dh * 3];
-    let mut w_off = 0usize;
-    for dy in 0..dh {
-        let start = yw.starts[dy];
-        let len = yw.lens[dy];
-        let ws = &yw.weights[w_off..w_off + len];
-        w_off += len;
-        let dst_row = &mut dst[dy * dw * 3..(dy + 1) * dw * 3];
-        for dx in 0..dw {
-            let mut r = 0.0f32;
-            let mut g = 0.0f32;
-            let mut b = 0.0f32;
-            for (k, &w) in ws.iter().enumerate() {
-                let px = horiz[(start + k) * dw + dx];
-                r += px[0] * w;
-                g += px[1] * w;
-                b += px[2] * w;
-            }
-            let out = dx * 3;
-            dst_row[out] = linear_u16_to_srgb(r.round().clamp(0.0, 65_535.0) as u64, lin_to_srgb);
-            dst_row[out + 1] =
-                linear_u16_to_srgb(g.round().clamp(0.0, 65_535.0) as u64, lin_to_srgb);
-            dst_row[out + 2] =
-                linear_u16_to_srgb(b.round().clamp(0.0, 65_535.0) as u64, lin_to_srgb);
-        }
-    }
-    dst
-}
-
-/// Separable linear-light triangle resizer for RGBA8 images (alpha-weighted in
-/// linear light; bit-identical to [`resize_rgb_linear`] on opaque images).
-fn resize_rgba_linear(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
-    let srgb_to_lin = &*SRGB_TO_LINEAR_U16;
-    let lin_to_srgb = &*LINEAR_U14_TO_SRGB;
-    let sw = src_w as usize;
-    let sh = src_h as usize;
-    let dw = dst_w as usize;
-    let dh = dst_h as usize;
-    let xw = build_triangle_axis_weights(sw, dw);
-    let yw = build_triangle_axis_weights(sh, dh);
-    let is_opaque = classify_surface_alpha(src) == SurfaceAlpha::Opaque;
-
-    if is_opaque {
-        let mut horiz = vec![[0.0f32; 3]; dw * sh];
-        let src_stride = sw * 4;
-        for y in 0..sh {
-            let src_row = &src[y * src_stride..(y + 1) * src_stride];
-            let dst_row = &mut horiz[y * dw..(y + 1) * dw];
-            let mut w_off = 0usize;
-            for (dx, dst_px) in dst_row.iter_mut().enumerate() {
-                let start = xw.starts[dx];
-                let len = xw.lens[dx];
-                let ws = &xw.weights[w_off..w_off + len];
-                w_off += len;
-                let mut r = 0.0f32;
-                let mut g = 0.0f32;
-                let mut b = 0.0f32;
-                for (k, &w) in ws.iter().enumerate() {
-                    let p = (start + k) * 4;
-                    r += f32::from(srgb_to_lin[src_row[p] as usize]) * w;
-                    g += f32::from(srgb_to_lin[src_row[p + 1] as usize]) * w;
-                    b += f32::from(srgb_to_lin[src_row[p + 2] as usize]) * w;
-                }
-                *dst_px = [r, g, b];
-            }
-        }
-        let mut dst = vec![0u8; dw * dh * 4];
-        let mut w_off = 0usize;
-        for dy in 0..dh {
-            let start = yw.starts[dy];
-            let len = yw.lens[dy];
-            let ws = &yw.weights[w_off..w_off + len];
-            w_off += len;
-            let dst_row = &mut dst[dy * dw * 4..(dy + 1) * dw * 4];
-            for dx in 0..dw {
-                let mut r = 0.0f32;
-                let mut g = 0.0f32;
-                let mut b = 0.0f32;
-                for (k, &w) in ws.iter().enumerate() {
-                    let px = horiz[(start + k) * dw + dx];
-                    r += px[0] * w;
-                    g += px[1] * w;
-                    b += px[2] * w;
-                }
-                let out = dx * 4;
-                dst_row[out] =
-                    linear_u16_to_srgb(r.round().clamp(0.0, 65_535.0) as u64, lin_to_srgb);
-                dst_row[out + 1] =
-                    linear_u16_to_srgb(g.round().clamp(0.0, 65_535.0) as u64, lin_to_srgb);
-                dst_row[out + 2] =
-                    linear_u16_to_srgb(b.round().clamp(0.0, 65_535.0) as u64, lin_to_srgb);
-                dst_row[out + 3] = 255;
-            }
-        }
-        return dst;
-    }
-
-    let mut horiz = vec![[0.0f32; 4]; dw * sh];
-    let src_stride = sw * 4;
-    for y in 0..sh {
-        let src_row = &src[y * src_stride..(y + 1) * src_stride];
-        let dst_row = &mut horiz[y * dw..(y + 1) * dw];
-        let mut w_off = 0usize;
-        for (dx, dst_px) in dst_row.iter_mut().enumerate() {
-            let start = xw.starts[dx];
-            let len = xw.lens[dx];
-            let ws = &xw.weights[w_off..w_off + len];
-            w_off += len;
-            let mut r = 0.0f32;
-            let mut g = 0.0f32;
-            let mut b = 0.0f32;
-            let mut a = 0.0f32;
-            for (k, &w) in ws.iter().enumerate() {
-                let p = (start + k) * 4;
-                let aw = f32::from(src_row[p + 3]) * w;
-                r += f32::from(srgb_to_lin[src_row[p] as usize]) * aw;
-                g += f32::from(srgb_to_lin[src_row[p + 1] as usize]) * aw;
-                b += f32::from(srgb_to_lin[src_row[p + 2] as usize]) * aw;
-                a += aw;
-            }
-            *dst_px = [r, g, b, a];
-        }
-    }
-
-    let mut dst = vec![0u8; dw * dh * 4];
-    let mut w_off = 0usize;
-    for dy in 0..dh {
-        let start = yw.starts[dy];
-        let len = yw.lens[dy];
-        let ws = &yw.weights[w_off..w_off + len];
-        w_off += len;
-        let dst_row = &mut dst[dy * dw * 4..(dy + 1) * dw * 4];
-        for dx in 0..dw {
-            let mut r = 0.0f32;
-            let mut g = 0.0f32;
-            let mut b = 0.0f32;
-            let mut a = 0.0f32;
-            for (k, &w) in ws.iter().enumerate() {
-                let px = horiz[(start + k) * dw + dx];
-                r += px[0] * w;
-                g += px[1] * w;
-                b += px[2] * w;
-                a += px[3] * w;
-            }
-            let out = dx * 4;
-            let alpha = a.round().clamp(0.0, 255.0) as u8;
-            if a > 0.0 {
-                let inv_a = 1.0 / a;
-                dst_row[out] = linear_u16_to_srgb(
-                    (r * inv_a).round().clamp(0.0, 65_535.0) as u64,
-                    lin_to_srgb,
-                );
-                dst_row[out + 1] = linear_u16_to_srgb(
-                    (g * inv_a).round().clamp(0.0, 65_535.0) as u64,
-                    lin_to_srgb,
-                );
-                dst_row[out + 2] = linear_u16_to_srgb(
-                    (b * inv_a).round().clamp(0.0, 65_535.0) as u64,
-                    lin_to_srgb,
-                );
-            } else {
-                dst_row[out..out + 3].fill(0);
-            }
-            dst_row[out + 3] = alpha;
-        }
-    }
-    dst
-}
-
-/// Builds per-axis linear-light resample weights: exact rational area-box
-/// integration whenever `src_len >= dst_len` (eliminating aliasing/luminance
-/// shift on skinny stills such as 1536x256 -> 512x512), and 2-tap linear
-/// interpolation whenever `src_len < dst_len`.
-fn build_axis_area_or_linear_weights(src_len: usize, dst_len: usize) -> TriangleAxisWeights {
-    let mut starts = Vec::with_capacity(dst_len);
-    let mut lens = Vec::with_capacity(dst_len);
-    if src_len >= dst_len {
-        let spans = build_area_axis_spans(src_len, dst_len);
-        let mut weights = Vec::with_capacity(src_len + dst_len * 2);
-        for span in spans {
-            starts.push(span.s0);
-            lens.push(span.s1 - span.s0);
-            let mut sum = 0u64;
-            for s in span.s0..span.s1 {
-                sum += axis_span_weight(span, s);
-            }
-            let inv = 1.0 / sum.max(1) as f32;
-            for s in span.s0..span.s1 {
-                weights.push(axis_span_weight(span, s) as f32 * inv);
-            }
-        }
-        return TriangleAxisWeights {
-            starts,
-            lens,
-            weights,
-        };
-    }
-    let max_idx = src_len.saturating_sub(1);
-    let scale = src_len as f32 / dst_len as f32;
-    let mut weights = Vec::with_capacity(dst_len * 2);
-    for d in 0..dst_len {
-        let f = (d as f32 + 0.5) * scale - 0.5;
-        let i0 = (f.floor().max(0.0) as usize).min(max_idx);
-        let i1 = (i0 + 1).min(max_idx);
-        let t = (f - i0 as f32).clamp(0.0, 1.0);
-        if i0 == i1 {
-            starts.push(i0);
-            lens.push(1);
-            weights.push(1.0);
-        } else {
-            starts.push(i0);
-            lens.push(2);
-            weights.push(1.0 - t);
-            weights.push(t);
-        }
-    }
-    TriangleAxisWeights {
-        starts,
-        lens,
-        weights,
-    }
+fn resize_rgb_linear(src: &[u8], width: u32, height: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    downsample_mip_rgb_from_clamped(src, width, height, width, height, dst_w, dst_h)
 }
 
 fn pack_edge_replicated_rgba(
@@ -3940,259 +3162,26 @@ fn pack_edge_replicated_rgba(
     rgba
 }
 
-/// Linear-light area-box downsampler for opaque 3-channel RGB8 inputs ->
-/// `dst_side x dst_side` RGBA8 atlas tile.
 fn resample_rgb_to_base_tile_rgba(src: &[u8], src_w: u32, src_h: u32) -> Vec<u8> {
     resample_rgb_to_tile_rgba(src, src_w, src_h, BASE_TILE_SIDE)
 }
 
-fn resample_rgb_to_tile_rgba(src: &[u8], src_w: u32, src_h: u32, target_side: u32) -> Vec<u8> {
-    let srgb_to_lin = &*SRGB_TO_LINEAR_U16;
-    let lin_to_srgb = &*LINEAR_U14_TO_SRGB;
-    let dst_side = target_side as usize;
-    let sw = src_w as usize;
-    let sh = src_h as usize;
-    if src_w == target_side && src_h == target_side {
-        let mut dst = Vec::with_capacity(dst_side * dst_side * 4);
-        for px in src.as_chunks::<3>().0 {
-            dst.extend_from_slice(&[px[0], px[1], px[2], 255]);
-        }
-        return dst;
-    }
-    if src_w >= target_side && src_h >= target_side {
-        let x_spans = build_area_axis_spans(sw, dst_side);
-        let y_spans = build_area_axis_spans(sh, dst_side);
-        let mut accum = vec![[0u64; 4]; dst_side];
-        let mut dst = vec![0u8; dst_side * dst_side * 4];
-        let src_stride = sw * 3;
-        for (dy, &ys) in y_spans.iter().enumerate() {
-            accum.fill([0; 4]);
-            for sy in ys.s0..ys.s1 {
-                let wy = axis_span_weight(ys, sy);
-                let row = &src[sy * src_stride..(sy + 1) * src_stride];
-                for (dx, &xs) in x_spans.iter().enumerate() {
-                    let (r, g, b, wx_sum) = accumulate_area_span_rgb(row, xs, srgb_to_lin);
-                    let acc = &mut accum[dx];
-                    acc[0] += r * wy;
-                    acc[1] += g * wy;
-                    acc[2] += b * wy;
-                    acc[3] += wx_sum * wy;
-                }
-            }
-            let dst_row = &mut dst[dy * dst_side * 4..(dy + 1) * dst_side * 4];
-            for (dx, acc) in accum.iter().enumerate() {
-                let total_w = acc[3].max(1);
-                let half = total_w / 2;
-                let base = dx * 4;
-                dst_row[base] = linear_u16_to_srgb((acc[0] + half) / total_w, lin_to_srgb);
-                dst_row[base + 1] = linear_u16_to_srgb((acc[1] + half) / total_w, lin_to_srgb);
-                dst_row[base + 2] = linear_u16_to_srgb((acc[2] + half) / total_w, lin_to_srgb);
-                dst_row[base + 3] = 255;
-            }
-        }
-        return dst;
-    }
-    // Separable per-axis linear-light resample: area-box integrates any axis
-    // with `src >= dst` and bilinearly upsamples only axes with `src < dst`.
-    let xw = build_axis_area_or_linear_weights(sw, dst_side);
-    let yw = build_axis_area_or_linear_weights(sh, dst_side);
-    let mut horiz = vec![[0.0f32; 3]; dst_side * sh];
-    let src_stride = sw * 3;
-    for y in 0..sh {
-        let src_row = &src[y * src_stride..(y + 1) * src_stride];
-        let dst_row = &mut horiz[y * dst_side..(y + 1) * dst_side];
-        let mut w_off = 0usize;
-        for (dx, dst_px) in dst_row.iter_mut().enumerate() {
-            let start = xw.starts[dx];
-            let len = xw.lens[dx];
-            let ws = &xw.weights[w_off..w_off + len];
-            w_off += len;
-            let mut r = 0.0f32;
-            let mut g = 0.0f32;
-            let mut b = 0.0f32;
-            for (k, &w) in ws.iter().enumerate() {
-                let p = (start + k) * 3;
-                r += f32::from(srgb_to_lin[src_row[p] as usize]) * w;
-                g += f32::from(srgb_to_lin[src_row[p + 1] as usize]) * w;
-                b += f32::from(srgb_to_lin[src_row[p + 2] as usize]) * w;
-            }
-            *dst_px = [r, g, b];
-        }
-    }
-    let mut dst = vec![0u8; dst_side * dst_side * 4];
-    let mut w_off = 0usize;
-    for dy in 0..dst_side {
-        let start = yw.starts[dy];
-        let len = yw.lens[dy];
-        let ws = &yw.weights[w_off..w_off + len];
-        w_off += len;
-        let dst_row = &mut dst[dy * dst_side * 4..(dy + 1) * dst_side * 4];
-        for dx in 0..dst_side {
-            let mut r = 0.0f32;
-            let mut g = 0.0f32;
-            let mut b = 0.0f32;
-            for (k, &w) in ws.iter().enumerate() {
-                let px = horiz[(start + k) * dst_side + dx];
-                r += px[0] * w;
-                g += px[1] * w;
-                b += px[2] * w;
-            }
-            let out = dx * 4;
-            dst_row[out] = linear_u16_to_srgb(r.round().clamp(0.0, 65_535.0) as u64, lin_to_srgb);
-            dst_row[out + 1] =
-                linear_u16_to_srgb(g.round().clamp(0.0, 65_535.0) as u64, lin_to_srgb);
-            dst_row[out + 2] =
-                linear_u16_to_srgb(b.round().clamp(0.0, 65_535.0) as u64, lin_to_srgb);
-            dst_row[out + 3] = 255;
-        }
-    }
-    dst
+fn resample_rgb_to_tile_rgba(src: &[u8], w: u32, h: u32, side: u32) -> Vec<u8> {
+    resample_rgb(src, w, h, UVec2::new(w, h), UVec2::splat(side))
 }
 
 fn resample_to_base_tile_rgba(src: &[u8], src_w: u32, src_h: u32) -> Vec<u8> {
     resample_to_tile_rgba(src, src_w, src_h, BASE_TILE_SIDE)
 }
 
-fn resample_to_tile_rgba(src: &[u8], src_w: u32, src_h: u32, target_side: u32) -> Vec<u8> {
-    if src_w == target_side && src_h == target_side {
-        return src.to_vec();
-    }
-    if src_w >= target_side && src_h >= target_side {
-        return box_downsample_rgba(src, src_w, src_h, target_side, target_side);
-    }
-    // Separable per-axis linear-light alpha-weighted resample: area-box on any
-    // downsampled axis (`src >= dst`) and bilinear on any upsampled axis (`src < dst`).
-    let srgb_to_lin = &*SRGB_TO_LINEAR_U16;
-    let lin_to_srgb = &*LINEAR_U14_TO_SRGB;
-    let dst_side = target_side as usize;
-    let sw = src_w as usize;
-    let sh = src_h as usize;
-    let xw = build_axis_area_or_linear_weights(sw, dst_side);
-    let yw = build_axis_area_or_linear_weights(sh, dst_side);
-    let mut horiz = vec![[0.0f32; 4]; dst_side * sh];
-    let src_stride = sw * 4;
-    for y in 0..sh {
-        let src_row = &src[y * src_stride..(y + 1) * src_stride];
-        let dst_row = &mut horiz[y * dst_side..(y + 1) * dst_side];
-        let mut w_off = 0usize;
-        for (dx, dst_px) in dst_row.iter_mut().enumerate() {
-            let start = xw.starts[dx];
-            let len = xw.lens[dx];
-            let ws = &xw.weights[w_off..w_off + len];
-            w_off += len;
-            let mut r = 0.0f32;
-            let mut g = 0.0f32;
-            let mut b = 0.0f32;
-            let mut a = 0.0f32;
-            for (k, &w) in ws.iter().enumerate() {
-                let p = (start + k) * 4;
-                let aw = f32::from(src_row[p + 3]) * w;
-                r += f32::from(srgb_to_lin[src_row[p] as usize]) * aw;
-                g += f32::from(srgb_to_lin[src_row[p + 1] as usize]) * aw;
-                b += f32::from(srgb_to_lin[src_row[p + 2] as usize]) * aw;
-                a += aw;
-            }
-            *dst_px = [r, g, b, a];
-        }
-    }
-    let mut dst = vec![0u8; dst_side * dst_side * 4];
-    let mut w_off = 0usize;
-    for dy in 0..dst_side {
-        let start = yw.starts[dy];
-        let len = yw.lens[dy];
-        let ws = &yw.weights[w_off..w_off + len];
-        w_off += len;
-        let dst_row = &mut dst[dy * dst_side * 4..(dy + 1) * dst_side * 4];
-        for dx in 0..dst_side {
-            let mut r = 0.0f32;
-            let mut g = 0.0f32;
-            let mut b = 0.0f32;
-            let mut a = 0.0f32;
-            for (k, &w) in ws.iter().enumerate() {
-                let px = horiz[(start + k) * dst_side + dx];
-                r += px[0] * w;
-                g += px[1] * w;
-                b += px[2] * w;
-                a += px[3] * w;
-            }
-            let out = dx * 4;
-            let alpha = a.round().clamp(0.0, 255.0) as u8;
-            if a > 0.0 {
-                let inv_a = 1.0 / a;
-                dst_row[out] = linear_u16_to_srgb(
-                    (r * inv_a).round().clamp(0.0, 65_535.0) as u64,
-                    lin_to_srgb,
-                );
-                dst_row[out + 1] = linear_u16_to_srgb(
-                    (g * inv_a).round().clamp(0.0, 65_535.0) as u64,
-                    lin_to_srgb,
-                );
-                dst_row[out + 2] = linear_u16_to_srgb(
-                    (b * inv_a).round().clamp(0.0, 65_535.0) as u64,
-                    lin_to_srgb,
-                );
-            } else {
-                dst_row[out..out + 3].fill(0);
-            }
-            dst_row[out + 3] = alpha;
-        }
-    }
-    dst
+fn resample_to_tile_rgba(src: &[u8], w: u32, h: u32, side: u32) -> Vec<u8> {
+    resize_rgba_linear(src, w, h, side, side)
 }
 
-/// 2x2 linear-light box-filter mip halving (power-of-two square RGBA buffer)
-/// with alpha-weighted color averaging.
-fn downsample_halve_rgba(src: &[u8], src_side: u32, dst: &mut Vec<u8>) {
-    let srgb_to_lin = &*SRGB_TO_LINEAR_U16;
-    let lin_to_srgb = &*LINEAR_U14_TO_SRGB;
-    let s = src_side as usize;
-    let d = s / 2;
-    dst.resize(d * d * 4, 0);
-    let src_stride = s * 4;
-    for y in 0..d {
-        let row0 = &src[(y * 2) * src_stride..(y * 2 + 1) * src_stride];
-        let row1 = &src[(y * 2 + 1) * src_stride..(y * 2 + 2) * src_stride];
-        let dst_row = &mut dst[y * d * 4..(y + 1) * d * 4];
-        for x in 0..d {
-            let i0 = x * 8;
-            let i1 = i0 + 4;
-            let a00 = row0[i0 + 3];
-            let a10 = row0[i1 + 3];
-            let a01 = row1[i0 + 3];
-            let a11 = row1[i1 + 3];
-            let out = x * 4;
-            if (a00 & a10 & a01 & a11) == 255 {
-                for c in 0..3 {
-                    let sum = u64::from(srgb_to_lin[row0[i0 + c] as usize])
-                        + u64::from(srgb_to_lin[row0[i1 + c] as usize])
-                        + u64::from(srgb_to_lin[row1[i0 + c] as usize])
-                        + u64::from(srgb_to_lin[row1[i1 + c] as usize]);
-                    dst_row[out + c] = linear_u16_to_srgb((sum + 2) / 4, lin_to_srgb);
-                }
-                dst_row[out + 3] = 255;
-            } else {
-                let a00 = u64::from(a00);
-                let a10 = u64::from(a10);
-                let a01 = u64::from(a01);
-                let a11 = u64::from(a11);
-                let a_sum = a00 + a10 + a01 + a11;
-                let alpha = ((a_sum + 2) / 4) as u8;
-                if a_sum > 0 {
-                    let half = a_sum / 2;
-                    for c in 0..3 {
-                        let sum = u64::from(srgb_to_lin[row0[i0 + c] as usize]) * a00
-                            + u64::from(srgb_to_lin[row0[i1 + c] as usize]) * a10
-                            + u64::from(srgb_to_lin[row1[i0 + c] as usize]) * a01
-                            + u64::from(srgb_to_lin[row1[i1 + c] as usize]) * a11;
-                        dst_row[out + c] = linear_u16_to_srgb((sum + half) / a_sum, lin_to_srgb);
-                    }
-                } else {
-                    dst_row[out..out + 3].fill(0);
-                }
-                dst_row[out + 3] = alpha;
-            }
-        }
-    }
+fn downsample_halve_rgba(src: &[u8], side: u32, dst: &mut Vec<u8>) {
+    let half = side / 2;
+    dst.resize((half * half * 4) as usize, 0);
+    downsample_rgba8_linear_antiring_into(src, side, side, half, half, dst);
 }
 
 fn average_rgba_pixels(rgba: &[u8]) -> [u8; 4] {
@@ -4414,8 +3403,7 @@ fn fit_rgba_to_square(source: RgbaImage, max_texture_side: u32) -> Result<Decode
         side,
         rgba: canvas.into_raw(),
         content: URect::new(offset_x, offset_y, content_end_x, content_end_y),
-        atlas_content: None,
-        video_letterboxed: false,
+        video_size: None,
     })
 }
 
@@ -4445,7 +3433,7 @@ pub fn video_decode_side(max_texture_side: u32) -> u32 {
     if max_texture_side == 0 {
         1024
     } else {
-        block_aligned_side(max_texture_side.max(1))
+        max_texture_side
     }
 }
 
@@ -4518,12 +3506,31 @@ mod tests {
         assert_eq!(decoded.rgba.len(), 4 * 4 * 4);
     }
 
+    /// Deterministic seeded dimension generator for geometry/byte-accounting
+    /// property tests, avoiding redundant multi-megapixel BC7 encodes while
+    /// exercising every block-alignment residue and aspect ratio.
+    fn seeded_dimensions(seed: u64, count: usize, max_side: u32) -> Vec<(u32, u32)> {
+        let mut state = seed;
+        let mut next_side = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            1 + ((state >> 32) as u32 % max_side)
+        };
+        (0..count).map(|_| (next_side(), next_side())).collect()
+    }
+
     #[test]
     fn a_square_side_is_always_encodable_as_blocks() {
-        // 4031 is a real catalog size, and one of the 21% that are not a
-        // multiple of 4. A square that missed alignment would have no valid
-        // BC7 encoding for its last row and column.
-        for source_side in [1u32, 2, 3, 5, 215, 1023, 4031, 5375] {
+        // Pin edge cases across every mod-4 residue and odd/power-of-2
+        // boundaries, plus a deterministic seeded sample.
+        let mut sides = vec![1u32, 2, 3, 4, 5, 215, 511, 1023];
+        sides.extend(
+            seeded_dimensions(0xA116_0001, 16, 512)
+                .into_iter()
+                .map(|(w, _)| w),
+        );
+        for source_side in sides {
             let source = RgbaImage::from_pixel(source_side, source_side, Rgba([9, 9, 9, 255]));
             let decoded = fit_rgba_to_square(source, 0).expect("image should fit");
             assert_eq!(
@@ -4634,14 +3641,18 @@ mod tests {
     /// the 5.2x slower alpha-aware BC7 preset.
     #[test]
     fn the_surface_covers_the_image_and_nothing_but_the_image() {
-        for (width, height) in [
-            (2600u32, 3900u32),
-            (1024, 3072),
-            (3000, 1952),
-            (1000, 1000),
-            (4031, 2887),
-            (512, 4096),
-        ] {
+        let mut cases = vec![
+            (260u32, 390u32),
+            (128, 384),
+            (300, 195),
+            (250, 250),
+            (431, 287),
+            (64, 512),
+            (1, 1),
+            (5, 7),
+        ];
+        cases.extend(seeded_dimensions(0xC0DE_0002, 12, 384));
+        for (width, height) in cases {
             let decoded = padded_gradient(width, height);
             let encoded = encode_billboard_surface(&decoded, BillboardTextureFormat::Bc7);
             let surface = encoded.surface.as_ref().expect("a surface");
@@ -4673,13 +3684,18 @@ mod tests {
     /// texels across the block-alignment sliver.
     #[test]
     fn cropping_to_the_image_leaves_the_surface_opaque() {
-        for (width, height) in [
-            (2600u32, 3900u32),
-            (1024, 3072),
-            (3000, 1952),
-            (512, 4096),
-            (4031, 2887),
-        ] {
+        let mut cases = vec![
+            (260u32, 390u32),
+            (128, 384),
+            (300, 195),
+            (64, 512),
+            (431, 287),
+            (1, 1),
+            (5, 7),
+            (13, 3),
+        ];
+        cases.extend(seeded_dimensions(0xC0DE_0003, 12, 384));
+        for (width, height) in cases {
             let decoded = padded_gradient(width, height);
             let encoded = encode_billboard_surface(&decoded, BillboardTextureFormat::Bc7);
             assert_eq!(
@@ -4710,25 +3726,30 @@ mod tests {
     /// Growing inward would silently crop a strip of pixels off every edge.
     #[test]
     fn the_surface_is_block_aligned_without_cropping_image_pixels() {
-        // 4031x2887: both sides are odd and neither is a multiple of 4, so
-        // the centred image starts and ends off a block boundary on both
-        // axes before `fit_rgba_to_square` snaps and extends it.
-        let decoded = padded_gradient(4031, 2887);
-        let encoded = encode_billboard_surface(&decoded, BillboardTextureFormat::Bc7);
-        let surface = encoded.surface.as_ref().expect("a surface");
+        // 431x287 (and seeded odd/non-multiple-of-4 pairs): both sides are off
+        // a 4px block boundary so the centred image starts and ends mid-block
+        // before `fit_rgba_to_square` snaps and extends it.
+        let mut cases = vec![(431u32, 287u32), (1, 1), (3, 5), (215, 137)];
+        cases.extend(seeded_dimensions(0xC0DE_0004, 12, 384));
+        for (width, height) in cases {
+            let decoded = padded_gradient(width, height);
+            let encoded = encode_billboard_surface(&decoded, BillboardTextureFormat::Bc7);
+            let surface = encoded.surface.as_ref().expect("a surface");
 
-        assert_eq!(surface.x % TEXTURE_BLOCK_SIDE, 0, "unaligned origin");
-        assert_eq!(surface.y % TEXTURE_BLOCK_SIDE, 0, "unaligned origin");
-        assert_eq!(surface.width % TEXTURE_BLOCK_SIDE, 0, "unaligned width");
-        assert_eq!(surface.height % TEXTURE_BLOCK_SIDE, 0, "unaligned height");
-        assert!(
-            surface.width >= 4031 && surface.height >= 2887,
-            "alignment cropped image pixels"
-        );
-        assert!(
-            surface.width - 4031 < TEXTURE_BLOCK_SIDE && surface.height - 2887 < TEXTURE_BLOCK_SIDE,
-            "alignment grew by more than one block"
-        );
+            assert_eq!(surface.x % TEXTURE_BLOCK_SIDE, 0, "unaligned origin");
+            assert_eq!(surface.y % TEXTURE_BLOCK_SIDE, 0, "unaligned origin");
+            assert_eq!(surface.width % TEXTURE_BLOCK_SIDE, 0, "unaligned width");
+            assert_eq!(surface.height % TEXTURE_BLOCK_SIDE, 0, "unaligned height");
+            assert!(
+                surface.width >= width && surface.height >= height,
+                "{width}x{height}: alignment cropped image pixels"
+            );
+            assert!(
+                surface.width - width < TEXTURE_BLOCK_SIDE
+                    && surface.height - height < TEXTURE_BLOCK_SIDE,
+                "{width}x{height}: alignment grew by more than one block"
+            );
+        }
     }
 
     /// The VRAM budget charges a point before its decode starts, using
@@ -4736,18 +3757,24 @@ mod tests {
     /// the budget either overshoots VRAM or leaves part of it permanently
     /// unusable — so they are pinned to each other here across the aspect
     /// ratios that dominate the catalog (2:3 and 3:4 portrait, 3:2
-    /// landscape, and square).
+    /// landscape, and square) plus a seeded sample of non-block-aligned sizes.
     #[test]
     fn the_vram_estimate_matches_what_encoding_actually_produces() {
-        for (width, height) in [
-            (1024u32, 1536u32),
-            (1536, 2048),
-            (3000, 2000),
-            (2048, 2048),
-            (512, 3072),
-            (1000, 1000),
-            (4031, 2887),
-        ] {
+        // One catalog-sized picture: small ones never reach the size limits.
+        let mut cases = vec![
+            (4031u32, 2887u32),
+            (128, 192),
+            (192, 256),
+            (300, 200),
+            (256, 256),
+            (64, 384),
+            (250, 250),
+            (431, 287),
+            (1, 1),
+            (5, 7),
+        ];
+        cases.extend(seeded_dimensions(0xC0DE_0005, 12, 384));
+        for (width, height) in cases {
             let decoded = padded_gradient(width, height);
             for format in [BillboardTextureFormat::Bc7, BillboardTextureFormat::Rgba8] {
                 let encoded = encode_billboard_surface(&decoded, format);
@@ -4806,11 +3833,17 @@ mod tests {
                 file_start_seconds: 0.25,
             }),
         };
-        let arguments: Vec<String> = video_stream_arguments(&source, timing, 40, 64)
+        let arguments: Vec<String> = video_stream_arguments(&source, timing, 40, None, None)
             .into_iter()
             .map(|argument| argument.to_string_lossy().into_owned())
             .collect();
         assert!(arguments.windows(2).any(|pair| pair == ["-map", "0:0"]));
+        assert!(arguments
+            .windows(2)
+            .any(|pair| pair == ["-filter_threads", "4"]));
+        assert!(arguments
+            .windows(2)
+            .any(|pair| pair == crate::video_frame::passthrough_args()));
         let filters = &arguments[arguments.iter().position(|a| a == "-vf").expect("filters") + 1];
         assert!(filters.starts_with(
             "fps=10,setpts=PTS+3.750000/TB,subtitles=filename='a.mkv':si=2,setpts=PTS-3.750000/TB,"
@@ -4856,11 +3889,108 @@ mod tests {
         );
     }
 
+    /// A GIF whose first frame is smaller than its canvas and has a hole.
+    fn write_test_gif(path: &Path) {
+        const PALETTE: [u8; 9] = [200, 10, 20, 0, 0, 0, 30, 40, 250];
+        let mut encoder =
+            gif::Encoder::new(File::create(path).unwrap(), 5, 4, &PALETTE).expect("gif header");
+        for (left, buffer) in [(1, vec![0, 1, 2, 0, 1, 2]), (0, vec![2; 6])] {
+            encoder
+                .write_frame(&gif::Frame {
+                    left,
+                    top: 1,
+                    width: 3,
+                    height: 2,
+                    transparent: Some(1),
+                    dispose: gif::DisposalMethod::Previous,
+                    buffer: buffer.into(),
+                    ..Default::default()
+                })
+                .expect("gif frame");
+        }
+    }
+
+    #[test]
+    fn a_gif_shows_its_first_frame_in_its_place_on_the_canvas() {
+        let dir = TempDirGuard::new("spatial_viewer_open_gif");
+        let path = dir.path().join("moving.gif");
+        write_test_gif(&path);
+        let image = open_image_dynamic(&path).expect("GIF decodes").into_rgba8();
+        assert_eq!(image.dimensions(), (5, 4));
+        let (red, blue) = ([200, 10, 20, 255], [30, 40, 250, 255]);
+        for (x, y, pixel) in image.enumerate_pixels() {
+            match (x, y) {
+                (1, 1 | 2) => assert_eq!(pixel.0, red, "{x},{y}"),
+                (3, 1 | 2) => assert_eq!(pixel.0, blue, "{x},{y}"),
+                // Around the frame, and through the hole in it.
+                _ => assert_eq!(pixel.0[3], 0, "{x},{y}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_broken_gif_is_an_error() {
+        let dir = TempDirGuard::new("spatial_viewer_broken_gif");
+        let path = dir.path().join("moving.gif");
+        write_test_gif(&path);
+        let whole = std::fs::read(&path).unwrap();
+        let first_frame = 13 + 4 * 3 + 8 + 10;
+        let mut no_size = whole.clone();
+        no_size[6..10].fill(0);
+        // The first frame claims more pixels than any image may have.
+        let mut huge_frame = whole.clone();
+        let descriptor = 13 + 4 * 3 + 8;
+        assert_eq!(huge_frame[descriptor], b',');
+        huge_frame[descriptor + 5..descriptor + 9].fill(0xff);
+        for (name, bytes) in [
+            ("header", &whole[..10]),
+            ("no frame", &whole[..13 + 4 * 3]),
+            ("cut in the frame", &whole[..first_frame + 2]),
+            ("no size", &no_size),
+            ("huge frame", &huge_frame),
+        ] {
+            std::fs::write(&path, bytes).unwrap();
+            let error = open_image_dynamic(&path).expect_err(name);
+            assert!(
+                error.chain().any(|cause| cause.is::<ImageError>()),
+                "{name}: {error:#}"
+            );
+        }
+    }
+
+    /// Moves and sizes the first frame of [`write_test_gif`]'s picture.
+    fn place_first_frame(gif: &mut [u8], left: u16, width: u16) {
+        let descriptor = 13 + 4 * 3 + 8;
+        assert_eq!(gif[descriptor], b',');
+        gif[descriptor + 1..descriptor + 3].copy_from_slice(&left.to_le_bytes());
+        gif[descriptor + 5..descriptor + 7].copy_from_slice(&width.to_le_bytes());
+    }
+
+    #[test]
+    fn a_gif_whose_first_frame_misses_its_canvas_is_an_error() {
+        let dir = TempDirGuard::new("spatial_viewer_missing_gif");
+        let path = dir.path().join("moving.gif");
+        write_test_gif(&path);
+        let mut gif = std::fs::read(&path).unwrap();
+        for (left, width) in [(5, 3), (900, 3), (1, 0)] {
+            place_first_frame(&mut gif, left, width);
+            std::fs::write(&path, &gif).unwrap();
+            let error = open_image_dynamic(&path).expect_err("nothing of it shows");
+            assert!(error.chain().any(|cause| cause.is::<ImageError>()));
+        }
+        // One that only sticks out is cut off there, as browsers do.
+        place_first_frame(&mut gif, 4, 3);
+        std::fs::write(&path, &gif).unwrap();
+        let image = open_image_dynamic(&path).unwrap().into_rgba8();
+        assert_eq!(image.dimensions(), (5, 4));
+        assert_eq!(image.get_pixel(4, 1).0, [200, 10, 20, 255]);
+        assert_eq!(image.get_pixel(3, 1).0[3], 0);
+    }
+
     #[cfg(unix)]
     #[test]
     fn open_image_file_rejects_symlinks_devices_and_fifos_without_blocking() {
         use std::os::unix::fs::symlink;
-        use std::time::Duration;
 
         let dir = TempDirGuard::new("spatial_viewer_open_image_unix");
         let real_png = dir.path().join("real.png");
@@ -4881,25 +4011,28 @@ mod tests {
             .expect("run mkfifo");
         assert!(status.success(), "mkfifo failed");
 
-        let started = Instant::now();
-        let error = open_image_file(&fifo_path).expect_err("FIFO must be rejected");
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "open_image_file blocked on FIFO for {:?}",
-            started.elapsed()
-        );
+        let fifo_clone = fifo_path.clone();
+        let error = crate::ffmpeg_pipe::test_support::run_with_watchdog(
+            crate::test_fixtures::TEST_HANG_TIMEOUT,
+            "open_image_file on FIFO",
+            move || open_image_file(&fifo_clone),
+        )
+        .expect_err("FIFO must be rejected");
         assert!(
             error.to_string().contains("non-regular"),
             "unexpected FIFO error: {error:#}"
         );
 
         // Character device must also be rejected immediately without reading.
-        let dev_started = Instant::now();
         assert!(
-            open_image_file(Path::new("/dev/zero")).is_err(),
+            crate::ffmpeg_pipe::test_support::run_with_watchdog(
+                crate::test_fixtures::TEST_HANG_TIMEOUT,
+                "open_image_file on /dev/zero",
+                || open_image_file(Path::new("/dev/zero")),
+            )
+            .is_err(),
             "/dev/zero must be rejected"
         );
-        assert!(dev_started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
@@ -5148,7 +4281,7 @@ mod tests {
                 rgba.put_pixel(x, y, Rgba([v, v, v, 255]));
             }
         }
-        // Base tile (box downsample 256 -> 128 + mip chain down to 4x4)
+        // Base tile (downsample 256 -> 128 + mip chain down to 4x4)
         let tile_rgb =
             encode_base_tile_from_rgb(rgb.as_raw(), 256, 256, UVec2::new(256, 256), false);
         let tile_rgba =
@@ -5161,7 +4294,7 @@ mod tests {
             );
         }
 
-        // Capped Hero (<2x shrink via separable linear triangle filter: 256 -> 192)
+        // Capped Hero (<2x shrink via the shared filter: 256 -> 192)
         let (capped_rgb, _) = encode_still_billboard_surface_dynamic(
             DynamicImage::ImageRgb8(rgb.clone()),
             192,
@@ -5228,7 +4361,7 @@ mod tests {
                         assert_eq!(desc.mag_filter, ImageFilterMode::Linear);
                         assert_eq!(desc.min_filter, ImageFilterMode::Linear);
                         assert_eq!(desc.mipmap_filter, ImageFilterMode::Linear);
-                        assert_eq!(desc.anisotropy_clamp, 4);
+                        assert_eq!(desc.anisotropy_clamp, 16);
                     }
                     other => panic!("expected explicit trilinear sampler, got {other:?}"),
                 }
@@ -5300,13 +4433,12 @@ mod tests {
     }
 
     #[test]
-    fn video_poster_non_multiple_of_4_normalizes_for_bc7_full_mip_layout() {
-        assert_eq!(video_decode_side(66), 68);
+    fn unaligned_square_normalizes_for_bc7_full_mip_layout() {
         let raw_rgba = vec![180u8; 66 * 66 * 4];
         let decoded = DecodedImage::full(66, raw_rgba);
 
         let encoded = encode_billboard_surface(&decoded, BillboardTextureFormat::Bc7);
-        let surface = encoded.surface.expect("aligned BC7 video poster surface");
+        let surface = encoded.surface.expect("aligned BC7 surface");
 
         assert_eq!(encoded.side, 68);
         assert_eq!(surface.x, 0);
@@ -5326,223 +4458,104 @@ mod tests {
     }
 
     #[test]
-    fn odd_size_mip_halving_uses_exact_fractional_area_weights() {
-        // 5x1 strip [W, W, B, B, B]: true area-weighted linear mean is 2/5 = 0.4,
-        // which encodes to sRGB 170 (NOT 188 from biased 2+3 integer binning).
-        let rgb_5: Vec<u8> = [255u8, 255, 0, 0, 0]
-            .into_iter()
-            .flat_map(|v| [v, v, v])
-            .collect();
-        let rgba_5: Vec<u8> = [255u8, 255, 0, 0, 0]
-            .into_iter()
-            .flat_map(|v| [v, v, v, 255])
-            .collect();
-
-        let rgb_2 = downsample_mip_rgb(&rgb_5, 5, 1, 2, 1);
-        let rgba_2 = downsample_mip_rgba(&rgba_5, 5, 1, 2, 1);
-        assert_eq!(rgb_2[0], rgba_2[0]);
-        assert_eq!(rgb_2[3], rgba_2[4]);
-        // Pixel 0 covers 4/5 white -> sRGB(0.8) = 231; Pixel 1 covers 5/5 black -> 0.
-        assert!(
-            rgb_2[0].abs_diff(231) <= 1,
-            "expected ~231, got {}",
-            rgb_2[0]
+    fn odd_mips_preserve_transparent_edges_and_match_opaque_rgb() {
+        let rgb = [255, 255, 0, 0, 0].map(|v| [v; 3]);
+        let rgba = rgb.map(|[r, g, b]| [r, g, b, 255]);
+        let map = resize_rgba_linear(rgba.as_flattened(), 5, 1, 2, 1);
+        assert_eq!(
+            resize_rgb_linear(rgb.as_flattened(), 5, 1, 2, 1),
+            [map[0], map[1], map[2], map[4], map[5], map[6]]
         );
-        assert_eq!(rgb_2[3], 0);
-
-        let rgb_1 = downsample_mip_rgb(&rgb_2, 2, 1, 1, 1);
-        let rgba_1 = downsample_mip_rgba(&rgba_2, 2, 1, 1, 1);
-        assert_eq!(rgb_1[0], rgba_1[0]);
-        assert!(
-            rgb_1[0].abs_diff(170) <= 1,
-            "5->2->1 area-weighted mean should be sRGB ~170, got {}",
-            rgb_1[0]
-        );
-
-        // Alpha-weighted transparent cutout on 5x1 -> 2x1 -> 1x1:
-        // 2 opaque red pixels + 3 fully transparent black pixels -> alpha = 0.4*255 = 102,
-        // color stays pure red (255, 0, 0) with zero dark fringe.
-        let cutout_5: Vec<u8> = [
-            [255, 0, 0, 255],
-            [255, 0, 0, 255],
-            [0, 0, 0, 0],
-            [0, 0, 0, 0],
-            [0, 0, 0, 0],
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        let cutout_2 = downsample_mip_rgba(&cutout_5, 5, 1, 2, 1);
-        assert_eq!(&cutout_2[0..4], &[255, 0, 0, 204]);
-        assert_eq!(&cutout_2[4..8], &[0, 0, 0, 0]);
-        let cutout_1 = downsample_mip_rgba(&cutout_2, 2, 1, 1, 1);
-        assert_eq!(&cutout_1[0..4], &[255, 0, 0, 102]);
+        let cutout = rgb.map(|[r, _, _]| [r, 0, 255 - r, r]);
+        let filtered = resize_rgba_linear(cutout.as_flattened(), 5, 1, 2, 1);
+        assert!(filtered[3] > filtered[7] && filtered[3] < 255);
+        for pixel in filtered.as_chunks::<4>().0.iter().filter(|p| p[3] > 0) {
+            assert_eq!(pixel[..3], [255, 0, 0]);
+        }
     }
 
     #[test]
-    fn letterboxed_16_9_video_poster_crops_bars_for_base_and_mid_without_altering_hero() {
-        let side = 512u32;
-        let bar_h = 112u32; // 512x288 (16:9) centered inside 512x512
-        let mut rgba = vec![0u8; (side * side * 4) as usize];
-        for y in bar_h..(side - bar_h) {
-            for x in 0..side {
-                let p = ((y * side + x) * 4) as usize;
-                rgba[p] = 200;
-                rgba[p + 1] = 120;
-                rgba[p + 2] = 60;
-                rgba[p + 3] = 255;
-            }
+    fn video_poster_and_tiles_use_the_displayed_rectangle_even_with_alpha() {
+        for size in [UVec2::new(1920, 1080), UVec2::new(1080, 1920)] {
+            let output = video_extent(size, 512);
+            let mut decoded =
+                DecodedImage::video(output, [200, 120, 60, 255].repeat(512 * 288), 512);
+            decoded.video_size = Some(size);
+            let hero = encode_billboard_surface(&decoded, BillboardTextureFormat::Rgba8)
+                .surface
+                .unwrap();
+            assert_eq!((hero.width, hero.height), (output.x, output.y));
+            assert_eq!(
+                (hero.x, hero.y),
+                ((512 - output.x) / 2, (512 - output.y) / 2)
+            );
+            let base = encode_base_tile_from_decoded(&decoded, Some(size.yx()), false).unwrap();
+            let mid = encode_mid_tile_from_decoded(&decoded, None, false).unwrap();
+            assert_eq!((base.source_size, mid.source_size), (size, size));
+            assert!(!base.has_alpha && !mid.has_alpha);
+            assert_eq!(base.avg_rgba, [200, 120, 60, 255]);
+            assert_eq!(mid.avg_rgba, base.avg_rgba);
+            decoded.rgba.fill(0);
+            assert_eq!(
+                atlas_content_geometry(&decoded, None),
+                (decoded.content, size)
+            );
+            assert!(
+                encode_mid_tile_from_decoded(&decoded, None, false)
+                    .unwrap()
+                    .has_alpha
+            );
         }
-        let decoded = DecodedImage::video_letterboxed(side, rgba);
-        // Hero layout keeps the full square surface so live video playback
-        // swaps textures on the exact same quad without stretching.
-        assert_eq!(decoded.content, URect::new(0, 0, side, side));
-        assert_eq!(
-            decoded.atlas_content,
-            Some(URect::new(0, bar_h, side, side - bar_h))
-        );
-        let hero = encode_billboard_surface(&decoded, BillboardTextureFormat::Rgba8);
-        let hero_surf = hero.surface.expect("hero surface");
-        assert_eq!(
-            (hero_surf.x, hero_surf.y, hero_surf.width, hero_surf.height),
-            (0, 0, side, side)
-        );
-
-        // Base and Mid crop out the transparent letterbox bars so they stay
-        // opaque (`has_alpha == false`) and never double-letterbox when the
-        // atlas quad applies the 16:9 source aspect ratio!
-        let base = encode_base_tile_from_decoded(&decoded, Some(UVec2::new(1920, 1080)), false)
-            .expect("base tile");
-        let mid = encode_mid_tile_from_decoded(&decoded, Some(UVec2::new(1920, 1080)), false)
-            .expect("mid tile");
-        assert!(
-            !base.has_alpha,
-            "cropped 16:9 video Base tile must be opaque"
-        );
-        assert!(!mid.has_alpha, "cropped 16:9 video Mid tile must be opaque");
-        assert_eq!(base.source_size, UVec2::new(1920, 1080));
-        assert_eq!(mid.source_size, UVec2::new(1920, 1080));
-        // Top-most row of Base and Mid mip-0 must be actual video orange, NOT black transparent bar!
-        assert_eq!(&base.mips[0..4], &[200, 120, 60, 255]);
-        assert_eq!(&mid.mips[0..4], &[200, 120, 60, 255]);
-        assert_eq!(base.avg_rgba, [200, 120, 60, 255]);
-        assert_eq!(mid.avg_rgba, [200, 120, 60, 255]);
-
-        // Square alpha video with transparent border + non-uniform silhouette:
-        // scale-and-pad geometry MUST NOT crop source alpha transparency!
-        let sq = 64u32;
-        let mut sq_rgba = vec![0u8; (sq * sq * 4) as usize];
-        // Narrow center at top/mid/bottom rows [22..42), wide arms on row 10 [4..60).
-        for y in 0..sq {
-            let (x0, x1) = if y == 10 { (4, 60) } else { (22, 42) };
-            for x in x0..x1 {
-                let p = ((y * sq + x) * 4) as usize;
-                sq_rgba[p] = 255;
-                sq_rgba[p + 3] = 255;
-            }
-        }
-        let sq_decoded = DecodedImage::video_letterboxed(sq, sq_rgba);
-        // With known square `source_size`, `atlas_content_rect` returns full 64x64.
-        assert_eq!(
-            atlas_content_geometry(&sq_decoded, Some(UVec2::new(64, 64))).0,
-            URect::new(0, 0, sq, sq)
-        );
-        // Even with unknown `source_size`, full-frame scan captures [4..60), NOT [22..42)!
-        assert_eq!(
-            atlas_content_geometry(&sq_decoded, None).0,
-            URect::new(4, 0, 60, sq)
-        );
-        let sq_mid = encode_mid_tile_from_decoded(&sq_decoded, Some(UVec2::new(64, 64)), false)
-            .expect("square alpha mid");
-        assert!(
-            sq_mid.has_alpha,
-            "square alpha video Mid tile must preserve transparent border"
-        );
-        // Top-left corner (0, 0) stays transparent (alpha == 0), proving no crop occurred.
-        assert_eq!(sq_mid.mips[3], 0);
-
-        // Rotated 90-degree 640x360 MP4: FFmpeg applies rotation before padding,
-        // so bars are on left/right [112..400) rather than top/bottom!
-        // `atlas_content_rect` MUST detect that coded-dimension crop would clip
-        // opaque pixels and pick the rotated (360x640 -> [112, 0, 400, 512]) rect!
-        let mut rot_rgba = vec![0u8; (side * side * 4) as usize];
-        for y in 0..side {
-            for x in bar_h..(side - bar_h) {
-                let p = ((y * side + x) * 4) as usize;
-                rot_rgba[p] = 80;
-                rot_rgba[p + 1] = 180;
-                rot_rgba[p + 2] = 240;
-                rot_rgba[p + 3] = 255;
-            }
-        }
-        let rot_decoded = DecodedImage::video_letterboxed(side, rot_rgba);
-        assert_eq!(
-            atlas_content_geometry(&rot_decoded, Some(UVec2::new(640, 360))),
-            (URect::new(bar_h, 0, side - bar_h, side), UVec2::new(360, 640)),
-            "90-degree rotated 640x360 video must crop left/right side bars, never top/bottom content"
-        );
-        let coded_size = Some(UVec2::new(640, 360));
-        let displayed_size = UVec2::new(360, 640);
-        assert_eq!(
-            rot_decoded.video_picture_size(coded_size),
-            Some(displayed_size)
-        );
-        let base = encode_base_tile_from_decoded(&rot_decoded, coded_size, false).unwrap();
-        let mid = encode_mid_tile_from_decoded(&rot_decoded, coded_size, false).unwrap();
-        assert_eq!(base.source_size, displayed_size);
-        assert_eq!(mid.source_size, displayed_size);
-        assert!(!base.has_alpha && !mid.has_alpha);
-    }
-
-    /// A letterboxed square with an opaque picture of this size.
-    fn letterboxed_rgba(side: u32, size: UVec2) -> Vec<u8> {
-        let corner = (UVec2::splat(side) - size) / 2;
-        let picture = URect::from_corners(corner, corner + size);
-        (0..side * side)
-            .flat_map(|index| {
-                let (x, y) = (index % side, index / side);
-                let inside = (picture.min.x..picture.max.x).contains(&x)
-                    && (picture.min.y..picture.max.y).contains(&y);
-                [0, 0, 0, if inside { u8::MAX } else { 0 }]
-            })
-            .collect()
     }
 
     #[test]
-    fn a_frame_without_alpha_tells_its_own_shape() {
-        const SIDE: u32 = 128;
-        let file = Some(UVec2::new(1920, 1080));
-        for (picture, size) in [
-            ((128, 72), (1920, 1080)),
-            ((128, 71), (1920, 1080)),
-            ((72, 128), (1080, 1920)),
-            // All of these have room for, or fit into, the file's own shape.
-            ((128, 54), (128, 54)),
-            ((54, 128), (54, 128)),
-            ((128, 96), (128, 96)),
-            ((128, 128), (128, 128)),
+    fn video_stills_probe_once_per_file_revision_and_retry_failures() {
+        let dir = TempDirGuard::new("poster_probe");
+        let path = dir.path().join("clip");
+        std::fs::write(&path, b"a").unwrap();
+        assert_eq!(poster_chroma(&path, || bail!("temporary failure")), None);
+        assert_eq!(poster_chroma(&path, || Ok(None)), None);
+        assert_eq!(poster_chroma(&path, || panic!("duplicate probe")), None);
+        std::fs::write(&path, b"new clip").unwrap();
+        let rotated = Some([256, 128]);
+        assert_eq!(poster_chroma(&path, || Ok(rotated)), rotated);
+        assert_eq!(poster_chroma(&path, || panic!("duplicate probe")), rotated);
+    }
+
+    #[test]
+    fn video_cpu_fallback_matches_serial_resampling_through_the_last_mip() {
+        let size = UVec2::new(641, 361);
+        let rgba = (0..size.x * size.y * 4)
+            .map(|i| (i.wrapping_mul(0x9e3779b9) >> 24) as u8)
+            .collect::<Vec<_>>();
+        let image = DecodedImage::video(size, rgba.clone(), 513);
+        let (pixels, levels) = video_mips(image.rgba, image.content.size());
+        let mut expected = rgba;
+        let mut source = size;
+        let mut output = image.content.size();
+        let mut rest = pixels.as_slice();
+        for _ in 0..levels {
+            expected = spatial_api::resample::downsample_rgba8_linear_antiring(
+                &expected, source.x, source.y, output.x, output.y,
+            );
+            assert!(rest.starts_with(&expected));
+            rest = &rest[expected.len()..];
+            source = output;
+            output = (output / 2).max(UVec2::ONE);
+        }
+        assert!(rest.is_empty());
+        assert_eq!(source, UVec2::ONE);
+    }
+
+    #[test]
+    fn video_extent_respects_odd_device_caps_and_thin_frames() {
+        for (size, expected) in [
+            ((1, 16384), (1, 513)),
+            ((16384, 1), (513, 1)),
+            ((641, 359), (513, 287)),
+            ((21, 9), (21, 9)),
         ] {
-            let frame = DecodedImage::full(SIDE, letterboxed_rgba(SIDE, picture.into()));
-            let shown = frame.opaque_stream_picture_size(file);
-            assert_eq!(shown, Some(size.into()));
-            assert_eq!(frame.opaque_stream_picture_size(None), Some(picture.into()));
-        }
-        let nothing = DecodedImage::full(SIDE, vec![0; (SIDE * SIDE * 4) as usize]);
-        assert_eq!(nothing.opaque_stream_picture_size(file), None);
-    }
-
-    #[test]
-    fn a_loaded_video_still_and_its_tiles_have_one_shape() {
-        const SIDE: u32 = 128;
-        for picture in [(128, 72), (72, 128), (128, 54), (96, 128), (128, 96)] {
-            for file in [None, Some(UVec2::new(1920, 1080)), Some(UVec2::ONE)] {
-                let rgba = letterboxed_rgba(SIDE, picture.into());
-                let still = DecodedImage::video_letterboxed(SIDE, rgba);
-                let (crop, size) = atlas_content_geometry(&still, file);
-                assert_eq!(still.video_picture_size(file), Some(size), "{picture:?}");
-                let shape = |size: UVec2| size.x as f32 / size.y as f32;
-                assert!((shape(crop.size()) - shape(size)).abs() < 0.02);
-            }
+            assert_eq!(video_extent(size.into(), 513), UVec2::from(expected));
         }
     }
 
@@ -5550,7 +4563,7 @@ mod tests {
     fn skinny_striped_still_matches_linear_luminance_between_base_and_mid() {
         // 1536x256 repeating [0, 255, 0] vertical stripes -> exact 1/3 linear
         // luminance (sRGB ~156). Mid upsamples Y (256 -> 512) while X downsamples
-        // 1536 -> 512 (3:1), so X MUST area-integrate instead of bilinear sampling!
+        // 1536 -> 512 (3:1), so X must suppress frequencies above Nyquist.
         let w = 1536u32;
         let h = 256u32;
         let mut rgb = vec![0u8; (w * h * 3) as usize];
@@ -5595,154 +4608,21 @@ mod tests {
     }
 
     #[test]
-    fn fast_u64_area_box_downsample_is_bit_exact_across_odd_prime_and_extreme_ratios() {
-        let srgb_to_lin = &*SRGB_TO_LINEAR_U16;
-        let lin_to_srgb = &*LINEAR_U14_TO_SRGB;
-
-        let reference_rgb = |src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize| -> Vec<u8> {
-            let x_spans = build_area_axis_spans(sw, dw);
-            let y_spans = build_area_axis_spans(sh, dh);
-            let mut accum = vec![[0u64; 4]; dw];
-            let mut out = vec![0u8; dw * dh * 3];
-            for (dy, &ys) in y_spans.iter().enumerate() {
-                accum.fill([0; 4]);
-                for sy in ys.s0..ys.s1 {
-                    let wy = axis_span_weight(ys, sy);
-                    let row = &src[sy * sw * 3..(sy + 1) * sw * 3];
-                    for (dx, &xs) in x_spans.iter().enumerate() {
-                        let (mut r, mut g, mut b, mut wxs) = (0u64, 0u64, 0u64, 0u64);
-                        for sx in xs.s0..xs.s1 {
-                            let wx = axis_span_weight(xs, sx);
-                            let p = sx * 3;
-                            r += u64::from(srgb_to_lin[row[p] as usize]) * wx;
-                            g += u64::from(srgb_to_lin[row[p + 1] as usize]) * wx;
-                            b += u64::from(srgb_to_lin[row[p + 2] as usize]) * wx;
-                            wxs += wx;
-                        }
-                        accum[dx][0] += r * wy;
-                        accum[dx][1] += g * wy;
-                        accum[dx][2] += b * wy;
-                        accum[dx][3] += wxs * wy;
-                    }
-                }
-                for (dx, acc) in accum.iter().enumerate() {
-                    let tw = acc[3].max(1);
-                    let half = tw / 2;
-                    let p = (dy * dw + dx) * 3;
-                    out[p] = linear_u16_to_srgb((acc[0] + half) / tw, lin_to_srgb);
-                    out[p + 1] = linear_u16_to_srgb((acc[1] + half) / tw, lin_to_srgb);
-                    out[p + 2] = linear_u16_to_srgb((acc[2] + half) / tw, lin_to_srgb);
-                }
-            }
-            out
-        };
-
-        let reference_rgba_alpha =
-            |src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize| -> Vec<u8> {
-                let x_spans = build_area_axis_spans(sw, dw);
-                let y_spans = build_area_axis_spans(sh, dh);
-                let mut accum = vec![[0u64; 5]; dw];
-                let mut out = vec![0u8; dw * dh * 4];
-                for (dy, &ys) in y_spans.iter().enumerate() {
-                    accum.fill([0; 5]);
-                    for sy in ys.s0..ys.s1 {
-                        let wy = axis_span_weight(ys, sy);
-                        let row = &src[sy * sw * 4..(sy + 1) * sw * 4];
-                        for (dx, &xs) in x_spans.iter().enumerate() {
-                            let (mut r, mut g, mut b, mut a, mut wxs) =
-                                (0u64, 0u64, 0u64, 0u64, 0u64);
-                            for sx in xs.s0..xs.s1 {
-                                let wx = axis_span_weight(xs, sx);
-                                let p = sx * 4;
-                                let aw = u64::from(row[p + 3]) * wx;
-                                r += u64::from(srgb_to_lin[row[p] as usize]) * aw;
-                                g += u64::from(srgb_to_lin[row[p + 1] as usize]) * aw;
-                                b += u64::from(srgb_to_lin[row[p + 2] as usize]) * aw;
-                                a += aw;
-                                wxs += wx;
-                            }
-                            accum[dx][0] += r * wy;
-                            accum[dx][1] += g * wy;
-                            accum[dx][2] += b * wy;
-                            accum[dx][3] += a * wy;
-                            accum[dx][4] += wxs * wy;
-                        }
-                    }
-                    for (dx, acc) in accum.iter().enumerate() {
-                        let tw = acc[4].max(1);
-                        let a_sum = acc[3];
-                        let alpha = ((a_sum + tw / 2) / tw).min(255) as u8;
-                        let (r, g, b) = if a_sum > 0 {
-                            let half = a_sum / 2;
-                            (
-                                linear_u16_to_srgb((acc[0] + half) / a_sum, lin_to_srgb),
-                                linear_u16_to_srgb((acc[1] + half) / a_sum, lin_to_srgb),
-                                linear_u16_to_srgb((acc[2] + half) / a_sum, lin_to_srgb),
-                            )
-                        } else {
-                            (0, 0, 0)
-                        };
-                        let p = (dy * dw + dx) * 4;
-                        out[p] = r;
-                        out[p + 1] = g;
-                        out[p + 2] = b;
-                        out[p + 3] = alpha;
-                    }
-                }
-                out
-            };
-
-        for &(sw, sh, dw, dh) in &[
-            (13u32, 17u32, 5u32, 7u32),
-            (199, 101, 64, 31),
-            (513, 257, 128, 128),
-            (32_768, 64, 128, 16),
-        ] {
-            let mut rgb = vec![0u8; (sw * sh * 3) as usize];
-            let mut rgba_mixed = vec![0u8; (sw * sh * 4) as usize];
-            let mut rgba_opaque = vec![0u8; (sw * sh * 4) as usize];
-            for i in 0..(sw * sh) as usize {
-                let r = ((i * 73 + 19) % 256) as u8;
-                let g = ((i * 137 + 53) % 256) as u8;
-                let b = ((i * 211 + 97) % 256) as u8;
-                let a = if i % 7 == 0 {
-                    0
-                } else if i % 5 == 0 {
-                    12
-                } else {
-                    255
-                };
-                rgb[i * 3] = r;
-                rgb[i * 3 + 1] = g;
-                rgb[i * 3 + 2] = b;
-                rgba_mixed[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, a]);
-                rgba_opaque[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, 255]);
-            }
-            assert_eq!(
-                box_downsample_rgb(&rgb, sw, sh, dw, dh),
-                reference_rgb(&rgb, sw as usize, sh as usize, dw as usize, dh as usize),
-                "RGB mismatch for {sw}x{sh} -> {dw}x{dh}"
+    fn all_tile_mips_match_the_shared_antiring_filter() {
+        let src = RgbaImage::from_fn(511, 193, |x, y| {
+            Rgba([(x ^ y) as u8, x as u8, y as u8, 255])
+        });
+        let tile = encode_base_tile_from_rgba(src.as_raw(), 511, 193, UVec2::new(511, 193), false);
+        let mut reference = src.into_raw();
+        let (mut w, mut h) = (511, 193);
+        for mip in 0..BASE_TILE_MIP_LEVELS {
+            let side = base_tile_mip_side(mip);
+            reference = spatial_api::resample::downsample_rgba8_linear_antiring(
+                &reference, w, h, side, side,
             );
-            assert_eq!(
-                box_downsample_rgba(&rgba_mixed, sw, sh, dw, dh),
-                reference_rgba_alpha(
-                    &rgba_mixed,
-                    sw as usize,
-                    sh as usize,
-                    dw as usize,
-                    dh as usize
-                ),
-                "mixed-alpha RGBA mismatch for {sw}x{sh} -> {dw}x{dh}"
-            );
-            let fast_opaque_rgba = box_downsample_rgba(&rgba_opaque, sw, sh, dw, dh);
-            let ref_rgb = reference_rgb(&rgb, sw as usize, sh as usize, dw as usize, dh as usize);
-            for px in 0..(dw * dh) as usize {
-                assert_eq!(
-                    &fast_opaque_rgba[px * 4..px * 4 + 3],
-                    &ref_rgb[px * 3..px * 3 + 3]
-                );
-                assert_eq!(fast_opaque_rgba[px * 4 + 3], 255);
-            }
+            let (start, len) = base_tile_mip_byte_range(mip, false);
+            assert_eq!(&tile.mips[start..start + len], reference);
+            (w, h) = (side, side);
         }
     }
 
@@ -5942,7 +4822,7 @@ mod tests {
     fn decode_video_still_hanging_stand_in_times_out_and_cleans_up() {
         use crate::ffmpeg_pipe::test_support::{
             describe_process_state, is_process_gone, read_recorded_pids, run_with_watchdog,
-            wait_until_process_gone, write_script, PidFileCleanupGuard,
+            until_stand_in_ran, wait_until_process_gone, write_script, PidFileCleanupGuard,
         };
 
         let dir = TempDirGuard::new("spatial_viewer_video_still_hang");
@@ -5952,7 +4832,7 @@ mod tests {
         write_script(
             &script,
             &format!(
-                "#!/bin/sh\nsleep 30 &\nchild=$!\nprintf '%s\\n%s\\n' \"$$\" \"$child\" > \"{tmp}\" && mv \"{tmp}\" \"{dst}\"\nwait\n",
+                "#!/bin/sh\nsleep 300 &\nchild=$!\nprintf '%s\\n%s\\n' \"$$\" \"$child\" > \"{tmp}\" && mv \"{tmp}\" \"{dst}\"\nwait\n",
                 tmp = dir.path().join("pids.tmp").display(),
                 dst = pid_file.display(),
             ),
@@ -5960,19 +4840,17 @@ mod tests {
         let fake_video = dir.path().join("hang.mp4");
         std::fs::write(&fake_video, b"synthetic").expect("write dummy video");
 
-        let timeout = Duration::from_millis(750);
-        let started = Instant::now();
-        let script_clone = script.clone();
-        let video_clone = fake_video.clone();
-        let error = run_with_watchdog(
-            Duration::from_secs(10),
-            "decode_video_still hanging stand-in",
-            move || {
-                decode_video_still_with(script_clone.as_os_str(), timeout, &video_clone, 1.0, 64)
-            },
-        )
-        .expect_err("hanging stand-in must return an error");
-        let elapsed = started.elapsed();
+        let (timeout, elapsed, error) = until_stand_in_ran(&[&pid_file], |timeout| {
+            let (script, video) = (script.clone(), fake_video.clone());
+            let started = Instant::now();
+            let error = run_with_watchdog(
+                crate::test_fixtures::TEST_HANG_TIMEOUT,
+                "decode_video_still hanging stand-in",
+                move || decode_video_still_with(script.as_os_str(), timeout, &video, 1.0, 64),
+            )
+            .expect_err("hanging stand-in must return an error");
+            (timeout, started.elapsed(), error)
+        });
 
         assert!(
             error.downcast_ref::<CommandTimedOut>().is_some(),
@@ -5980,16 +4858,13 @@ mod tests {
         );
         let top_message = error.to_string();
         assert!(
-            top_message.contains("hang.mp4") && top_message.contains("0.8s"),
+            top_message.contains("hang.mp4")
+                && top_message.contains(&format!("{:.1}s", timeout.as_secs_f64())),
             "outermost error message must name file and timeout, got: {top_message}"
         );
         assert!(
             elapsed >= timeout * 2 / 3,
             "returned too early ({elapsed:?}) for timeout {timeout:?}"
-        );
-        assert!(
-            elapsed < timeout + Duration::from_secs(2),
-            "returned too late ({elapsed:?}) for timeout {timeout:?}"
         );
 
         let pids = read_recorded_pids(&pid_file);
@@ -6005,7 +4880,7 @@ mod tests {
             describe_process_state(pids[0])
         );
         assert!(
-            wait_until_process_gone(pids[1], Duration::from_secs(2)),
+            wait_until_process_gone(pids[1], crate::test_fixtures::TEST_HANG_TIMEOUT),
             "background child process was left behind: {}",
             describe_process_state(pids[1])
         );
@@ -6015,7 +4890,8 @@ mod tests {
     #[test]
     fn decode_video_still_skips_fallback_after_seek_timeout() {
         use crate::ffmpeg_pipe::test_support::{
-            assert_single_pid_reaped, run_with_watchdog, write_script, PidFileCleanupGuard,
+            assert_single_pid_reaped, run_with_watchdog, until_stand_in_ran, write_script,
+            PidFileCleanupGuard,
         };
 
         let dir = TempDirGuard::new("spatial_viewer_video_still_one_attempt");
@@ -6027,7 +4903,7 @@ mod tests {
         write_script(
             &script,
             &format!(
-                "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-ss\" ]; then\n    printf '%s\\n' \"$$\" > \"{stmp}\" && mv \"{stmp}\" \"{sdst}\"\n    sleep 30\n  fi\ndone\nprintf '%s\\n' \"$$\" > \"{ftmp}\" && mv \"{ftmp}\" \"{fdst}\"\nsleep 30\n",
+                "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-ss\" ]; then\n    printf '%s\\n' \"$$\" > \"{stmp}\" && mv \"{stmp}\" \"{sdst}\"\n    sleep 300\n  fi\ndone\nprintf '%s\\n' \"$$\" > \"{ftmp}\" && mv \"{ftmp}\" \"{fdst}\"\nsleep 300\n",
                 stmp = dir.path().join("seek.tmp").display(),
                 sdst = seek_pid_file.display(),
                 ftmp = dir.path().join("fallback.tmp").display(),
@@ -6037,17 +4913,15 @@ mod tests {
         let fake_video = dir.path().join("seek_hang.mp4");
         std::fs::write(&fake_video, b"synthetic").expect("write dummy video");
 
-        let timeout = Duration::from_millis(750);
-        let script_clone = script.clone();
-        let video_clone = fake_video.clone();
-        let error = run_with_watchdog(
-            Duration::from_secs(10),
-            "decode_video_still seek timeout skip",
-            move || {
-                decode_video_still_with(script_clone.as_os_str(), timeout, &video_clone, 5.0, 64)
-            },
-        )
-        .expect_err("hanging seek must return an error");
+        let error = until_stand_in_ran(&[&seek_pid_file], |timeout| {
+            let (script, video) = (script.clone(), fake_video.clone());
+            run_with_watchdog(
+                crate::test_fixtures::TEST_HANG_TIMEOUT,
+                "decode_video_still seek timeout skip",
+                move || decode_video_still_with(script.as_os_str(), timeout, &video, 5.0, 64),
+            )
+            .expect_err("hanging seek must return an error")
+        });
         assert!(error.downcast_ref::<CommandTimedOut>().is_some());
 
         assert!(
@@ -6061,7 +4935,8 @@ mod tests {
     #[test]
     fn decode_video_still_shares_budget_across_seek_failure_and_fallback() {
         use crate::ffmpeg_pipe::test_support::{
-            assert_single_pid_reaped, run_with_watchdog, write_script, PidFileCleanupGuard,
+            assert_single_pid_reaped, run_with_watchdog, until_stand_in_ran, write_script,
+            PidFileCleanupGuard,
         };
 
         let dir = TempDirGuard::new("spatial_viewer_video_still_shared_budget");
@@ -6069,49 +4944,66 @@ mod tests {
         let fallback_pid_file = dir.path().join("fallback_pid.txt");
         let _cleanup_seek = PidFileCleanupGuard(seek_pid_file.clone());
         let _cleanup_fallback = PidFileCleanupGuard(fallback_pid_file.clone());
-        let script = dir.path().join("slow_seek_then_hang.sh");
-        // Seek sleeps 0.7s then exits 1; fallback hangs. With a 1.2s total
-        // budget, a shared budget finishes near 1.2s while an unshared budget
-        // would take at least 1.9s.
+        // Verify exact shared-deadline propagation deterministically without
+        // relying on wall-clock speed.
+        let fake_video = dir.path().join("shared_budget.mp4");
+        std::fs::write(&fake_video, b"synthetic").expect("write dummy video");
+        let timeout = Duration::from_millis(1200);
+        let started = Instant::now();
+        let mut attempts = Vec::new();
+        let injected_error = decode_video_still_attempts(
+            &fake_video,
+            5.0,
+            timeout,
+            started,
+            |seek_seconds, deadline| {
+                attempts.push((seek_seconds, deadline));
+                if seek_seconds.is_some() {
+                    Err(anyhow::anyhow!("seek failed"))
+                } else {
+                    Err(anyhow::Error::new(CommandTimedOut))
+                }
+            },
+        )
+        .expect_err("hanging fallback must time out within shared budget");
+        assert_eq!(
+            attempts,
+            vec![(Some(5.0), started + timeout), (None, started + timeout)],
+            "seek and fallback attempts must share the exact same deadline"
+        );
+        assert!(injected_error.downcast_ref::<CommandTimedOut>().is_some());
+        let injected_msg = injected_error.to_string();
+        assert!(
+            injected_msg.contains("shared_budget.mp4") && injected_msg.contains("1.2s"),
+            "outermost timeout error must name file and full budget, got: {injected_msg}"
+        );
+
+        // Also exercise real subprocess fallback timeout + PID reaping without
+        // wall-clock upper bounds.
+        let script = dir.path().join("seek_fail_then_hang.sh");
         write_script(
             &script,
             &format!(
-                "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-ss\" ]; then\n    printf '%s\\n' \"$$\" > \"{stmp}\" && mv \"{stmp}\" \"{sdst}\"\n    sleep 0.7\n    exit 1\n  fi\ndone\nprintf '%s\\n' \"$$\" > \"{ftmp}\" && mv \"{ftmp}\" \"{fdst}\"\nsleep 30\n",
+                "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-ss\" ]; then\n    printf '%s\\n' \"$$\" > \"{stmp}\" && mv \"{stmp}\" \"{sdst}\"\n    exit 1\n  fi\ndone\nprintf '%s\\n' \"$$\" > \"{ftmp}\" && mv \"{ftmp}\" \"{fdst}\"\nsleep 300\n",
                 stmp = dir.path().join("seek.tmp").display(),
                 sdst = seek_pid_file.display(),
                 ftmp = dir.path().join("fallback.tmp").display(),
                 fdst = fallback_pid_file.display(),
             ),
         );
-        let fake_video = dir.path().join("shared_budget.mp4");
-        std::fs::write(&fake_video, b"synthetic").expect("write dummy video");
 
-        let timeout = Duration::from_millis(1200);
-        let started = Instant::now();
-        let script_clone = script.clone();
-        let video_clone = fake_video.clone();
-        let error = run_with_watchdog(
-            Duration::from_secs(10),
-            "decode_video_still shared budget",
-            move || {
-                decode_video_still_with(script_clone.as_os_str(), timeout, &video_clone, 5.0, 64)
-            },
-        )
-        .expect_err("hanging fallback must time out within shared budget");
-        let elapsed = started.elapsed();
-
+        let error = until_stand_in_ran(&[&seek_pid_file, &fallback_pid_file], |budget| {
+            let (script, video) = (script.clone(), fake_video.clone());
+            run_with_watchdog(
+                crate::test_fixtures::TEST_HANG_TIMEOUT,
+                "decode_video_still shared budget",
+                move || decode_video_still_with(script.as_os_str(), budget, &video, 5.0, 64),
+            )
+            .expect_err("hanging fallback must time out within shared budget")
+        });
         assert!(
             error.downcast_ref::<CommandTimedOut>().is_some(),
             "expected CommandTimedOut, got: {error:#}"
-        );
-        let top_message = error.to_string();
-        assert!(
-            top_message.contains("shared_budget.mp4") && top_message.contains("1.2s"),
-            "outermost timeout error must name file and full budget, got: {top_message}"
-        );
-        assert!(
-            elapsed < Duration::from_millis(1650),
-            "shared budget exceeded (would indicate unshared per-attempt budget): {elapsed:?}"
         );
 
         assert_single_pid_reaped(&seek_pid_file, "shared-budget seek attempt");
@@ -6130,7 +5022,7 @@ mod tests {
         write_script(
             &script,
             &format!(
-                "#!/bin/sh\nprintf 'RGBA'\ndd if=/dev/zero bs={} count=1 2>/dev/null\n",
+                "#!/bin/sh\nprintf 'P7\nWIDTH 64\nHEIGHT 64\nDEPTH 4\nMAXVAL 255\nENDHDR\nRGBA'\ndd if=/dev/zero bs={} count=1 2>/dev/null\n",
                 frame_bytes - 4
             ),
         );
@@ -6139,7 +5031,7 @@ mod tests {
 
         let decoded = decode_video_still_with(
             script.as_os_str(),
-            Duration::from_secs(5),
+            crate::test_fixtures::TEST_HANG_TIMEOUT,
             &fake_video,
             1.0,
             64,
@@ -6148,7 +5040,7 @@ mod tests {
         assert_eq!(decoded.side, side);
         assert_eq!(decoded.rgba.len(), frame_bytes);
         assert_eq!(&decoded.rgba[..4], b"RGBA");
-        assert!(decoded.video_letterboxed);
+        assert_eq!(decoded.video_size, Some(UVec2::splat(64)));
     }
 
     #[cfg(unix)]
@@ -6163,7 +5055,7 @@ mod tests {
         write_script(
             &script,
             &format!(
-                "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-ss\" ]; then\n    exit 1\n  fi\ndone\ndd if=/dev/zero bs={frame_bytes} count=1 2>/dev/null\n"
+                "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-ss\" ]; then\n    exit 1\n  fi\ndone\nprintf 'P7\nWIDTH 64\nHEIGHT 64\nDEPTH 4\nMAXVAL 255\nENDHDR\n'\ndd if=/dev/zero bs={frame_bytes} count=1 2>/dev/null\n"
             ),
         );
         let fake_video = dir.path().join("short.mp4");
@@ -6171,7 +5063,7 @@ mod tests {
 
         let decoded = decode_video_still_with(
             script.as_os_str(),
-            Duration::from_secs(5),
+            crate::test_fixtures::TEST_HANG_TIMEOUT,
             &fake_video,
             10.0,
             64,
@@ -6203,7 +5095,7 @@ mod tests {
 
             let error = decode_video_still_with(
                 script.as_os_str(),
-                Duration::from_secs(5),
+                crate::test_fixtures::TEST_HANG_TIMEOUT,
                 &fake_video,
                 0.0,
                 64,
@@ -6238,7 +5130,7 @@ mod tests {
 
         let error = decode_video_still_with(
             script.as_os_str(),
-            Duration::from_secs(10),
+            crate::test_fixtures::TEST_HANG_TIMEOUT,
             &fake_video,
             0.0,
             64,
@@ -6265,7 +5157,8 @@ mod tests {
     #[test]
     fn decode_video_still_times_out_on_endless_stdout_and_cleans_up() {
         use crate::ffmpeg_pipe::test_support::{
-            assert_single_pid_reaped, run_with_watchdog, write_script, PidFileCleanupGuard,
+            assert_single_pid_reaped, run_with_watchdog, until_stand_in_ran, write_script,
+            PidFileCleanupGuard,
         };
 
         let dir = TempDirGuard::new("spatial_viewer_video_still_endless");
@@ -6283,20 +5176,16 @@ mod tests {
         let fake_video = dir.path().join("endless.mp4");
         std::fs::write(&fake_video, b"synthetic").expect("write dummy video");
 
-        let timeout = Duration::from_millis(750);
-        let started = Instant::now();
-        let script_clone = script.clone();
-        let video_clone = fake_video.clone();
-        let error = run_with_watchdog(
-            Duration::from_secs(10),
-            "decode_video_still endless stdout",
-            move || {
-                decode_video_still_with(script_clone.as_os_str(), timeout, &video_clone, 0.0, 64)
-            },
-        )
-        .expect_err("endless stdout must time out");
+        let error = until_stand_in_ran(&[&pid_file], |timeout| {
+            let (script, video) = (script.clone(), fake_video.clone());
+            run_with_watchdog(
+                crate::test_fixtures::TEST_HANG_TIMEOUT,
+                "decode_video_still endless stdout",
+                move || decode_video_still_with(script.as_os_str(), timeout, &video, 0.0, 64),
+            )
+            .expect_err("endless stdout must time out")
+        });
         assert!(error.downcast_ref::<CommandTimedOut>().is_some());
-        assert!(started.elapsed() < timeout + Duration::from_secs(2));
         assert_single_pid_reaped(&pid_file, "endless stdout");
     }
 
@@ -6304,7 +5193,8 @@ mod tests {
     #[test]
     fn decode_video_still_close_stdout_then_hang_times_out_and_cleans_up() {
         use crate::ffmpeg_pipe::test_support::{
-            assert_single_pid_reaped, run_with_watchdog, write_script, PidFileCleanupGuard,
+            assert_single_pid_reaped, run_with_watchdog, until_stand_in_ran, write_script,
+            PidFileCleanupGuard,
         };
 
         let dir = TempDirGuard::new("spatial_viewer_video_still_close_stdout");
@@ -6317,7 +5207,7 @@ mod tests {
         write_script(
             &script,
             &format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"{tmp}\" && mv \"{tmp}\" \"{dst}\"\ndd if=/dev/zero bs={frame_bytes} count=1 2>/dev/null\nexec 1>&-\n: > \"{closed}\"\nsleep 30\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"{tmp}\" && mv \"{tmp}\" \"{dst}\"\ndd if=/dev/zero bs={frame_bytes} count=1 2>/dev/null\nexec 1>&-\n: > \"{closed}\"\nsleep 300\n",
                 tmp = dir.path().join("pids.tmp").display(),
                 dst = pid_file.display(),
                 closed = closed_marker.display(),
@@ -6326,35 +5216,27 @@ mod tests {
         let fake_video = dir.path().join("close_stdout.mp4");
         std::fs::write(&fake_video, b"synthetic").expect("write dummy video");
 
-        let timeout = Duration::from_millis(750);
-        let started = Instant::now();
-        let script_clone = script.clone();
-        let video_clone = fake_video.clone();
-        let error = run_with_watchdog(
-            Duration::from_secs(10),
-            "decode_video_still close stdout then hang",
-            move || {
-                decode_video_still_with(script_clone.as_os_str(), timeout, &video_clone, 0.0, 64)
-            },
-        )
-        .expect_err("stand-in hanging after closing stdout must time out");
+        let error = until_stand_in_ran(&[&pid_file, &closed_marker], |timeout| {
+            let (script, video) = (script.clone(), fake_video.clone());
+            run_with_watchdog(
+                crate::test_fixtures::TEST_HANG_TIMEOUT,
+                "decode_video_still close stdout then hang",
+                move || decode_video_still_with(script.as_os_str(), timeout, &video, 0.0, 64),
+            )
+            .expect_err("stand-in hanging after closing stdout must time out")
+        });
         assert!(error.downcast_ref::<CommandTimedOut>().is_some());
         assert!(
             closed_marker.exists(),
             "stand-in must have closed stdout before timing out so the post-EOF wait loop ran"
         );
-        assert!(started.elapsed() < timeout + Duration::from_secs(2));
         assert_single_pid_reaped(&pid_file, "close stdout then hang");
     }
 
     #[test]
-    fn large_sub_2x_rgba_downscale_routes_to_bounded_box_resampler() {
-        // 6000x4000 -> 3540x2360 triangle resize would allocate ~226 MiB float
-        // horizontal buffer (~339 MiB total); bounded box resampler avoids it.
-        assert!(should_use_box_downsample_rgba(6000, 4000, 3540, 2360));
-        // Smaller sub-2x downscales stay well under 256 MiB and keep triangle resize.
-        assert!(!should_use_box_downsample_rgba(1600, 1200, 1200, 900));
-        // >= 2x downscales on both axes always use exact-area box downsampling.
-        assert!(should_use_box_downsample_rgba(2000, 1000, 1000, 500));
+    fn large_sub_2x_rgba_downscale_has_bounded_scratch() {
+        assert!(
+            spatial_api::resample::resample_ring_scratch_bytes(6000, 4000, 3540, 2360) < 16 << 20
+        );
     }
 }

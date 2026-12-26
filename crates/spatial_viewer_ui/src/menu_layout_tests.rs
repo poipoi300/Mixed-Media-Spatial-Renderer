@@ -12,10 +12,11 @@ use bevy::ui::{FocusPolicy, RelativeCursorPosition, UiGlobalTransform, UiPlugin}
 
 use crate::controls_sheet::ControlsSheetButton;
 use crate::hud_frame::hud_dock_rect;
-use crate::hud_style::{Chassis, HudStylePlugin};
+use crate::hud_style::HudStylePlugin;
+use crate::pause_window::PageListKey;
 use crate::{
-    spawn_pause_overlay, spawn_start_overlay, HoverTip, MenuStylePlugin, PauseMenuState,
-    ViewerUiButton, ViewerUiPanel, ViewerUiText,
+    spawn_pause_overlay, HoverTip, MenuStylePlugin, PauseMenuState, PauseScreen, ViewerUiButton,
+    ViewerUiPanel, ViewerUiText,
 };
 
 /// Shortest a footer key may be laid out.
@@ -33,70 +34,64 @@ enum Footer {
 }
 
 /// A pause screen: its name, panel and footer keys.
-struct Screen {
-    name: &'static str,
-    panel: ViewerUiPanel,
+pub(super) struct Screen {
+    pub(super) name: &'static str,
+    pub(super) panel: ViewerUiPanel,
     footer: &'static [Footer],
 }
 
-fn same<T>(a: &T, b: &T) -> bool {
+/// As [`same`], and for a page of the pause menu the same page.
+pub(super) fn same_panel(a: &ViewerUiPanel, b: &ViewerUiPanel) -> bool {
+    match (a, b) {
+        (ViewerUiPanel::PausePage(a), ViewerUiPanel::PausePage(b)) => a == b,
+        _ => same(a, b),
+    }
+}
+
+pub(super) fn same<T>(a: &T, b: &T) -> bool {
     std::mem::discriminant(a) == std::mem::discriminant(b)
 }
 
-const SCREENS: &[Screen] = &[
-    Screen {
-        name: "main",
-        panel: ViewerUiPanel::PauseMain,
-        footer: &[Footer::Viewer(ViewerUiButton::PauseQuit)],
-    },
+pub(super) const SCREENS: &[Screen] = &[
     Screen {
         name: "settings",
-        panel: ViewerUiPanel::PauseSettings,
-        footer: &[Footer::Viewer(ViewerUiButton::PauseBack)],
+        panel: ViewerUiPanel::PausePage(PauseScreen::Settings),
+        footer: &[],
     },
     Screen {
         name: "animations",
-        panel: ViewerUiPanel::PauseAnimations,
-        footer: &[Footer::Viewer(ViewerUiButton::PauseBack)],
+        panel: ViewerUiPanel::PausePage(PauseScreen::Animations),
+        footer: &[],
     },
     Screen {
         name: "windows",
-        panel: ViewerUiPanel::PauseWindows,
-        footer: &[
-            Footer::Viewer(ViewerUiButton::PauseBack),
-            Footer::Viewer(ViewerUiButton::RefreshWindowList),
-        ],
+        panel: ViewerUiPanel::PausePage(PauseScreen::Windows),
+        footer: &[Footer::Viewer(ViewerUiButton::RefreshWindowList)],
     },
     Screen {
         name: "plugins",
-        panel: ViewerUiPanel::PausePlugins,
-        footer: &[
-            Footer::Viewer(ViewerUiButton::PauseBack),
-            Footer::Viewer(ViewerUiButton::PluginsRefresh),
-        ],
+        panel: ViewerUiPanel::PausePage(PauseScreen::Plugins),
+        footer: &[Footer::Viewer(ViewerUiButton::PluginsRefresh)],
     },
     Screen {
         name: "controls",
-        panel: ViewerUiPanel::PauseControls,
-        footer: &[
-            Footer::Viewer(ViewerUiButton::PauseBack),
-            Footer::Sheet(ControlsSheetButton::ResetAll),
-        ],
+        panel: ViewerUiPanel::PausePage(PauseScreen::Controls),
+        footer: &[Footer::Sheet(ControlsSheetButton::ResetAll)],
     },
     Screen {
         name: "experimental",
-        panel: ViewerUiPanel::PauseExperimental,
-        footer: &[Footer::Viewer(ViewerUiButton::PauseBack)],
+        panel: ViewerUiPanel::PausePage(PauseScreen::Experimental),
+        footer: &[],
     },
     Screen {
         name: "scenery",
-        panel: ViewerUiPanel::PauseScenery,
-        footer: &[Footer::Viewer(ViewerUiButton::PauseBack)],
+        panel: ViewerUiPanel::PausePage(PauseScreen::Scenery),
+        footer: &[],
     },
     Screen {
         name: "components",
-        panel: ViewerUiPanel::PauseComponents,
-        footer: &[Footer::Viewer(ViewerUiButton::PauseBack)],
+        panel: ViewerUiPanel::PausePage(PauseScreen::Components),
+        footer: &[],
     },
     Screen {
         name: "discover",
@@ -105,12 +100,11 @@ const SCREENS: &[Screen] = &[
     },
     Screen {
         name: "catalog options",
-        panel: ViewerUiPanel::StartOverlay,
+        panel: ViewerUiPanel::PausePage(PauseScreen::CatalogOptions),
         footer: &[
             Footer::Viewer(ViewerUiButton::StartLoadFolders),
             Footer::Viewer(ViewerUiButton::StartStopLoad),
             Footer::Viewer(ViewerUiButton::StartUseCurrentCatalog),
-            Footer::Viewer(ViewerUiButton::StartResetLayout),
         ],
     },
 ];
@@ -129,13 +123,12 @@ pub(super) fn layout_app(size: UVec2) -> App {
         })
         .with_children(|root| {
             spawn_pause_overlay(root);
-            spawn_start_overlay(root);
         });
     app.world_mut().flush();
     app
 }
 
-fn layout_fixture() -> App {
+pub(super) fn layout_fixture() -> App {
     let mut app = App::new();
     app.add_plugins((
         MinimalPlugins,
@@ -163,7 +156,26 @@ fn layout_fixture() -> App {
     app
 }
 
-fn layout_camera(size: UVec2) -> Camera {
+/// What Bevy's own visibility pass does, which comes with its renderer.
+pub(super) fn inherit_visibility(
+    mut nodes: Query<(Entity, &mut InheritedVisibility)>,
+    own: Query<&Visibility>,
+    parents: Query<&ChildOf>,
+) {
+    for (entity, mut inherited) in &mut nodes {
+        let nearest = std::iter::once(entity)
+            .chain(parents.iter_ancestors(entity))
+            .filter_map(|node| own.get(node).ok())
+            .find(|own| **own != Visibility::Inherited);
+        *inherited = if nearest == Some(&Visibility::Hidden) {
+            InheritedVisibility::HIDDEN
+        } else {
+            InheritedVisibility::VISIBLE
+        };
+    }
+}
+
+pub(super) fn layout_camera(size: UVec2) -> Camera {
     Camera {
         computed: ComputedCameraValues {
             target_info: Some(RenderTargetInfo {
@@ -181,10 +193,59 @@ fn layout_camera(size: UVec2) -> Camera {
 }
 
 #[test]
-fn pause_main_leaves_no_partial_speed_readout_or_edit_keys() {
+fn discover_fills_its_world_surface_and_restores_the_overlay_limits() {
+    let mut app = layout_fixture();
+    app.init_resource::<crate::DiscoverInWorld>()
+        .init_resource::<crate::RenderResolutionSettings>()
+        .init_resource::<crate::AudioSettings>()
+        .add_systems(Update, crate::update_pause_panels);
+    app.world_mut()
+        .spawn((Camera2d, layout_camera(UVec2::new(2560, 1440))));
+    let root = app
+        .world_mut()
+        .commands()
+        .spawn(Node {
+            align_items: AlignItems::Center,
+            justify_content: JustifyContent::Center,
+            ..default()
+        })
+        .with_children(crate::discovery_panel::spawn)
+        .id();
+    app.world_mut().flush();
+    app.world_mut()
+        .resource_mut::<PauseMenuState>()
+        .open_discovery();
+    for (world, width, height, expected) in [
+        (true, 2200., 1210., Vec2::new(2200., 1210.)),
+        (true, 980., 620., Vec2::new(980., 620.)),
+        (false, 2200., 1210., Vec2::new(1640., 900.)),
+        (true, 2200., 1210., Vec2::new(2200., 1210.)),
+    ] {
+        app.world_mut()
+            .resource_mut::<crate::DiscoverInWorld>()
+            .enabled = world;
+        {
+            let mut node = app.world_mut().get_mut::<Node>(root).unwrap();
+            node.width = Val::Px(width);
+            node.height = Val::Px(height);
+        }
+        app.update();
+        app.update();
+        let w = app.world_mut();
+        let (_, node) = w
+            .query::<(&ViewerUiPanel, &ComputedNode)>()
+            .iter(w)
+            .find(|(panel, _)| matches!(panel, ViewerUiPanel::Discover))
+            .unwrap();
+        assert_eq!(node.size(), expected);
+    }
+}
+
+#[test]
+fn pause_window_leaves_no_partial_speed_readout_or_edit_keys() {
     for (size, overlaps) in [
-        (UVec2::new(960, 540), true),
-        (UVec2::new(1600, 1000), false),
+        (UVec2::new(960, 540), [true, true]),
+        (UVec2::new(2560, 1440), [false, false]),
     ] {
         let mut app = layout_fixture();
         app.add_systems(
@@ -204,14 +265,15 @@ fn pause_main_leaves_no_partial_speed_readout_or_edit_keys() {
         };
         let speed = panel(world, ViewerUiPanel::PerformancePill);
         let edit = panel(world, ViewerUiPanel::EditPill);
-        let menu = panel(world, ViewerUiPanel::PauseMain);
+        let menu = panel(world, ViewerUiPanel::PauseWindow);
 
-        show(&mut app, ViewerUiPanel::PauseMain);
+        show(&mut app, ViewerUiPanel::PauseWindow);
         let world = app.world();
         let menu_rect = rect(world, menu);
         assert_eq!(menu_rect.center().x, size.x as f32 * 0.5);
         let before_resume = [speed, edit].map(|pill| rect(world, pill));
-        for (pill, bounds) in [speed, edit].into_iter().zip(before_resume) {
+        for ((pill, bounds), overlaps) in [speed, edit].into_iter().zip(before_resume).zip(overlaps)
+        {
             assert_eq!(!bounds.intersect(menu_rect).is_empty(), overlaps);
             let visibility = if overlaps {
                 Visibility::Hidden
@@ -238,18 +300,173 @@ fn pause_main_leaves_no_partial_speed_readout_or_edit_keys() {
     }
 }
 
+/// Whatever page is open, the list stands in the same place, whole and clear
+/// of the page, from the smallest supported window to an ultrawide one.
+#[test]
+fn the_page_list_never_moves_and_fits_beside_every_page() {
+    for size in [UVec2::new(960, 600), UVec2::new(5120, 1440)] {
+        let mut app = layout_app(size);
+        let dock_top = hud_dock_rect(size.as_vec2()).min.y;
+        let mut first: Option<(Rect, Vec<Rect>)> = None;
+        for screen in SCREENS {
+            let ViewerUiPanel::PausePage(_) = screen.panel else {
+                continue;
+            };
+            show(&mut app, screen.panel);
+            let world = app.world_mut();
+            let mut panels = world.query::<(Entity, &ViewerUiPanel)>();
+            let mut find = |wanted: ViewerUiPanel| {
+                panels
+                    .iter(world)
+                    .find_map(|(entity, panel)| same_panel(panel, &wanted).then_some(entity))
+                    .unwrap()
+            };
+            let window = rect(world, find(ViewerUiPanel::PauseWindow));
+            let page = rect(world, find(screen.panel));
+            let keys: Vec<Rect> = world
+                .query_filtered::<Entity, With<PageListKey>>()
+                .iter(world)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|key| rect(world, key))
+                .collect();
+            assert_eq!(
+                keys.len(),
+                PauseScreen::ALL.len() + 3,
+                "with Resume, Discover and Quit"
+            );
+            for (index, key) in keys.iter().enumerate() {
+                let label = format!("{} at {size}: key {index} at {key:?}", screen.name);
+                assert!(key.height() >= 24.0 && key.width() >= 100.0, "{label}");
+                assert!(
+                    window.contains(key.min) && window.contains(key.max),
+                    "{label}"
+                );
+                assert!(key.max.x < page.min.x, "{label} under the page {page:?}");
+                for other in &keys[..index] {
+                    let shared = key.intersect(*other);
+                    assert!(shared.is_empty(), "{label} overlaps {other:?}");
+                }
+            }
+            assert!(window.max.y <= dock_top, "{size}: over the dock");
+            assert!(page.width() >= 500.0, "{} at {size}: {page:?}", screen.name);
+            assert!(
+                window.contains(page.min)
+                    && page.max.x <= window.max.x
+                    && page.max.y <= window.max.y,
+                "{} at {size}: {page:?} outside {window:?}",
+                screen.name
+            );
+            let placed = (window, keys);
+            assert_eq!(
+                first.get_or_insert(placed.clone()),
+                &placed,
+                "{}",
+                screen.name
+            );
+        }
+    }
+}
+
+/// The page list as it reads, and the page each key opens.
+#[test]
+fn each_key_of_the_page_list_opens_the_page_it_names() {
+    use bevy::ecs::system::RunSystemOnce;
+
+    let lists = [
+        (
+            "Scene",
+            vec![
+                ("Sources", Some(PauseScreen::CatalogOptions)),
+                ("Discover", None),
+                ("Windows", Some(PauseScreen::Windows)),
+                ("Scenery", Some(PauseScreen::Scenery)),
+            ],
+        ),
+        (
+            "Setup",
+            vec![
+                ("General", Some(PauseScreen::Settings)),
+                ("Animations", Some(PauseScreen::Animations)),
+                ("Experimental", Some(PauseScreen::Experimental)),
+                ("Components", Some(PauseScreen::Components)),
+                ("Controls", Some(PauseScreen::Controls)),
+                ("Plugins", Some(PauseScreen::Plugins)),
+            ],
+        ),
+    ];
+    let drawn = crate::PAGE_LIST.map(|(heading, keys)| {
+        let labels: Vec<_> = keys.iter().map(|(_, label)| *label).collect();
+        (heading, labels)
+    });
+    let expected = lists.clone().map(|(heading, keys)| {
+        let labels: Vec<_> = keys.iter().map(|(label, _)| *label).collect();
+        (heading, labels)
+    });
+    assert_eq!(drawn, expected);
+
+    let pages: Vec<_> = lists.into_iter().flat_map(|(_, keys)| keys).collect();
+    for page in PauseScreen::ALL {
+        let keys = pages.iter().filter(|(_, opens)| *opens == Some(*page));
+        assert_eq!(keys.count(), 1, "{page:?}");
+    }
+    let mut app = layout_app(UVec2::new(960, 600));
+    app.init_resource::<crate::PlaybackSettings>()
+        .init_resource::<crate::ViewSettings>()
+        .init_resource::<crate::DownloadSettings>()
+        .init_resource::<crate::ControlPanelState>()
+        .add_message::<AppExit>();
+    for (label, page) in pages {
+        let Some(page) = page else {
+            continue;
+        };
+        let key = key_labelled::<With<PageListKey>>(app.world_mut(), label);
+        app.world_mut().entity_mut(key).insert(Interaction::Pressed);
+        app.world_mut()
+            .run_system_once(crate::handle_pause_menu_buttons)
+            .unwrap();
+        assert!(
+            app.world().resource::<PauseMenuState>().shows(page),
+            "{label}"
+        );
+        app.world_mut().entity_mut(key).insert(Interaction::None);
+    }
+}
+
+/// The button with `label` on it, among those `F` picks.
+pub(super) fn key_labelled<F: bevy::ecs::query::QueryFilter>(
+    world: &mut World,
+    label: &str,
+) -> Entity {
+    let keys: Vec<Entity> = world
+        .query_filtered::<Entity, (With<Button>, F)>()
+        .iter(world)
+        .collect();
+    let texts: Vec<Entity> = world
+        .query::<(Entity, &Text)>()
+        .iter(world)
+        .filter(|(_, text)| text.0 == label)
+        .map(|(entity, _)| entity)
+        .collect();
+    keys.into_iter()
+        .find(|key| texts.iter().any(|text| inside(world, *text, *key)))
+        .unwrap_or_else(|| panic!("no key says {label}"))
+}
+
 /// Show `screen` the way the pause menu does, with every list row it can
 /// show filled in and every text written, so it is as tall as it gets.
-fn show(app: &mut App, screen: ViewerUiPanel) {
+pub(super) fn show(app: &mut App, screen: ViewerUiPanel) {
     let world = app.world_mut();
     let mut panels = world.query::<(&mut Node, &ViewerUiPanel)>();
     for (mut node, panel) in panels.iter_mut(world) {
         let shown = match *panel {
             ViewerUiPanel::PauseOverlay => true,
-            ViewerUiPanel::StartOverlay => same(&screen, &ViewerUiPanel::StartOverlay),
+            ViewerUiPanel::PauseWindow => !same(&screen, &ViewerUiPanel::Discover),
+            page @ ViewerUiPanel::PausePage(_) => same_panel(&page, &screen),
             ViewerUiPanel::WindowRow(_)
             | ViewerUiPanel::WindowSessionBar
             | ViewerUiPanel::PluginRow(_)
+            | ViewerUiPanel::PluginRowPart(..)
             | ViewerUiPanel::PluginConfirm(_)
             | ViewerUiPanel::PluginDetail
             | ViewerUiPanel::PluginField(_)
@@ -258,17 +475,7 @@ fn show(app: &mut App, screen: ViewerUiPanel) {
             | ViewerUiPanel::SourceRow(_)
             | ViewerUiPanel::SourceField(_)
             | ViewerUiPanel::Components(_) => true,
-            other if same(&other, &screen) => true,
-            ViewerUiPanel::PauseMain
-            | ViewerUiPanel::PauseSettings
-            | ViewerUiPanel::PauseAnimations
-            | ViewerUiPanel::PauseWindows
-            | ViewerUiPanel::PausePlugins
-            | ViewerUiPanel::PauseControls
-            | ViewerUiPanel::Discover
-            | ViewerUiPanel::PauseExperimental
-            | ViewerUiPanel::PauseScenery
-            | ViewerUiPanel::PauseComponents => false,
+            ViewerUiPanel::Discover => same(&screen, &ViewerUiPanel::Discover),
             _ => continue,
         };
         node.display = crate::display_if(shown);
@@ -286,7 +493,7 @@ fn show(app: &mut App, screen: ViewerUiPanel) {
 }
 
 /// The laid-out rect of `entity`, in window pixels.
-fn rect(world: &World, entity: Entity) -> Rect {
+pub(super) fn rect(world: &World, entity: Entity) -> Rect {
     let node = world.get::<ComputedNode>(entity).expect("laid out");
     let center = world
         .get::<UiGlobalTransform>(entity)
@@ -296,7 +503,7 @@ fn rect(world: &World, entity: Entity) -> Rect {
 }
 
 /// Whether `entity` sits inside `ancestor`.
-fn inside(world: &World, entity: Entity, ancestor: Entity) -> bool {
+pub(super) fn inside(world: &World, entity: Entity, ancestor: Entity) -> bool {
     let mut current = entity;
     while let Some(parent) = world.get::<ChildOf>(current) {
         if parent.parent() == ancestor {
@@ -339,9 +546,9 @@ fn check_footers(size: UVec2) {
         show(&mut app, screen.panel);
         let world = app.world_mut();
         let panel = world
-            .query_filtered::<(Entity, &ViewerUiPanel), With<Chassis>>()
+            .query::<(Entity, &ViewerUiPanel)>()
             .iter(world)
-            .find(|(_, panel)| same(*panel, &screen.panel))
+            .find(|(_, panel)| same_panel(panel, &screen.panel))
             .map(|(entity, _)| entity)
             .expect("the screen has a chassis panel");
         let panel_rect = rect(world, panel);
@@ -407,13 +614,15 @@ fn graphics_controls_and_wrapped_readouts_live_only_in_settings() {
             lighting,
         })
         .add_systems(Update, update_graphics_ui);
-    show(&mut app, ViewerUiPanel::PauseSettings);
+    show(&mut app, ViewerUiPanel::PausePage(PauseScreen::Settings));
 
     let world = app.world_mut();
     let body = world
         .query::<(Entity, &MenuScrollBody)>()
         .iter(world)
-        .find_map(|(entity, body)| (body.0 == PauseScreen::Settings).then_some(entity))
+        .find_map(|(entity, body)| {
+            (*body == MenuScrollBody::Page(PauseScreen::Settings)).then_some(entity)
+        })
         .expect("Settings scroll body");
     let viewport = rect(world, body);
     let mut tray = |title| {
@@ -470,7 +679,7 @@ fn graphics_controls_and_wrapped_readouts_live_only_in_settings() {
         .query::<(Entity, &ViewerUiPanel)>()
         .iter(world)
         .find_map(|(entity, panel)| {
-            matches!(panel, ViewerUiPanel::PauseExperimental).then_some(entity)
+            matches!(panel, ViewerUiPanel::PausePage(PauseScreen::Experimental)).then_some(entity)
         })
         .unwrap();
     let dlss_buttons: Vec<_> = world
@@ -522,7 +731,7 @@ fn approval_text_wraps_a_long_unspaced_permission_inside_its_column() {
                 text.0 = format!("Permissions (1):\n- net:{host}");
             }
         }
-        show(&mut app, ViewerUiPanel::PausePlugins);
+        show(&mut app, ViewerUiPanel::PausePage(PauseScreen::Plugins));
 
         let world = app.world_mut();
         let lines: Vec<(Entity, LineBreak)> = world
@@ -580,13 +789,13 @@ fn the_scenery_screen_keeps_every_control_inside_its_panel_from_small_to_large_w
                 node.display = Display::Flex;
             }
         }
-        show(&mut app, ViewerUiPanel::PauseScenery);
+        show(&mut app, ViewerUiPanel::PausePage(PauseScreen::Scenery));
 
         let world = app.world_mut();
         let panel = world
-            .query_filtered::<(Entity, &ViewerUiPanel), With<Chassis>>()
+            .query::<(Entity, &ViewerUiPanel)>()
             .iter(world)
-            .find(|(_, panel)| matches!(panel, ViewerUiPanel::PauseScenery))
+            .find(|(_, panel)| matches!(panel, ViewerUiPanel::PausePage(PauseScreen::Scenery)))
             .map(|(entity, _)| entity)
             .expect("the scenery panel");
         let panel_rect = rect(world, panel);
@@ -798,7 +1007,10 @@ fn the_combobox_scrim_takes_a_click_meant_for_a_menu_key_under_it() {
         })
         .with_children(spawn_menu_combobox);
     app.world_mut().flush();
-    show(&mut app, ViewerUiPanel::StartOverlay);
+    show(
+        &mut app,
+        ViewerUiPanel::PausePage(PauseScreen::CatalogOptions),
+    );
 
     let world = app.world_mut();
     let load = world
@@ -969,7 +1181,7 @@ fn task_popover_keeps_width_and_x_position_when_pill_text_and_rows_change() {
 }
 
 #[test]
-fn long_text_in_source_and_plugin_wells_stays_clipped_inside_the_panel() {
+fn long_text_in_source_and_plugin_fields_stays_clipped_inside_the_panel() {
     use crate::choice_control::FieldPart;
 
     let size = UVec2::new(960, 540);
@@ -982,6 +1194,7 @@ fn long_text_in_source_and_plugin_wells_stays_clipped_inside_the_panel() {
             if matches!(
                 panel,
                 ViewerUiPanel::SourceFieldPart(0, FieldPart::Well)
+                    | ViewerUiPanel::SourceFieldPart(1, FieldPart::Combo)
                     | ViewerUiPanel::PluginFieldPart(0, FieldPart::Well)
             ) {
                 node.display = Display::Flex;
@@ -990,24 +1203,31 @@ fn long_text_in_source_and_plugin_wells_stays_clipped_inside_the_panel() {
         for (mut text, kind) in world.query::<(&mut Text, &ViewerUiText)>().iter_mut(world) {
             if matches!(
                 kind,
-                ViewerUiText::SourceFieldValue(0) | ViewerUiText::PluginFieldValue(0)
+                ViewerUiText::SourceFieldValue(0)
+                    | ViewerUiText::SourceFieldChoice(1)
+                    | ViewerUiText::PluginFieldValue(0)
             ) {
                 text.0 = long_value.to_owned();
             }
         }
     }
 
-    for (name, screen, is_well) in [
+    for (name, screen, is_field) in [
         (
             "sources",
-            ViewerUiPanel::StartOverlay,
+            ViewerUiPanel::PausePage(PauseScreen::CatalogOptions),
             (|panel: &ViewerUiPanel| {
                 matches!(panel, ViewerUiPanel::SourceFieldPart(0, FieldPart::Well))
             }) as fn(&ViewerUiPanel) -> bool,
         ),
         (
+            "sources, a choice",
+            ViewerUiPanel::PausePage(PauseScreen::CatalogOptions),
+            |panel| matches!(panel, ViewerUiPanel::SourceFieldPart(1, FieldPart::Combo)),
+        ),
+        (
             "plugins",
-            ViewerUiPanel::PausePlugins,
+            ViewerUiPanel::PausePage(PauseScreen::Plugins),
             (|panel: &ViewerUiPanel| {
                 matches!(panel, ViewerUiPanel::PluginFieldPart(0, FieldPart::Well))
             }) as fn(&ViewerUiPanel) -> bool,
@@ -1016,27 +1236,108 @@ fn long_text_in_source_and_plugin_wells_stays_clipped_inside_the_panel() {
         show(&mut app, screen);
         let world = app.world_mut();
         let panel_entity = world
-            .query_filtered::<(Entity, &ViewerUiPanel), With<Chassis>>()
-            .iter(world)
-            .find(|(_, panel)| same(*panel, &screen))
-            .map(|(entity, _)| entity)
-            .expect("screen chassis");
-        let well_entity = world
             .query::<(Entity, &ViewerUiPanel)>()
             .iter(world)
-            .find(|(_, panel)| is_well(panel))
+            .find(|(_, panel)| same_panel(panel, &screen))
             .map(|(entity, _)| entity)
-            .expect("field well");
+            .expect("screen chassis");
+        let field_entity = world
+            .query::<(Entity, &ViewerUiPanel)>()
+            .iter(world)
+            .find(|(_, panel)| is_field(panel))
+            .map(|(entity, _)| entity)
+            .expect("field");
         let panel_rect = rect(world, panel_entity);
-        let well_rect = rect(world, well_entity);
+        let field_rect = rect(world, field_entity);
         assert!(
-            well_rect.width() <= 260.0,
-            "{name}: well expanded with long text to {well_rect:?}"
+            field_rect.width() <= 260.0,
+            "{name}: field expanded with long text to {field_rect:?}"
         );
         assert!(
-            well_rect.max.x <= panel_rect.max.x + 0.5,
-            "{name}: well {well_rect:?} spilled outside panel {panel_rect:?}"
+            field_rect.max.x <= panel_rect.max.x + 0.5,
+            "{name}: field {field_rect:?} spilled outside panel {panel_rect:?}"
         );
+    }
+}
+
+/// Shows `value` in the first choice on the page `screen`, drawn as `part`;
+/// the part, and its text.
+fn show_choice(
+    app: &mut App,
+    screen: PauseScreen,
+    part: crate::choice_control::FieldPart,
+    value: &str,
+) -> (Entity, Entity) {
+    let world = app.world_mut();
+    let page = world
+        .query::<(Entity, &ViewerUiPanel)>()
+        .iter(world)
+        .find(|(_, panel)| same_panel(panel, &ViewerUiPanel::PausePage(screen)))
+        .map(|(entity, _)| entity)
+        .expect("the page");
+    let shown = world
+        .query::<(Entity, &ViewerUiPanel)>()
+        .iter(world)
+        .filter(|(_, panel)| match panel {
+            ViewerUiPanel::PluginFieldPart(0, kind) | ViewerUiPanel::SourceTypePart(kind) => {
+                *kind == part
+            }
+            _ => false,
+        })
+        .map(|(entity, _)| entity)
+        .find(|entity| inside(world, *entity, page))
+        .expect("the choice");
+    world.get_mut::<Node>(shown).expect("laid out").display = Display::Flex;
+    let text = world
+        .query_filtered::<Entity, (With<Text>, With<ViewerUiText>)>()
+        .iter(world)
+        .find(|text| inside(world, *text, shown))
+        .expect("its value");
+    world.get_mut::<Text>(text).expect("its value").0 = value.to_owned();
+    show(app, ViewerUiPanel::PausePage(screen));
+    (shown, text)
+}
+
+/// A choice with a single option is plain text, which a page never squeezes
+/// out: it shows whole, on more lines when it is long.
+#[test]
+fn the_only_option_of_a_choice_shows_whole() {
+    use crate::choice_control::FieldPart;
+
+    let mut app = layout_app(UVec2::new(960, 600));
+    for screen in [PauseScreen::Plugins, PauseScreen::CatalogOptions] {
+        for (value, least) in [
+            ("Folder", 30.0),
+            ("Web gallery with paginated search results", 150.0),
+        ] {
+            let (part, text) = show_choice(&mut app, screen, FieldPart::Fixed, value);
+            let world = app.world();
+            assert_eq!(world.get::<Text>(text).expect("its value").0, value);
+            let (shown, room) = (rect(world, text), rect(world, part));
+            assert!(
+                shown.width() >= least
+                    && shown.min.x >= room.min.x - 0.5
+                    && shown.max.x <= room.max.x + 0.5,
+                "{screen:?}: {value} at {shown:?} in {room:?}"
+            );
+        }
+    }
+}
+
+/// A dropdown key is as wide as its row allows, whatever it showed before.
+#[test]
+fn a_dropdown_key_keeps_its_width_whatever_its_value() {
+    use crate::choice_control::FieldPart;
+
+    let mut app = layout_app(UVec2::new(960, 600));
+    for screen in [PauseScreen::Plugins, PauseScreen::CatalogOptions] {
+        let long = "Hardware encoder on the second graphics card";
+        let widths = [long, "On", long].map(|value| {
+            let (key, _) = show_choice(&mut app, screen, FieldPart::Combo, value);
+            rect(app.world(), key).width()
+        });
+        assert!(widths[0] >= 180.0, "{screen:?}: {widths:?}");
+        assert_eq!(widths, [widths[0]; 3], "{screen:?}");
     }
 }
 
@@ -1066,12 +1367,14 @@ mod discover_layout_tests {
     };
 
     use crate::choice_control::{DiscoverComboState, MenuCombobox};
+    use crate::control_panel::PanelFill;
     use crate::discovery_panel::math::{safe_rect, CameraSnapshot, POLE_ANCHOR_RADIUS};
     use crate::discovery_panel::pools::{
         PoolsAddDrawer, PoolsAddToggleButton, PoolsFooterAgainButton, PoolsFooterPrimaryButton,
-        PoolsFooterPrimaryLabel, PoolsFooterRankRow, PoolsFooterSummary, PoolsRightCol,
+        PoolsFooterPrimaryLabel, PoolsFooterRankRow, PoolsFooterRankToggle, PoolsFooterSummary,
         PoolsSharedFilterKind, PoolsSharedFilterSlider, PoolsSharedFilterValue,
-        PoolsSharedFiltersTrack, PoolsTrayRoot,
+        PoolsSharedFiltersTrack, PoolsTrayRoot, RunMessageText, RunMeter, RunTrayRoot,
+        SearchTrayRoot,
     };
     use crate::discovery_panel::preview::{
         PreviewCompactScoreRow, PreviewOpenAppButton, PreviewOverlayRoot, PreviewRail,
@@ -1092,12 +1395,30 @@ mod discover_layout_tests {
         DiscoveryUiAction, DiscoveryWorkspace, HeldDiscardState, Panel, ReviewTileSize,
         SceneSeedSelection, TargetPhase,
     };
-    use crate::hud_style::{HudInteraction, HudKey};
+    use crate::hud_style::{DotMatrix, HudInteraction, HudKey, HudToggle};
     use crate::input_bindings::{ControlBindings, ControlInputState};
+    use crate::menu_style::{MenuInk, MenuScrollBar, MenuScrollBody, MenuText};
     use crate::{
         update_pause_panels, update_start_panels, update_start_text, ControlPanelState,
         SourcesForm, TextEntry,
     };
+
+    /// Stands in for the scene, which gives the panel in the world its button.
+    fn give_panel_the_button(
+        mouse: crate::UiPointerInput,
+        mut pointer: ResMut<crate::DiscoverUiPointer>,
+    ) {
+        use crate::PanelButton;
+        pointer.button = if mouse.primary_just_pressed() {
+            PanelButton::Pressed
+        } else if mouse.primary_just_released() {
+            PanelButton::Released
+        } else if mouse.primary_pressed() {
+            PanelButton::Held
+        } else {
+            PanelButton::Up
+        };
+    }
 
     fn discover_app(size: UVec2, scale_factor: f32) -> App {
         let phys = UVec2::new(
@@ -1140,6 +1461,12 @@ mod discover_layout_tests {
         .init_resource::<DiscoverComboState>()
         .init_resource::<SourcesForm>()
         .add_systems(
+            PreUpdate,
+            give_panel_the_button
+                .after(bevy::input::InputSystems)
+                .before(crate::discovery_panel::apply_discover_pointer),
+        )
+        .add_systems(
             Update,
             (update_pause_panels, crate::discovery_panel::display),
         );
@@ -1178,7 +1505,6 @@ mod discover_layout_tests {
             })
             .with_children(|root| {
                 spawn_pause_overlay(root);
-                spawn_start_overlay(root);
                 crate::discovery_panel::spawn_entry(root);
             });
         app.world_mut().flush();
@@ -1474,7 +1800,7 @@ mod discover_layout_tests {
 
                 let world = app.world_mut();
                 let modal_entity = world
-                    .query_filtered::<(Entity, &ViewerUiPanel), With<Chassis>>()
+                    .query::<(Entity, &ViewerUiPanel)>()
                     .iter(world)
                     .find(|(_, p)| matches!(p, ViewerUiPanel::Discover))
                     .map(|(e, _)| e)
@@ -1704,6 +2030,143 @@ mod discover_layout_tests {
         }
     }
 
+    /// The page's scrolling body around `entity`, and whether its bar shows.
+    fn scrolling_body(world: &mut World, entity: Entity) -> (Entity, bool) {
+        let mut parents = world.query::<&ChildOf>();
+        let body = parents
+            .query(world)
+            .iter_ancestors(entity)
+            .find(|node| world.get::<MenuScrollBody>(*node).is_some())
+            .expect("inside a scrolling body");
+        let frame = world.get::<ChildOf>(body).unwrap().parent();
+        let shows_bar = world.get::<Children>(frame).unwrap().iter().any(|part| {
+            world.get::<MenuScrollBar>(part).is_some()
+                && world.get::<Node>(part).unwrap().display == Display::Flex
+        });
+        (body, shows_bar)
+    }
+
+    #[test]
+    fn discover_pools_scrolls_as_one_under_a_bar_when_narrow() {
+        let mut app = discover_app(UVec2::new(960, 600), 1.0);
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .open_discovery();
+        {
+            let mut panel = app.world_mut().resource_mut::<Panel>();
+            panel.offer = sample_offer(true);
+            panel.workspace = DiscoveryWorkspace::Pools;
+            panel.pools.pools = (0..8)
+                .map(|index| sample_pool(&format!("p{index}"), false, true, false))
+                .collect();
+        }
+        settle(&mut app);
+        // Nothing here works out what is visible, and hidden bodies are left
+        // as they are.
+        let world = app.world_mut();
+        for mut visibility in world.query::<&mut InheritedVisibility>().iter_mut(world) {
+            *visibility = InheritedVisibility::VISIBLE;
+        }
+        settle(&mut app);
+        let world = app.world_mut();
+        let trays = [
+            world
+                .query_filtered::<Entity, With<PoolsTrayRoot>>()
+                .single(world)
+                .unwrap(),
+            world
+                .query_filtered::<Entity, With<SearchTrayRoot>>()
+                .single(world)
+                .unwrap(),
+            world
+                .query_filtered::<Entity, With<RunTrayRoot>>()
+                .single(world)
+                .unwrap(),
+        ];
+        let [pools, search, run] = trays.map(|tray| scrolling_body(world, tray));
+        assert_eq!((pools, search), (search, run), "one body holds all");
+        assert!(pools.1, "it is cut short, and its bar says so");
+
+        // In a wide window Search and Run have a column of their own again.
+        world.resource_mut::<Panel>().compact = false;
+        let mut windows = world.query::<&mut Window>();
+        windows
+            .single_mut(world)
+            .unwrap()
+            .resolution
+            .set(1600.0, 1000.0);
+        settle(&mut app);
+        let world = app.world_mut();
+        let [pools, search, run] = trays.map(|tray| scrolling_body(world, tray).0);
+        assert_eq!(search, run);
+        assert_ne!(pools, search);
+    }
+
+    #[test]
+    fn discover_budgets_are_progress_bars_and_a_failed_search_is_an_error() {
+        let mut app = discover_app(UVec2::new(1600, 1000), 1.0);
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .open_discovery();
+        let budget = CrawlBudget::default();
+        {
+            let mut panel = app.world_mut().resource_mut::<Panel>();
+            panel.offer = sample_offer(true);
+            panel.workspace = DiscoveryWorkspace::Pools;
+            panel.pools.pools = vec![sample_pool("p1", false, true, false)];
+            panel.pools.job = Some(DiscoveryJob {
+                task_id: "j1".into(),
+                usage: CrawlUsage {
+                    pages: budget.pages / 2,
+                    ..default()
+                },
+                budget,
+                elapsed_ms: 2000,
+                staged: 0,
+                skipped: 0,
+                message: String::new(),
+                finished: true,
+                cancelled: false,
+                error: Some("The host is gone".into()),
+                pools: vec![],
+            });
+        }
+        settle(&mut app);
+        let world = app.world_mut();
+        let meters: Vec<(Entity, usize, Val)> = world
+            .query::<(Entity, &RunMeter, &Node)>()
+            .iter(world)
+            .map(|(entity, meter, node)| (entity, meter.0, node.width))
+            .collect();
+        assert_eq!(meters.len(), 3);
+        for (entity, meter, width) in meters {
+            assert!(world.get::<DotMatrix>(entity).is_none(), "no slider");
+            assert_eq!(
+                world.get::<PanelFill>(entity),
+                Some(&PanelFill::Progress),
+                "drawn as the task list draws progress"
+            );
+            let share = if meter == 0 {
+                (budget.pages / 2) as f32 / budget.pages as f32
+            } else {
+                0.0
+            };
+            assert_eq!(width, Val::Percent(share * 100.0), "budget {meter}");
+        }
+        let (message, style) = world
+            .query_filtered::<(&Text, &MenuText), With<RunMessageText>>()
+            .single(world)
+            .unwrap();
+        assert_eq!(message.0, "The host is gone");
+        assert_eq!(style.ink, Some(MenuInk::Error));
+
+        let rank = world
+            .query_filtered::<&HudToggle, With<PoolsFooterRankToggle>>()
+            .single(world)
+            .unwrap();
+        assert_eq!(rank.accent, HudToggle::default().accent);
+    }
+
     #[test]
     fn discover_pools_zero_drawer_compact_order_mid_run_review_and_zero_end() {
         let mut app = discover_app(UVec2::new(960, 540), 1.0);
@@ -1743,7 +2206,7 @@ mod discover_layout_tests {
                 .single(world)
                 .unwrap();
             let right_e = world
-                .query_filtered::<Entity, With<PoolsRightCol>>()
+                .query_filtered::<Entity, With<SearchTrayRoot>>()
                 .single(world)
                 .unwrap();
             let pr = logical_rect(world, pools_e);
@@ -2045,18 +2508,18 @@ mod discover_layout_tests {
     fn discover_capability_gating_matches_all_four_section_9_rows() {
         let mut app = discover_app(UVec2::new(1440, 900), 1.0);
 
-        // Row 1: no crawlers -> catalog Discover entry hidden.
+        // Row 1: no crawlers -> the page list's Discover entry dims.
         app.world_mut().resource_mut::<Panel>().offer = DiscoveryOffer::default();
         settle(&mut app);
         {
             let world = app.world_mut();
-            let entry_node = world
-                .query::<(&Node, &ViewerUiButton)>()
+            let is_dimmed = world
+                .query_filtered::<(&HudKey, &ViewerUiButton), With<PageListKey>>()
                 .iter(world)
                 .find(|(_, b)| matches!(b, ViewerUiButton::Discover(_)))
-                .map(|(n, _)| n.display)
+                .map(|(key, _)| key.disabled)
                 .unwrap();
-            assert_eq!(entry_node, Display::None);
+            assert!(is_dimmed);
         }
 
         // Row 2: crawlers present, semantic_target = false -> Target tab, Rank toggle, Sort, tile Line 2 all hidden.
@@ -2074,7 +2537,7 @@ mod discover_layout_tests {
         {
             let world = app.world_mut();
             let entry_node = world
-                .query::<(&Node, &ViewerUiButton)>()
+                .query_filtered::<(&Node, &ViewerUiButton), Without<PageListKey>>()
                 .iter(world)
                 .find(|(_, b)| matches!(b, ViewerUiButton::Discover(_)))
                 .map(|(n, _)| n.display)
@@ -2182,16 +2645,6 @@ mod discover_layout_tests {
         app.world_mut()
             .resource_mut::<PauseMenuState>()
             .open_discovery();
-        let w = app.world_mut();
-        let all: Vec<Entity> = w
-            .query::<(Entity, &ViewerUiPanel)>()
-            .iter(w)
-            .filter(|(_, p)| matches!(p, ViewerUiPanel::StartOverlay))
-            .map(|(e, _)| e)
-            .collect();
-        for e in all {
-            w.despawn(e);
-        }
         app
     }
 
@@ -3140,6 +3593,111 @@ mod discover_layout_tests {
         }
     }
 
+    /// Taps `key` with its real event.
+    fn rv_tap(app: &mut App, key_code: KeyCode) {
+        use bevy::input::keyboard::{Key, KeyboardInput, NativeKey};
+        for state in [
+            bevy::input::ButtonState::Pressed,
+            bevy::input::ButtonState::Released,
+        ] {
+            app.world_mut().write_message(KeyboardInput {
+                key_code,
+                logical_key: Key::Unidentified(NativeKey::Unidentified),
+                state,
+                text: None,
+                repeat: false,
+                window: Entity::PLACEHOLDER,
+            });
+            settle(app);
+        }
+    }
+
+    #[test]
+    fn the_arrows_bring_each_picture_into_view_and_ring_it_while_the_grid_has_them() {
+        let mut app = rv_review(UVec2::new(1440, 900), 100);
+        app.add_systems(
+            PreUpdate,
+            crate::update_control_input_state.after(bevy::input::InputSystems),
+        );
+        let ringed = |app: &mut App| -> Vec<(String, Rect)> {
+            let world = app.world_mut();
+            let shown: Vec<_> = world
+                .query::<(Entity, &ReviewTileSlot, &Outline, &Node)>()
+                .iter(world)
+                .filter(|(_, _, outline, node)| {
+                    node.display != Display::None && outline.width.ne(&Val::Px(0.0))
+                })
+                .map(|(entity, slot, ..)| (entity, slot.digest.clone()))
+                .collect();
+            shown
+                .into_iter()
+                .map(|(entity, digest)| (digest, logical_rect(world, entity)))
+                .collect()
+        };
+        let viewport = rv_one::<crate::discovery_panel::review::ReviewGridViewport>(&mut app);
+        let view = logical_rect(app.world(), viewport);
+        for (key, count) in [(KeyCode::ArrowDown, 8), (KeyCode::ArrowUp, 8)] {
+            for step in 0..count {
+                rv_tap(&mut app, key);
+                let shown = ringed(&mut app);
+                let [(digest, rect)] = &shown[..] else {
+                    panic!("{key:?} {step}: one picture has the ring, not {shown:?}");
+                };
+                assert!(
+                    rect.min.y >= view.min.y - 0.5 && rect.max.y <= view.max.y + 0.5,
+                    "{key:?} {step}: {digest} at {rect:?} is out of {view:?}"
+                );
+            }
+        }
+        let focused = |app: &App| {
+            let review = &app.world().resource::<Panel>().review;
+            review.focused_digest.clone()
+        };
+        let before = focused(&app);
+        assert!(before.is_some());
+        rv_tap(&mut app, KeyCode::Tab);
+        assert!(
+            ringed(&mut app).is_empty(),
+            "the ring is on another control"
+        );
+        rv_tap(&mut app, KeyCode::ArrowDown);
+        assert_eq!(focused(&app), before, "and the arrows are its");
+    }
+
+    #[test]
+    fn the_close_key_keeps_the_ring_the_keyboard_gave_it() {
+        let mut app = rv_review(UVec2::new(1440, 900), 4);
+        let theme = app.world().resource::<crate::hud_style::HudTheme>().clone();
+        let world = app.world_mut();
+        let close = world
+            .query::<(Entity, &ViewerUiButton, &crate::hover_tip::HoverTip)>()
+            .iter(world)
+            .find(|(_, button, tip)| {
+                matches!(button, ViewerUiButton::PauseResume) && tip.0.starts_with("Close Discover")
+            })
+            .map(|(entity, ..)| entity)
+            .unwrap();
+        let outline = |app: &App| *app.world().get::<Outline>(close).unwrap();
+        let resting = outline(&app);
+        assert_ne!(resting.width, Val::Px(0.0), "it has a rim of its own");
+        for _ in 0..80 {
+            rv_tap(&mut app, KeyCode::Tab);
+            if app.world().resource::<crate::MenuFocus>().shows(close) {
+                break;
+            }
+        }
+        for frame in 0..4 {
+            assert_eq!(
+                outline(&app).offset,
+                Val::Px(theme.focus.offset_px),
+                "frame {frame}"
+            );
+            app.update();
+        }
+        rv_tap(&mut app, KeyCode::Tab);
+        assert_eq!(outline(&app), resting);
+    }
+
     #[test]
     fn preview_keeps_the_scrolled_review_grid_stable_behind_it() {
         use crate::discovery_panel::review::ReviewGridPoolMeta;
@@ -3151,7 +3709,7 @@ mod discover_layout_tests {
             .query::<(&MenuScrollBody, &ComputedNode, &mut ScrollPosition)>()
             .iter_mut(world)
         {
-            if body.0 == crate::PauseScreen::Discover && node.size().x > 0.0 {
+            if *body == MenuScrollBody::Discover && node.size().x > 0.0 {
                 scroll.y = 540.0;
             }
         }
@@ -3193,6 +3751,33 @@ mod discover_layout_tests {
         settle(&mut app);
         app.world_mut().resource_mut::<Panel>().actions.clear();
         app
+    }
+
+    #[test]
+    fn the_keyboard_ring_replaces_that_of_a_clicked_source_well() {
+        use crate::discovery_panel::preview::PreviewSourceWell;
+        let mut app = rv_preview_long_url(UVec2::new(1600, 1000));
+        let theme = app.world().resource::<crate::hud_style::HudTheme>();
+        let ring = crate::hud_style::ui_color(theme.focus.ring);
+        let ringed = |app: &mut App| -> Vec<Entity> {
+            let world = app.world_mut();
+            world
+                .query::<(Entity, &Outline)>()
+                .iter(world)
+                .filter(|(_, outline)| outline.color == ring)
+                .map(|(entity, _)| entity)
+                .collect()
+        };
+        let well = rv_one::<PreviewSourceWell>(&mut app);
+        rv_click(&mut app, well, 2);
+        assert_eq!(ringed(&mut app), [well]);
+        for step in 0..4 {
+            rv_tap(&mut app, KeyCode::Tab);
+            let rings = ringed(&mut app);
+            assert_eq!(rings.len(), 1, "Tab {step}: {rings:?}");
+            let focus = app.world().resource::<crate::MenuFocus>();
+            assert!(focus.shows(rings[0]), "Tab {step}");
+        }
     }
 
     #[test]
@@ -4064,26 +4649,15 @@ mod discover_layout_tests {
                 custom_detail.is_some_and(|detail| detail.contains("{url}")),
                 "Custom crawler must surface its detail caption: {custom_detail:?}"
             );
-            let mut value_styles =
-                world.query::<(Entity, &Text, &crate::menu_style::MenuText, &ViewerUiText)>();
-            let custom_placeholder =
-                value_styles
-                    .iter(world)
-                    .find_map(|(entity, text, style, kind)| match kind {
-                        ViewerUiText::SourceFieldValue(2)
-                            if descendant_of(world, entity, drawer) =>
-                        {
-                            Some((text.0.clone(), style.ink))
-                        }
-                        _ => None,
-                    });
-            assert_eq!(
-                custom_placeholder,
-                Some((
-                    "e.g. gallery-dl -G {url}".to_owned(),
-                    Some(crate::menu_style::MenuInk::MUTED),
-                ))
-            );
+            let custom_hint = world
+                .query::<(Entity, &crate::text_field_view::TextFieldViewport)>()
+                .iter(world)
+                .find(|(entity, field)| {
+                    field.binding == crate::text_field_view::TextFieldBinding::SourceField(2)
+                        && descendant_of(world, *entity, drawer)
+                })
+                .map(|(_, field)| field.hint());
+            assert_eq!(custom_hint, Some("e.g. gallery-dl -G {url}"));
         }
         {
             let mut form = app.world_mut().resource_mut::<SourcesForm>();
@@ -4239,12 +4813,12 @@ mod discover_layout_tests {
         };
         app.world_mut()
             .resource_mut::<PauseMenuState>()
-            .open_catalog_options_screen();
+            .open_page(PauseScreen::CatalogOptions);
         settle(&mut app);
         assert_eq!(
             panel_display(&mut app, |panel| matches!(
                 panel,
-                ViewerUiPanel::StartOverlay
+                ViewerUiPanel::PausePage(PauseScreen::CatalogOptions)
             )),
             Display::Flex
         );
@@ -4255,7 +4829,7 @@ mod discover_layout_tests {
         assert_eq!(
             panel_display(&mut app, |panel| matches!(
                 panel,
-                ViewerUiPanel::StartOverlay
+                ViewerUiPanel::PausePage(PauseScreen::CatalogOptions)
             )),
             Display::None,
             "Catalog overlay stays closed while Discover is open"
@@ -5482,7 +6056,6 @@ mod discover_layout_tests {
         {
             let mut pointer = app.world_mut().resource_mut::<crate::DiscoverUiPointer>();
             pointer.cursor = Some(tile_center);
-            pointer.over_ui = true;
         }
         let win = set_primary_window_cursor(&mut app, tile_center);
         // Raw right-mouse press must NOT open the tile menu in 3D mode (camera look owns it).
@@ -5534,7 +6107,6 @@ mod discover_layout_tests {
         {
             let mut pointer = app.world_mut().resource_mut::<crate::DiscoverUiPointer>();
             pointer.cursor = Some(vp_center);
-            pointer.over_ui = true;
         }
         let win = set_primary_window_cursor(&mut app, vp_center);
         app.world_mut().write_message(MouseButtonInput {
@@ -5691,8 +6263,6 @@ mod discover_layout_tests {
             let mut pointer = app.world_mut().resource_mut::<crate::DiscoverUiPointer>();
             pointer.cursor = Some(button_center);
             pointer.pressed = None;
-            pointer.over_ui = false;
-            pointer.ui_click = false;
         }
         use bevy::input::{mouse::MouseButtonInput, ButtonState};
         let win = {
@@ -5714,7 +6284,6 @@ mod discover_layout_tests {
                 Some(Interaction::Pressed)
             );
             assert_eq!(pointer.pressed, Some(button), "pressed node is remembered");
-            assert!(pointer.over_ui, "an interactive button owns the pointer");
             let relative = world.get::<RelativeCursorPosition>(button).unwrap();
             assert!(relative.cursor_over);
             assert!(relative
@@ -5733,7 +6302,6 @@ mod discover_layout_tests {
                 Some(Interaction::Hovered)
             );
             assert_eq!(pointer.pressed, Some(button));
-            assert!(pointer.over_ui);
         }
 
         // Moving onto the panel's own background still keeps pointer ownership
@@ -5746,10 +6314,6 @@ mod discover_layout_tests {
         {
             let world = app.world();
             let pointer = world.resource::<crate::DiscoverUiPointer>();
-            assert!(
-                pointer.over_ui,
-                "panel background claims pointer so clicks don't leak into the world"
-            );
             assert_eq!(
                 pointer.pressed,
                 Some(button),
@@ -5776,27 +6340,28 @@ mod discover_layout_tests {
             None
         );
 
-        // Even at the outermost corner of the opaque gallery quad (outside any
-        // rounded/chamfered node bounds), a surface hit still claims `over_ui`
-        // so clicks and scroll cannot leak through to the scene behind it.
-        {
-            let mut pointer = app.world_mut().resource_mut::<crate::DiscoverUiPointer>();
-            pointer.cursor = Some(Vec2::new(0.5, 0.5));
-        }
+        // The in-world panel fills the quad right up to its outer edge.
+        app.world_mut()
+            .resource_mut::<crate::DiscoverUiPointer>()
+            .cursor = Some(Vec2::splat(0.5));
         app.update();
-        {
-            let world = app.world();
-            let pointer = world.resource::<crate::DiscoverUiPointer>();
-            assert!(
-                pointer.over_ui,
-                "opaque gallery quad corner still claims pointer ownership"
-            );
+        assert_eq!(
+            app.world().get::<Interaction>(panel).copied(),
+            Some(Interaction::Hovered)
+        );
+        assert_eq!(
+            app.world().get::<Interaction>(button).copied(),
+            Some(Interaction::None)
+        );
+
+        // A held pointer can follow the surface plane outside its bounds.
+        app.world_mut()
+            .resource_mut::<crate::DiscoverUiPointer>()
+            .cursor = Some(Vec2::new(-0.5, 0.5));
+        app.update();
+        for node in [button, panel] {
             assert_eq!(
-                world.get::<Interaction>(button).copied(),
-                Some(Interaction::None)
-            );
-            assert_eq!(
-                world.get::<Interaction>(panel).copied(),
+                app.world().get::<Interaction>(node).copied(),
                 Some(Interaction::None)
             );
         }
@@ -5809,7 +6374,6 @@ mod discover_layout_tests {
         {
             let world = app.world();
             let pointer = world.resource::<crate::DiscoverUiPointer>();
-            assert!(!pointer.over_ui);
             assert_eq!(pointer.pressed, None);
             assert_eq!(
                 world.get::<Interaction>(panel).copied(),
@@ -6302,7 +6866,6 @@ mod discover_layout_tests {
 
         let mut app = discover_in(true);
         app.insert_resource(crate::NavigationSettings::new(10.0, 10.0))
-            .init_resource::<crate::DebugSettings>()
             .init_resource::<crate::PerformanceMetrics>()
             .init_resource::<PluginUiSurfaces>();
         app.world_mut()
@@ -6330,9 +6893,6 @@ mod discover_layout_tests {
                 .resource_mut::<crate::NavigationSettings>()
                 .speed_pill_expanded = true;
             world
-                .resource_mut::<crate::DebugSettings>()
-                .debug_pill_expanded = true;
-            world
                 .resource_mut::<crate::PerformanceMetrics>()
                 .metrics_pill_expanded = true;
             world
@@ -6345,7 +6905,6 @@ mod discover_layout_tests {
                 world
                     .resource::<crate::NavigationSettings>()
                     .speed_pill_expanded,
-                world.resource::<crate::DebugSettings>().debug_pill_expanded,
                 world
                     .resource::<crate::PerformanceMetrics>()
                     .metrics_pill_expanded,
@@ -6357,24 +6916,23 @@ mod discover_layout_tests {
         };
         expand(&mut app);
         settle(&mut app);
-        assert_eq!(expanded(&app), [true; 4], "closed Discover leaves drawers");
+        assert_eq!(expanded(&app), [true; 3], "closed Discover leaves drawers");
         for _ in 0..2 {
             app.world_mut()
                 .resource_mut::<PauseMenuState>()
                 .open_discovery();
             settle(&mut app);
-            assert_eq!(expanded(&app), [false; 4]);
+            assert_eq!(expanded(&app), [false; 3]);
             // Opened again by hand, they stay open while Discover is.
             expand(&mut app);
             settle(&mut app);
-            assert_eq!(expanded(&app), [true; 4]);
+            assert_eq!(expanded(&app), [true; 3]);
         }
 
         let written = |app: &App| {
             let world = app.world();
             [
                 world.get_resource_change_ticks::<crate::NavigationSettings>(),
-                world.get_resource_change_ticks::<crate::DebugSettings>(),
                 world.get_resource_change_ticks::<crate::PerformanceMetrics>(),
                 world.get_resource_change_ticks::<PluginUiSurfaces>(),
             ]
@@ -6456,4 +7014,222 @@ mod discover_layout_tests {
             assert_eq!((key.selected, key.disabled), (selected, !selected));
         }
     }
+}
+
+/// Every text box in the interface, on whatever page, says what it is for in
+/// one ink that is dimmer than typed text, in every theme.
+#[test]
+fn every_text_box_shows_its_hint_dimmer_than_typed_text_in_every_theme() {
+    use crate::hud_style::{ui_color, HudTheme};
+    use crate::plugin_surfaces::wcag_contrast_ratio;
+    use crate::text_field_view::{
+        sync_text_field_views, TextFieldBinding, TextFieldHint, TextFieldViewport,
+    };
+    use crate::{ControlPanelState, TextEntryTarget};
+    use bevy::ecs::system::RunSystemOnce;
+    use spatial_theme::{Theme, ThemeRegistry};
+
+    for preset in ThemeRegistry::IDS {
+        let theme = ThemeRegistry::get(preset).expect("a preset");
+        let mut app = layout_fixture();
+        crate::spawn_viewer_ui(&mut app.world_mut().commands());
+        app.world_mut().flush();
+        app.world_mut().insert_resource(HudTheme(theme.clone()));
+        let mut panel = ControlPanelState::default();
+        panel.apply_panel(
+            serde_json::from_value(serde_json::json!({
+                "revision": 1,
+                "widgets": [{
+                    "kind": "text", "id": "prompt", "label": "Prompt", "value": "",
+                    "placeholder": "Describe an image"
+                }]
+            }))
+            .expect("a panel with a text box"),
+            0,
+            0,
+        );
+        app.insert_resource(panel);
+        app.world_mut()
+            .run_system_once(crate::rebuild_control_widgets)
+            .unwrap();
+        app.world_mut()
+            .run_system_once(crate::update_control_text)
+            .unwrap();
+        for _ in 0..2 {
+            app.update();
+            app.world_mut()
+                .run_system_once(sync_text_field_views)
+                .unwrap();
+        }
+
+        let world = app.world_mut();
+        let fields: Vec<(TextFieldBinding, Entity, Entity)> = world
+            .query::<(&TextFieldViewport, &Children)>()
+            .iter(world)
+            .map(|(field, children)| {
+                let hint = children
+                    .iter()
+                    .find(|child| world.get::<TextFieldHint>(*child).is_some())
+                    .expect("every box has a hint node");
+                (field.binding.clone(), field.text, hint)
+            })
+            .collect();
+        for expected in [
+            TextFieldBinding::Entry(TextEntryTarget::Search),
+            TextFieldBinding::Entry(TextEntryTarget::FolderName),
+            TextFieldBinding::Entry(TextEntryTarget::ControlsFilter),
+            TextFieldBinding::Entry(TextEntryTarget::PluginSpec),
+            TextFieldBinding::Entry(TextEntryTarget::SessionCommand),
+            TextFieldBinding::Entry(TextEntryTarget::DiscoveryQuery),
+            TextFieldBinding::Entry(TextEntryTarget::TargetPole(0)),
+            TextFieldBinding::SourceField(0),
+            TextFieldBinding::PluginField(0),
+            TextFieldBinding::ControlPanel("prompt".into()),
+        ] {
+            assert!(
+                fields.iter().any(|(binding, ..)| *binding == expected),
+                "{preset}: no box for {expected:?}"
+            );
+        }
+        let contrast = |theme: &Theme, ink| wcag_contrast_ratio(ink, theme.surface.sunken.bottom);
+        assert!(
+            contrast(&theme, theme.ink.muted) < 0.7 * contrast(&theme, theme.ink.primary),
+            "{preset}: hints read as bright as typed text"
+        );
+        for (binding, text, hint) in fields {
+            let color = |entity| world.get::<TextColor>(entity).expect("styled").0;
+            assert_eq!(
+                color(hint),
+                ui_color(theme.ink.muted),
+                "{preset}: {binding:?}"
+            );
+            assert_eq!(
+                color(text),
+                ui_color(theme.ink.primary),
+                "{preset}: {binding:?}"
+            );
+            assert_eq!(
+                world.get::<Text>(text).unwrap().0,
+                "",
+                "{preset}: {binding:?} types its hint into the value"
+            );
+            let from_schema = matches!(
+                binding,
+                TextFieldBinding::SourceField(_) | TextFieldBinding::PluginField(_)
+            );
+            if !from_schema {
+                assert_eq!(
+                    world.get::<Node>(hint).unwrap().display,
+                    Display::Flex,
+                    "{preset}: {binding:?} says nothing while empty"
+                );
+                assert!(!world.get::<Text>(hint).unwrap().0.is_empty());
+            }
+        }
+    }
+}
+
+/// Long names and errors on the HUD used to run under what is beside them, or
+/// off both ends of their pill.
+#[test]
+fn long_hud_texts_end_in_an_ellipsis_where_their_room_ends() {
+    use crate::session_hud::{fit_session_popover, SessionPillLane, SessionPillText, SessionText};
+    use crate::{
+        update_control_text, update_session_hud, ControlPanelState, LayoutAudit, LayoutFaultKind,
+        SessionHudState,
+    };
+    use bevy::ecs::system::RunSystemOnce;
+    use bevy::ui::UiSystems;
+    use spatial_api::{TaskEntry, TaskState, TaskSummary};
+
+    let long = "2026-10-04_long-exposure-harbor-at-dusk_final-selection_v12_color-graded";
+    let mut app = layout_fixture();
+    crate::spawn_viewer_ui(&mut app.world_mut().commands());
+    app.world_mut().flush();
+    let world = app.world_mut();
+    *world.query::<&mut Camera>().single_mut(world).unwrap() = layout_camera(UVec2::new(1280, 720));
+    let mut lanes = world.query_filtered::<&mut Node, With<SessionPillLane>>();
+    let mut lane = lanes.single_mut(world).unwrap();
+    lane.left = Val::Px(340.0);
+    lane.width = Val::Px(600.0);
+    let mut catalog = ControlPanelState::default();
+    catalog.apply_panel(
+        serde_json::from_value(serde_json::json!({ "revision": 1, "title": long })).unwrap(),
+        0,
+        0,
+    );
+    app.insert_resource(catalog)
+        .insert_resource(SessionHudState {
+            status: Some(format!("Reconnecting: {}", [long; 4].join(" "))),
+            tasks: Some(TaskSummary {
+                rev: 1,
+                running: 1,
+                tasks: vec![TaskEntry {
+                    id: "read".into(),
+                    label: format!("Reading {long}"),
+                    state: TaskState::Paused,
+                    done: 1_204,
+                    total: 1_482_310,
+                    lane: "gpu".into(),
+                    can_pause: true,
+                    ..default()
+                }],
+                ..default()
+            }),
+            popover_open: true,
+            ..default()
+        })
+        .add_systems(Update, (update_session_hud, update_control_text))
+        .add_systems(
+            PostUpdate,
+            (
+                fit_session_popover.before(UiSystems::Prepare),
+                inherit_visibility,
+                crate::hud_chrome::style_ink,
+            ),
+        );
+    for _ in 0..6 {
+        app.update();
+    }
+
+    let world = app.world_mut();
+    let mut shown: Vec<String> = world
+        .query_filtered::<&Text, With<SessionPillText>>()
+        .iter(world)
+        .map(|text| text.0.clone())
+        .collect();
+    shown.extend(
+        world
+            .query::<(&SessionText, &Text)>()
+            .iter(world)
+            .filter(|(kind, _)| **kind == SessionText::Label(0))
+            .map(|(_, text)| text.0.clone()),
+    );
+    shown.extend(
+        world
+            .query::<(&ViewerUiText, &Text)>()
+            .iter(world)
+            .filter(|(kind, _)| matches!(kind, ViewerUiText::ControlPanelSummary))
+            .map(|(_, text)| text.0.clone()),
+    );
+    assert_eq!(shown.len(), 3);
+    for text in &shown {
+        assert!(
+            text.ends_with('\u{2026}'),
+            "{text:?} is not cut to its room"
+        );
+    }
+    let faults = world
+        .run_system_once(|audit: LayoutAudit| audit.faults())
+        .unwrap();
+    let long_faults: Vec<_> = faults
+        .iter()
+        .filter(|fault| {
+            matches!(
+                fault.kind,
+                LayoutFaultKind::CutText | LayoutFaultKind::OverlappingText
+            ) && fault.what.contains("2026-10-04")
+        })
+        .collect();
+    assert!(long_faults.is_empty(), "{long_faults:?}");
 }

@@ -35,42 +35,22 @@ use crate::{
     session_stream::SessionStreamTask, ExplorerScene,
 };
 
-/// What a finished request brings back.
+/// What a finished request brings back. The request itself says what for.
 enum Outcome {
     List(Result<PluginsListResponse, String>),
-    Preview {
-        plugin_id: String,
-        op: PluginPreviewOp,
-        result: Result<PluginPreviewResponse, String>,
-    },
-    PlanPreview {
-        plan_id: String,
-        result: Result<PluginPreviewResponse, String>,
-    },
-    RollbackPreview(Result<PluginPreviewResponse, String>),
+    Preview(Result<PluginPreviewResponse, String>),
     Resolved(Result<PluginResolveResponse, String>),
     /// One event of a streamed install.
     Install(PluginInstallEvent),
     /// The install stream ended, with how.
     InstallEnded(Result<(), String>),
-    Changed {
-        message: String,
-        result: Result<PluginsListResponse, String>,
-    },
-    Configured {
-        plugin_id: String,
-        result: Result<PluginsListResponse, String>,
-    },
-    Logs {
-        plugin_id: String,
-        result: Result<Vec<String>, String>,
-    },
+    Changed(Result<PluginsListResponse, String>),
+    Logs(Result<Vec<String>, String>),
 }
 
 struct InFlight {
+    request: PluginsRequest,
     outcome: Receiver<Outcome>,
-    /// A log refresh, which the screen does not wait on.
-    quiet: bool,
 }
 
 /// Thin client helper for viewer-side plugin endpoints, verified `.wasm`
@@ -823,30 +803,22 @@ fn run(client: SpatialApiClient, request: PluginsRequest, emit: &mut dyn FnMut(O
     let outcome = match request {
         PluginsRequest::List => Outcome::List(client.list_plugins()),
         PluginsRequest::Preview { plugin_id, op } => {
-            let result = client.preview_plugins(&PluginPreviewRequest {
+            Outcome::Preview(client.preview_plugins(&PluginPreviewRequest {
                 op,
-                plugin_ids: vec![plugin_id.clone()],
+                plugin_ids: vec![plugin_id],
                 plan_id: None,
-            });
-            Outcome::Preview {
-                plugin_id,
-                op,
-                result,
-            }
+            }))
         }
         PluginsRequest::PreviewPlan {
             plan_id,
             plugin_ids,
-        } => Outcome::PlanPreview {
-            result: client.preview_plugins(&PluginPreviewRequest {
-                op: PluginPreviewOp::Update,
-                plugin_ids,
-                plan_id: Some(plan_id.clone()),
-            }),
-            plan_id,
-        },
+        } => Outcome::Preview(client.preview_plugins(&PluginPreviewRequest {
+            op: PluginPreviewOp::Update,
+            plugin_ids,
+            plan_id: Some(plan_id),
+        })),
         PluginsRequest::PreviewRollback => {
-            Outcome::RollbackPreview(client.preview_plugins(&PluginPreviewRequest {
+            Outcome::Preview(client.preview_plugins(&PluginPreviewRequest {
                 op: PluginPreviewOp::Rollback,
                 plugin_ids: Vec::new(),
                 plan_id: None,
@@ -861,34 +833,23 @@ fn run(client: SpatialApiClient, request: PluginsRequest, emit: &mut dyn FnMut(O
             });
             Outcome::InstallEnded(result)
         }
-        PluginsRequest::Uninstall { plugin_id } => Outcome::Changed {
-            message: format!("Uninstalled {plugin_id}."),
-            result: client.uninstall_plugin(&plugin_id, false),
-        },
-        PluginsRequest::Rollback => Outcome::Changed {
-            message: "Rolled back to the previous plugin set.".to_owned(),
-            result: client.rollback_plugins(),
-        },
-        PluginsRequest::Enable { plugin_id } => Outcome::Changed {
-            message: format!("Enabled {plugin_id}."),
-            result: client.enable_plugin(&plugin_id),
-        },
-        PluginsRequest::Disable { plugin_id, cascade } => Outcome::Changed {
-            message: format!("Disabled {plugin_id}."),
-            result: client.disable_plugin(&plugin_id, cascade),
-        },
-        PluginsRequest::Restart { plugin_id } => Outcome::Changed {
-            message: format!("Restarted {plugin_id}."),
-            result: client.restart_plugin(&plugin_id),
-        },
-        PluginsRequest::Configure { plugin_id, values } => Outcome::Configured {
-            result: client.configure_plugin(&plugin_id, values),
-            plugin_id,
-        },
-        PluginsRequest::Logs { plugin_id } => Outcome::Logs {
-            result: client.plugin_logs(&plugin_id).map(|logs| logs.lines),
-            plugin_id,
-        },
+        PluginsRequest::Uninstall { plugin_id } => {
+            Outcome::Changed(client.uninstall_plugin(&plugin_id, false))
+        }
+        PluginsRequest::Rollback => Outcome::Changed(client.rollback_plugins()),
+        PluginsRequest::Enable { plugin_id } => Outcome::Changed(client.enable_plugin(&plugin_id)),
+        PluginsRequest::Disable { plugin_id, cascade } => {
+            Outcome::Changed(client.disable_plugin(&plugin_id, cascade))
+        }
+        PluginsRequest::Restart { plugin_id } => {
+            Outcome::Changed(client.restart_plugin(&plugin_id))
+        }
+        PluginsRequest::Configure { plugin_id, values } => {
+            Outcome::Changed(client.configure_plugin(&plugin_id, values))
+        }
+        PluginsRequest::Logs { plugin_id } => {
+            Outcome::Logs(client.plugin_logs(&plugin_id).map(|logs| logs.lines))
+        }
     };
     emit(outcome);
 }
@@ -941,7 +902,12 @@ pub(crate) fn drive_plugins(
     if panel.connected() != connected {
         panel.set_connected(connected);
     }
-    let requests = panel.take_requests();
+    // Untouched, the page is not drawn again.
+    let requests = if panel.has_requests() {
+        panel.take_requests()
+    } else {
+        Vec::new()
+    };
     if !connected {
         // Nothing can answer; the screen says it is not connected.
         task.queue.clear();
@@ -954,47 +920,34 @@ pub(crate) fn drive_plugins(
         }
     }
 
-    let mut outcomes = Vec::new();
-    let mut ended = false;
-    let mut disconnected = false;
-    if let Some(flight) = &task.in_flight {
-        loop {
-            match flight.outcome.try_recv() {
-                Ok(outcome) => {
-                    // Install events stream in; anything else is the answer.
-                    let last = !matches!(outcome, Outcome::Install(_));
-                    outcomes.push(outcome);
-                    if last {
-                        ended = true;
-                        break;
-                    }
-                }
+    if let Some(flight) = task.in_flight.take() {
+        let mut has_ended = false;
+        while !has_ended {
+            let outcome = match flight.outcome.try_recv() {
+                Ok(outcome) => outcome,
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    ended = true;
-                    disconnected = true;
+                    panel.fail(&flight.request, "The plugin request ended unexpectedly.");
+                    has_ended = true;
                     break;
                 }
+            };
+            // Install events stream in; anything else is the answer.
+            has_ended = !matches!(outcome, Outcome::Install(_));
+            let session = session.as_deref_mut();
+            if apply_outcome(&mut panel, &arrangements, session, &flight.request, outcome) {
+                invalidate_catalogs(&mut sources, &mut item_actions);
+                task.invalidate_viewer_modules();
             }
         }
-    }
-    if ended {
-        task.in_flight = None;
-    }
-    for outcome in outcomes {
-        if apply_outcome(&mut panel, &arrangements, session.as_deref_mut(), outcome) {
-            invalidate_catalogs(&mut sources, &mut item_actions);
-            task.invalidate_viewer_modules();
+        if !has_ended {
+            task.in_flight = Some(flight);
         }
-    }
-    if disconnected {
-        panel.fail("The plugin request ended unexpectedly.");
-        panel.install_interrupted("The plugin request ended unexpectedly.");
     }
 
     if task.in_flight.is_none() {
         if let Some(request) = task.queue.pop_front() {
-            let quiet = is_quiet(&request);
+            let running = request.clone();
             let client = scene.client.clone();
             let wake = proxy.as_deref().map(|proxy| (**proxy).clone());
             let (send, outcome) = unbounded();
@@ -1006,17 +959,22 @@ pub(crate) fn drive_plugins(
                     }
                     delivered
                 };
-                run(client, request, &mut { tell });
+                run(client, running, &mut { tell });
             });
-            task.in_flight = Some(InFlight { outcome, quiet });
+            task.in_flight = Some(InFlight { request, outcome });
         }
     }
     if connected && task.viewer_plugins_supported() {
         let plugins_client = PluginsClient::new(scene.client.clone());
         task.poll_viewer_modules(&plugins_client, proxy.as_deref());
     }
-    let busy = task.in_flight.as_ref().is_some_and(|flight| !flight.quiet);
-    panel.set_busy(busy);
+    let busy = task
+        .in_flight
+        .as_ref()
+        .is_some_and(|flight| !is_quiet(&flight.request));
+    if panel.busy() != busy {
+        panel.set_busy(busy);
+    }
 }
 
 /// What the host serves for adding sources and for item menus comes from its
@@ -1026,95 +984,48 @@ fn invalidate_catalogs(sources: &mut SourcesForm, item_actions: &mut ItemActions
     item_actions.invalidate();
 }
 
-/// Shows `outcome` on the screen. Returns whether it was a change that
+/// Shows the `outcome` of `request` on the screen. Returns whether it was a change that
 /// reached the host, after which the session and the catalogs it serves are
 /// stale.
 fn apply_outcome(
     panel: &mut PluginsPanel,
     arrangements: &ArrangementStore,
     session: Option<&mut SessionStreamTask>,
+    request: &PluginsRequest,
     outcome: Outcome,
 ) -> bool {
     match outcome {
         Outcome::List(Ok(list)) => panel.show_list(list),
-        Outcome::List(Err(error)) => panel.fail(error),
-        Outcome::Preview {
-            plugin_id,
-            op: PluginPreviewOp::Uninstall,
-            result: Ok(preview),
-        } => {
-            let loss = arrangements.arrangement_loss(&preview);
-            panel.resolve_uninstall(&plugin_id, preview.blocked_by_dependents, loss.message());
-        }
-        Outcome::Preview {
-            plugin_id,
-            op,
-            result: Ok(preview),
-        } => {
-            let loss = arrangements.arrangement_loss(&preview);
-            panel.resolve_preview(
-                &plugin_id,
-                op == PluginPreviewOp::Enable,
-                reached_plugins(&preview),
-                loss.message(),
-            );
-        }
-        Outcome::PlanPreview {
-            plan_id,
-            result: Ok(preview),
-        } => {
-            let loss = arrangements.arrangement_loss(&preview);
-            panel.resolve_plan_preview(&plan_id, loss.message());
-        }
-        Outcome::PlanPreview {
-            plan_id,
-            result: Err(error),
-        } => panel.resolve_plan_preview(
-            &plan_id,
-            Some(format!("Could not check saved arrangements ({error})")),
-        ),
-        Outcome::RollbackPreview(Ok(preview)) => {
-            let loss = arrangements.arrangement_loss(&preview);
-            panel.resolve_rollback_preview(loss.message());
-        }
-        Outcome::RollbackPreview(Err(error)) => {
-            panel.fail(format!("Could not check the rollback: {error}"));
+        Outcome::Preview(Ok(preview)) => {
+            let loss = arrangements.arrangement_loss(&preview).message();
+            match request {
+                PluginsRequest::Preview {
+                    plugin_id,
+                    op: PluginPreviewOp::Uninstall,
+                } => panel.resolve_uninstall(plugin_id, preview.blocked_by_dependents, loss),
+                PluginsRequest::Preview { plugin_id, op } => {
+                    let enable = *op == PluginPreviewOp::Enable;
+                    panel.resolve_preview(plugin_id, enable, reached_plugins(&preview), loss);
+                }
+                PluginsRequest::PreviewPlan { plan_id, .. } => {
+                    panel.resolve_plan_preview(plan_id, loss);
+                }
+                _ => panel.resolve_rollback_preview(loss),
+            }
         }
         Outcome::Resolved(Ok(plan)) => panel.show_plan(plan),
-        Outcome::Resolved(Err(error)) => panel.fail(error),
         Outcome::Install(event) => panel.install_event(event),
         Outcome::InstallEnded(Ok(())) => {}
-        Outcome::InstallEnded(Err(error)) => {
-            panel.install_interrupted(error.clone());
-            panel.fail(error);
+        Outcome::Changed(Ok(list)) => panel.changed(request, list),
+        Outcome::Logs(Ok(lines)) => {
+            panel.set_logs(request.plugin_id().unwrap_or_default(), lines);
         }
-        Outcome::Preview {
-            plugin_id,
-            result: Err(error),
-            ..
-        } => panel.fail(format!("Could not check {plugin_id}: {error}")),
-        Outcome::Changed {
-            message,
-            result: Ok(list),
-        } => panel.changed(list, message),
-        Outcome::Changed {
-            result: Err(error), ..
-        } => panel.fail(error),
-        Outcome::Configured {
-            plugin_id,
-            result: Ok(list),
-        } => panel.config_saved(&plugin_id, list),
-        Outcome::Configured {
-            result: Err(error), ..
-        } => panel.fail(error),
-        Outcome::Logs {
-            plugin_id,
-            result: Ok(lines),
-        } => panel.set_logs(&plugin_id, lines),
-        Outcome::Logs {
-            plugin_id,
-            result: Err(error),
-        } => panel.fail(format!("Could not read the log of {plugin_id}: {error}")),
+        Outcome::List(Err(error))
+        | Outcome::Preview(Err(error))
+        | Outcome::Resolved(Err(error))
+        | Outcome::InstallEnded(Err(error))
+        | Outcome::Changed(Err(error))
+        | Outcome::Logs(Err(error)) => panel.fail(request, error),
     }
     let changed = panel.take_projection_refresh();
     if changed {
@@ -1180,6 +1091,19 @@ mod tests {
         panel
     }
 
+    /// Resolves to `response`, as Check updates does.
+    fn show_plan(panel: &mut PluginsPanel, response: PluginResolveResponse) {
+        panel.begin_check_updates();
+        panel.take_requests();
+        panel.show_plan(response);
+    }
+
+    fn enable(id: &str) -> PluginsRequest {
+        PluginsRequest::Enable {
+            plugin_id: id.to_owned(),
+        }
+    }
+
     #[test]
     fn a_preview_that_strands_saved_arrangements_waits_for_confirmation() {
         let mut arrangements = ArrangementStore::in_memory();
@@ -1208,11 +1132,11 @@ mod tests {
             &mut panel,
             &arrangements,
             None,
-            Outcome::Preview {
+            &PluginsRequest::Preview {
                 plugin_id: "embeddings".to_owned(),
                 op: PluginPreviewOp::Disable,
-                result: Ok(preview),
             },
+            Outcome::Preview(Ok(preview)),
         );
         let pending = panel.confirmation().expect("asks first");
         assert_eq!(pending.dependents, ["viewer-tools", "extra"]);
@@ -1235,25 +1159,29 @@ mod tests {
             .canonical_json(),
         );
         let mut panel = ready_panel(vec![summary("embeddings", true)]);
-        panel.show_plan(PluginResolveResponse {
-            plan_id: "plan-1".to_owned(),
-            lockfile_generation: 1,
-            nodes: Vec::new(),
-            disclosure: String::new(),
-            preflight_errors: vec!["pending".to_owned()],
-        });
+        show_plan(
+            &mut panel,
+            PluginResolveResponse {
+                plan_id: "plan-1".to_owned(),
+                lockfile_generation: 1,
+                nodes: Vec::new(),
+                disclosure: String::new(),
+                preflight_errors: vec!["pending".to_owned()],
+            },
+        );
         apply_outcome(
             &mut panel,
             &arrangements,
             None,
-            Outcome::PlanPreview {
+            &PluginsRequest::PreviewPlan {
                 plan_id: "plan-1".to_owned(),
-                result: Ok(PluginPreviewResponse {
-                    proposed_layout_ids: vec!["embeddings".to_owned()],
-                    changed_layout_ids: vec!["embeddings".to_owned()],
-                    ..Default::default()
-                }),
+                plugin_ids: Vec::new(),
             },
+            Outcome::Preview(Ok(PluginPreviewResponse {
+                proposed_layout_ids: vec!["embeddings".to_owned()],
+                changed_layout_ids: vec!["embeddings".to_owned()],
+                ..Default::default()
+            })),
         );
         assert_eq!(
             panel
@@ -1297,27 +1225,32 @@ mod tests {
                 &mut panel,
                 &arrangements,
                 None,
-                Outcome::RollbackPreview(Ok(preview.clone())),
+                &PluginsRequest::PreviewRollback,
+                Outcome::Preview(Ok(preview.clone())),
             );
             let rollback = panel.pending_rollback().expect("asks first");
             assert_eq!(rollback.arrangement_loss.as_deref(), expected);
 
-            panel.cancel_rollback();
-            panel.show_plan(PluginResolveResponse {
-                plan_id: "plan-1".to_owned(),
-                lockfile_generation: 1,
-                nodes: Vec::new(),
-                disclosure: String::new(),
-                preflight_errors: vec!["pending".to_owned()],
-            });
+            panel.cancel_question();
+            show_plan(
+                &mut panel,
+                PluginResolveResponse {
+                    plan_id: "plan-1".to_owned(),
+                    lockfile_generation: 1,
+                    nodes: Vec::new(),
+                    disclosure: String::new(),
+                    preflight_errors: vec!["pending".to_owned()],
+                },
+            );
             apply_outcome(
                 &mut panel,
                 &arrangements,
                 None,
-                Outcome::PlanPreview {
+                &PluginsRequest::PreviewPlan {
                     plan_id: "plan-1".to_owned(),
-                    result: Ok(preview),
+                    plugin_ids: Vec::new(),
                 },
+                Outcome::Preview(Ok(preview)),
             );
             let plan = panel.plan().expect("under review");
             assert_eq!(plan.arrangement_loss.as_deref(), expected);
@@ -1334,11 +1267,11 @@ mod tests {
             &mut panel,
             &arrangements,
             None,
-            Outcome::Preview {
+            &PluginsRequest::Preview {
                 plugin_id: "a".to_owned(),
                 op: PluginPreviewOp::Enable,
-                result: Ok(PluginPreviewResponse::default()),
             },
+            Outcome::Preview(Ok(PluginPreviewResponse::default())),
         );
         assert_eq!(
             panel.take_requests(),
@@ -1350,13 +1283,11 @@ mod tests {
             &mut panel,
             &arrangements,
             None,
-            Outcome::Changed {
-                message: "Enabled a.".to_owned(),
-                result: Ok(PluginsListResponse {
-                    plugins: vec![summary("a", true)],
-                    rollback_available: false,
-                }),
-            },
+            &enable("a"),
+            Outcome::Changed(Ok(PluginsListResponse {
+                plugins: vec![summary("a", true)],
+                rollback_available: false,
+            })),
         );
         assert!(panel.plugins()[0].enabled);
         // The refresh request was spent on the (absent) session.
@@ -1370,17 +1301,11 @@ mod tests {
             plugins: vec![summary("a", true)],
             rollback_available: false,
         };
-        let outcomes = [
-            Outcome::Changed {
-                message: "Enabled a.".to_owned(),
-                result: Ok(list()),
-            },
-            Outcome::Configured {
-                plugin_id: "a".to_owned(),
-                result: Ok(list()),
-            },
-        ];
-        for outcome in outcomes {
+        let save = PluginsRequest::Configure {
+            plugin_id: "a".to_owned(),
+            values: ControlValues::new(),
+        };
+        for request in [enable("a"), save] {
             let mut panel = ready_panel(vec![summary("a", false)]);
             let mut sources = SourcesForm::default();
             sources.set_connected(true);
@@ -1391,7 +1316,8 @@ mod tests {
             actions.mark_fresh();
             assert!(!actions.is_stale());
 
-            if apply_outcome(&mut panel, &arrangements, None, outcome) {
+            let outcome = Outcome::Changed(Ok(list()));
+            if apply_outcome(&mut panel, &arrangements, None, &request, outcome) {
                 invalidate_catalogs(&mut sources, &mut actions);
             }
             assert_eq!(sources.take_requests(), vec![SourcesRequest::Schemas]);
@@ -1407,12 +1333,33 @@ mod tests {
             &mut panel,
             &arrangements,
             None,
-            Outcome::Changed {
-                message: "Disabled a.".to_owned(),
-                result: Err("refused".to_owned()),
-            },
+            &enable("a"),
+            Outcome::Changed(Err("refused".to_owned())),
         );
         assert!(!changed);
+    }
+
+    /// A request that fails while another one waits behind it says nothing of
+    /// the other's plugin, and leaves it waiting.
+    #[test]
+    fn a_failure_leaves_the_request_waiting_behind_it_alone() {
+        let arrangements = ArrangementStore::in_memory();
+        let mut panel = ready_panel(vec![summary("a", false)]);
+        panel.begin_toggle(0, true);
+        let preview = panel.take_requests().remove(0);
+        for (request, outcome) in [
+            (
+                PluginsRequest::List,
+                Outcome::List(Err("offline".to_owned())),
+            ),
+            (
+                preview,
+                Outcome::Preview(Ok(PluginPreviewResponse::default())),
+            ),
+        ] {
+            apply_outcome(&mut panel, &arrangements, None, &request, outcome);
+        }
+        assert_eq!(panel.take_requests(), [enable("a")]);
     }
 
     #[test]
@@ -1452,16 +1399,9 @@ mod tests {
                 send.send(outcome).is_ok()
             });
         });
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let outcome = loop {
-            match outcome.try_recv() {
-                Ok(outcome) => break outcome,
-                Err(_) => {
-                    assert!(Instant::now() < deadline);
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-            }
-        };
+        let outcome = outcome
+            .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
+            .expect("list outcome timed out");
         assert!(matches!(outcome, Outcome::List(Ok(list)) if list.plugins.is_empty()));
         server.join().unwrap();
     }
@@ -1477,6 +1417,8 @@ mod tests {
     fn a_resolved_plan_waits_for_approval_and_an_update_preview_gates_it() {
         let arrangements = ArrangementStore::in_memory();
         let mut panel = ready_panel(vec![github_summary("github.com/o/app")]);
+        panel.begin_check_updates();
+        let resolve = panel.take_requests().remove(0);
         let node = spatial_api::PluginInstallPlanNode {
             id: "github.com/o/app".to_owned(),
             alias: "app".to_owned(),
@@ -1501,6 +1443,7 @@ mod tests {
             &mut panel,
             &arrangements,
             None,
+            &resolve,
             Outcome::Resolved(Ok(spatial_api::PluginResolveResponse {
                 plan_id: "plan-1".to_owned(),
                 lockfile_generation: 1,
@@ -1521,27 +1464,27 @@ mod tests {
             &mut panel,
             &arrangements,
             None,
-            Outcome::PlanPreview {
+            &PluginsRequest::PreviewPlan {
                 plan_id: "plan-1".to_owned(),
-                result: Ok(PluginPreviewResponse::default()),
+                plugin_ids: Vec::new(),
             },
+            Outcome::Preview(Ok(PluginPreviewResponse::default())),
         );
         assert!(panel.plan().unwrap().approvable());
         // A preview that cannot be had still lets the user decide, informed.
         let mut other = ready_panel(vec![]);
         other.set_spec("o/app".to_owned());
         other.begin_resolve();
-        assert!(matches!(
-            other.take_requests().as_slice(),
-            [PluginsRequest::Resolve {
-                update_all: false,
-                ..
-            }]
-        ));
+        let resolve = PluginsRequest::Resolve {
+            spec: "o/app".to_owned(),
+            update_all: false,
+        };
+        assert_eq!(other.take_requests(), std::slice::from_ref(&resolve));
         apply_outcome(
             &mut other,
             &arrangements,
             None,
+            &resolve,
             Outcome::Resolved(Err("repository not found".to_owned())),
         );
         assert!(other.status_line().ends_with("repository not found"));
@@ -1557,28 +1500,28 @@ mod tests {
             &mut panel,
             &arrangements,
             None,
-            Outcome::Preview {
+            &PluginsRequest::Preview {
                 plugin_id: "github.com/o/dep".to_owned(),
                 op: PluginPreviewOp::Uninstall,
-                result: Ok(PluginPreviewResponse {
-                    blocked_by_dependents: vec!["github.com/o/app".to_owned()],
-                    ..Default::default()
-                }),
             },
+            Outcome::Preview(Ok(PluginPreviewResponse {
+                blocked_by_dependents: vec!["github.com/o/app".to_owned()],
+                ..Default::default()
+            })),
         );
         assert!(panel.pending_uninstall().unwrap().blocked());
-        panel.cancel_pending();
+        panel.cancel_question();
         panel.begin_uninstall(0);
         panel.take_requests();
         apply_outcome(
             &mut panel,
             &arrangements,
             None,
-            Outcome::Preview {
+            &PluginsRequest::Preview {
                 plugin_id: "github.com/o/dep".to_owned(),
                 op: PluginPreviewOp::Uninstall,
-                result: Ok(PluginPreviewResponse::default()),
             },
+            Outcome::Preview(Ok(PluginPreviewResponse::default())),
         );
         assert!(!panel.pending_uninstall().unwrap().blocked());
         panel.confirm_pending();
@@ -1725,16 +1668,20 @@ mod tests {
             viewer_module_count: 0,
             viewer_modules: Vec::new(),
         };
-        panel.show_plan(spatial_api::PluginResolveResponse {
-            plan_id: "plan-1".to_owned(),
-            lockfile_generation: 0,
-            nodes: vec![node],
-            disclosure: String::new(),
-            preflight_errors: Vec::new(),
-        });
+        show_plan(
+            &mut panel,
+            spatial_api::PluginResolveResponse {
+                plan_id: "plan-1".to_owned(),
+                lockfile_generation: 0,
+                nodes: vec![node],
+                disclosure: String::new(),
+                preflight_errors: Vec::new(),
+            },
+        );
         panel.approve_plan();
+        let install = panel.take_requests().remove(0);
         for outcome in outcomes {
-            apply_outcome(&mut panel, &arrangements, None, outcome);
+            apply_outcome(&mut panel, &arrangements, None, &install, outcome);
         }
         assert!(panel.install().unwrap().finished());
         assert!(panel.status_line().ends_with("Plugins installed."));
@@ -1872,7 +1819,7 @@ mod tests {
         let mut task = PluginsClientTask::default();
         task.set_viewer_plugins_supported(true);
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::test_fixtures::TEST_HANG_TIMEOUT;
         let ready = loop {
             task.poll_viewer_modules(&client, None);
             let ready = task.take_ready_viewer_artifacts();

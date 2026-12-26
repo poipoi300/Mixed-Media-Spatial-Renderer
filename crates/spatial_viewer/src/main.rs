@@ -8,7 +8,6 @@ use bevy::camera::RenderTarget;
 use bevy::core_pipeline::prepass::{DepthPrepass, MotionVectorPrepass};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::ecs::system::SystemParam;
-use bevy::input::mouse::{MouseMotion, MouseWheel};
 use bevy::math::primitives::Rectangle;
 use bevy::prelude::*;
 use bevy::render::{
@@ -21,7 +20,7 @@ use bevy::render::{
     RenderPlugin,
 };
 use bevy::sprite_render::AlphaMode2d;
-use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow, WindowResizeConstraints};
+use bevy::window::{PrimaryWindow, WindowResizeConstraints};
 use spatial_api::{ProjectionPage, ProjectionRequest, SpatialApiClient};
 use spatial_geometry::{bounds_of, estimate_smallest_axis_gap, median_position, Bounds3};
 use spatial_viewer_ui::hud_style::{HudStylePlugin, USER_THEME_FILE_NAME};
@@ -35,13 +34,12 @@ use spatial_viewer_ui::{
     handle_performance_buttons, handle_resolution_buttons, handle_score_buttons,
     handle_search_buttons, handle_session_hud_buttons, handle_start_menu_buttons,
     handle_text_entry_keyboard, handle_window_picker_buttons, local_folder_entry,
-    navigation_status, rebuild_control_widgets, scroll_controls_sheet, scroll_experimental_screen,
-    spawn_look_crosshair, spawn_selection_box, spawn_viewer_ui, toggle_hud,
-    update_animation_button_colors, update_animation_panels, update_animation_text,
-    update_audio_text, update_billboard_button_colors, update_billboard_panels,
-    update_billboard_text, update_control_button_colors, update_control_input_state,
-    update_control_panels, update_control_text, update_controls_sheet,
-    update_controls_sheet_colors, update_debug_button_colors, update_debug_panels,
+    navigation_status, read_controls, rebuild_control_widgets, spawn_look_crosshair,
+    spawn_selection_box, spawn_viewer_ui, toggle_hud, update_animation_button_colors,
+    update_animation_panels, update_animation_text, update_audio_text,
+    update_billboard_button_colors, update_billboard_panels, update_billboard_text,
+    update_control_button_colors, update_control_panels, update_control_text,
+    update_controls_sheet, update_controls_sheet_colors, update_debug_button_colors,
     update_debug_text, update_edit_button_colors, update_experimental_button_colors,
     update_experimental_text, update_folder_button_colors, update_folder_panels,
     update_folder_text, update_font_settings_ui, update_hud_panels,
@@ -50,20 +48,21 @@ use spatial_viewer_ui::{
     update_performance_button_colors, update_performance_panels, update_performance_text,
     update_rename_prompt, update_resolution_button_colors, update_resolution_text,
     update_score_hud, update_search_button_colors, update_search_panels, update_search_text,
-    update_selection_box, update_session_hud, update_start_button_colors, update_start_panels,
-    update_start_text, update_typing_focus, update_ui_input_capture, update_viewer_notices,
-    update_window_picker_button_colors, update_window_picker_panels, update_window_picker_text,
-    Action, ActivePluginTextInput, AnimationSettings, AudioSettings, AxisGizmoState,
-    BenchmarkControls, BillboardControls, BillboardFacingAxis, BillboardFacingSettings,
-    BillboardStats, BindingEditor, ContextMenuPlugin, ContextMenuSystems, ControlInput,
-    ControlInputState, ControlPanelState, ControlsSheetState, DebugSettings, DownloadSettings,
-    EditControls, ExperimentalSettings, ExperimentalStatus, ExperimentalTonemapping,
-    FolderControls, FontSettings, HudVisibility, LookCrosshair, MenuCombobox, NavigationRequest,
-    NavigationSettings, NavigationTargets, PauseMenuState, PerformanceMetrics, PlaybackSettings,
-    PluginKeyboardFocus, PluginUiEvent, PluginUiEvents, RenderResolutionSettings, ScoreHudState,
+    update_selection_box, update_session_hud, update_settings_sliders, update_start_button_colors,
+    update_start_panels, update_start_text, update_typing_focus, update_ui_input_capture,
+    update_viewer_notices, update_window_picker_button_colors, update_window_picker_panels,
+    update_window_picker_text, Action, ActivePluginTextInput, Animation, AnimationSettings,
+    AudioSettings, AxisGizmoState, BenchmarkControls, BillboardControls, BillboardFacingAxis,
+    BillboardFacingSettings, BillboardStats, BindingEditor, CameraMode, ContextMenuPlugin,
+    ContextMenuSystems, ControlInput, ControlInputState, ControlPanelState, ControlsSheetState,
+    DebugSettings, DownloadSettings, EditControls, ExperimentalSettings, ExperimentalStatus,
+    ExperimentalTonemapping, FolderControls, FontSettings, HudVisibility, LookCrosshair,
+    MenuCombobox, MenuFocus, NavigationRequest, NavigationSettings, NavigationTargets,
+    PauseMenuState, PauseScreen, PerformanceMetrics, PlaybackSettings, PluginKeyboardFocus,
+    PluginUiEvent, PluginUiEvents, PluginsPanel, RenderResolutionSettings, ScoreHudState,
     SearchControls, SelectionBox, SessionHudState, SourcesForm, StartMenuState, TextEntry,
-    TextEntryTarget, TypingFocus, UiInputCapture, ViewSettings, ViewerNotices,
-    DEFAULT_SPLAT_FILL_RADIUS, DEFAULT_SPLAT_GAUSSIANS_PER_PIXEL,
+    TextEntryTarget, TypingFocus, UiInputCapture, UiSize, ViewSettings, ViewerNotices,
+    DEFAULT_SPLAT_FILL_RADIUS, DEFAULT_SPLAT_GAUSSIANS_PER_PIXEL, MIN_INTERFACE_SIZE,
 };
 
 #[cfg(test)]
@@ -78,12 +77,16 @@ mod base_tile_loader;
 mod benchmark;
 mod billboard_menu;
 mod broken_files;
+mod camera_look;
 mod catalog_load;
 mod catalog_session;
+mod change_log;
 mod cli;
 mod kind_tile;
 mod label_font;
 mod mid_tile_loader;
+#[cfg(test)]
+pub(crate) mod test_fixtures;
 mod tier_classifier;
 mod tile_cache;
 use label_font::load_label_font;
@@ -99,7 +102,9 @@ mod file_dialog;
 mod fit_view;
 mod folder_labels;
 mod folders;
+mod frame_pacing;
 mod graphics;
+mod hover_growth;
 mod image_loading;
 #[cfg(test)]
 mod image_loading_bench;
@@ -114,6 +119,7 @@ mod manual_spacing;
 mod media_decode;
 mod media_probe;
 mod media_settings;
+mod window_frame;
 use media_decode::{BillboardTextureEncoding, BillboardTextureFormat};
 mod discover_surface_mips;
 mod discover_world;
@@ -124,18 +130,24 @@ mod plugins_client;
 mod point_cloud;
 mod run_environment;
 mod scene_obstacles;
+mod scene_pointer;
 mod scenery;
 mod scores;
 mod search;
+mod search_outline;
 mod session_stream;
 mod sources_client;
 mod sources_store;
 mod splat;
+mod state_log;
 mod stream_relay;
 mod target_viewport;
 mod trajectories;
 mod ui_gallery;
+mod ui_picture_bias;
 mod video_controls;
+mod video_frame;
+mod video_gpu;
 mod video_stream;
 mod video_strip;
 mod video_strip_layout;
@@ -162,13 +174,14 @@ use base_tile_loader::{flush_tile_cache_on_exit, receive_base_tiles, BaseTileLoa
 use bevy::render::storage::ShaderStorageBuffer;
 use billboard_menu::{
     billboard_menu_systems, BillboardMenuCommand, BillboardMenuTarget, ClipboardHandle,
-    WorldRightClick,
 };
 use broken_files::show_broken_files;
+use camera_look::{level_looking_along, LookInput, Steering};
 use catalog_load::{
     apply_control_submit_requests, handle_start_menu_requests, point_cloud_points,
-    poll_catalog_load_task, poll_folder_pick_task, reset_catalog_layout, restore_last_catalog,
-    CatalogLoadTask, FolderPickTask, InitialPlayerPlacement, LastPickedFolder, RestoredCatalog,
+    poll_catalog_load_task, poll_folder_pick_task, reframe_overview, reset_catalog_layout,
+    restore_last_catalog, CatalogLoadTask, FolderPickTask, InitialPlayerPlacement,
+    LastPickedFolder, RestoredCatalog,
 };
 use cli::{RendererKind, ViewerArgs};
 use controls_store::{keep_control_bindings, ControlsStore};
@@ -205,6 +218,7 @@ use point_cloud::{
     apply_point_cloud_edits, spawn_boundary_walls, update_view_bounds, PointCloud,
     PointCloudMaterial, PointCloudPlugin, PointCloudRenderBridge, ViewBounds,
 };
+use scene_pointer::{RightDragCursorState, ScenePointer};
 use scores::{
     navigate_scores, sync_score_rims, update_score_point_colors, ScoreMatches, ScoreRimAssets,
 };
@@ -216,7 +230,10 @@ use session_stream::{
 use sources_store::load_last_sources;
 use tier_classifier::{BillboardTierStore, CameraMotionTracker};
 use tile_cache::TileCacheConfig;
-use trajectories::{handle_trajectory_actions, sync_trajectory_overlay, TrajectoryPaths};
+use trajectories::{
+    handle_trajectory_actions, sync_trajectory_overlay, Autopilot, TrajectoryPaths,
+};
+use ui_picture_bias::NATIVE_MIP_BIAS;
 use video_controls::{
     advance_video_clocks, apply_video_playback_frame, clear_stale_video_controls,
     handle_video_keyboard, release_slider_drag, remember_playback_positions,
@@ -224,8 +241,8 @@ use video_controls::{
 };
 use video_stream::VideoPlaybackState;
 use video_strip::{
-    handle_video_strip_input, layout_video_strip_parts, sync_video_strips,
-    update_video_strip_labels, VideoControlsFont, VideoStripAssets,
+    draw_strip_atlas, handle_video_strip_input, layout_video_strip_parts, sync_video_strips,
+    VideoStripAssets, VideoStripPlugin,
 };
 
 /// World size of a billboard, and so of the layout cube it sits in. Every
@@ -277,6 +294,9 @@ struct ExplorerScene {
     projection: std::sync::Arc<spatial_api::ProjectionPage>,
     bounds: Bounds3,
     image_points: Vec<BillboardPoint>,
+    /// Those of `image_points` that moved or took another shape since they
+    /// were laid out ([`Self::folder_generation`]).
+    changed_pictures: change_log::ChangeLog,
     client: SpatialApiClient,
     projection_limit: usize,
     /// The folders `image_points` were laid out with. The folder state may
@@ -290,6 +310,7 @@ struct ExplorerScene {
     /// relayouts. Scenery physics & fires key off this so toggling folders
     /// never resets simulation time or extinguishes fires.
     catalog_generation: u64,
+    /// CLI value, or zero to select the saved or automatic budget once the device is ready.
     texture_budget_mib: u32,
     image_concurrency: usize,
     max_texture_side: u32,
@@ -325,21 +346,39 @@ impl ExplorerScene {
 #[derive(Component)]
 #[require(MipBias)]
 struct FlyCamera {
-    yaw: f32,
-    pitch: f32,
     sensitivity: f32,
     velocity: Vec3,
     velocity_response: f32,
+    steering: Steering,
+}
+
+impl Default for FlyCamera {
+    fn default() -> Self {
+        Self {
+            sensitivity: 0.0025,
+            velocity: Vec3::ZERO,
+            velocity_response: CAMERA_VELOCITY_RESPONSE_PER_SECOND,
+            steering: Steering::default(),
+        }
+    }
+}
+
+impl FlyCamera {
+    /// Halts where the camera is, as a menu opens over it.
+    fn halt(&mut self) {
+        self.velocity = Vec3::ZERO;
+        self.steering.halt();
+    }
+
+    /// Forgets all motion, for a camera placed by something else.
+    fn placed(&mut self) {
+        self.velocity = Vec3::ZERO;
+        self.steering.placed();
+    }
 }
 
 const CAMERA_VELOCITY_RESPONSE_PER_SECOND: f32 = 6.5;
-/// The steepest the fly camera looks up or down, in radians.
-const MAX_CAMERA_PITCH: f32 = 1.48;
 const CAMERA_STOP_EPSILON: f32 = 0.0001;
-/// Raw mouse motion (device pixels) a held right button must accumulate
-/// before it counts as a look-drag; below this it is a plain right click and
-/// the cursor is left alone.
-const RIGHT_DRAG_MOTION_THRESHOLD: f32 = 4.0;
 /// Fraction of the coordinate spacing an arrow-key teleport candidate must
 /// advance along the travel axis, so the currently focused image (and its
 /// duplicate-spread jitter) is never picked as its own neighbor.
@@ -348,8 +387,6 @@ const TELEPORT_MIN_ADVANCE_FACTOR: f32 = 0.25;
 /// previous arrow-key teleport is considered stale; anything the fly camera,
 /// gizmo, or focus buttons do moves the camera far more than this.
 const TELEPORT_ANCHOR_POSITION_EPSILON_SQUARED: f32 = 0.0001;
-const MIN_WINDOW_WIDTH: f32 = 960.0;
-const MIN_WINDOW_HEIGHT: f32 = 540.0;
 /// Threads left for everything that is not a media decode: rendering,
 /// systems, and Bevy's own parallel work. The async-compute pool is sized
 /// from the decode budget but never at the expense of this many cores.
@@ -385,10 +422,7 @@ fn lower_background_worker_priority() {
 }
 
 /// Bevy's default plugins as the viewer configures them.
-fn viewer_default_plugins(
-    decode_budget: usize,
-    render_creation: RenderCreation,
-) -> PluginGroupBuilder {
+fn viewer_default_plugins(decode_budget: usize, render_plugin: RenderPlugin) -> PluginGroupBuilder {
     DefaultPlugins
         .set(TaskPoolPlugin {
             task_pool_options: media_decode_task_pool_options(decode_budget),
@@ -403,18 +437,15 @@ fn viewer_default_plugins(
                 title: "Mixed Media Spatial Renderer".to_owned(),
                 resolution: (1600u32, 1000u32).into(),
                 resize_constraints: WindowResizeConstraints {
-                    min_width: MIN_WINDOW_WIDTH,
-                    min_height: MIN_WINDOW_HEIGHT,
+                    min_width: MIN_INTERFACE_SIZE.x,
+                    min_height: MIN_INTERFACE_SIZE.y,
                     ..default()
                 },
                 ..default()
             }),
             ..default()
         })
-        .set(RenderPlugin {
-            render_creation,
-            ..default()
-        })
+        .set(render_plugin)
         // The viewer reads no gamepads and plays video sound through its own
         // rodio stream (`audio_stream`), so keep Bevy's gamepad and audio
         // plugins from opening host `/dev/input/event*` and audio devices.
@@ -494,83 +525,6 @@ fn media_decode_task_pool_options(decode_budget: usize) -> TaskPoolOptions {
 }
 pub(crate) const PRESENTATION_RENDER_LAYER: usize = 2;
 
-/// Tracks a potential right-button look-drag so the cursor is hidden and
-/// pinned only once real drag motion happens — a plain right click never
-/// touches the cursor.
-#[derive(Resource)]
-pub(crate) struct RightDragCursorState {
-    /// Cursor position (logical pixels) when the right button went down while
-    /// the scene was live; `None` while the button is up or a fullscreen modal
-    /// (`menu_open`) was open.
-    anchor: Option<Vec2>,
-    /// Raw motion magnitude accumulated since the press, before the drag threshold.
-    accumulated_motion: f32,
-    /// Raw motion vector buffered while below the drag threshold, flushed as
-    /// soon as the gesture classifies as a look-drag so no motion is lost and
-    /// sub-threshold plain clicks never nudge the camera.
-    pending_delta: Vec2,
-    /// Camera-look pointer delta classified for this frame (including a fast
-    /// flick that crosses the threshold on the release frame, or final motion
-    /// arriving on the release frame of an established look-drag).
-    look_delta: Vec2,
-    /// The threshold was crossed: the cursor is hidden and pinned to the
-    /// center of the view, under the look crosshair, until release.
-    dragging: bool,
-    /// Cursor position queued to be applied one frame after `CursorGrabMode::None`
-    /// on Windows, where Bevy applies `Window::set_cursor_position` before
-    /// `CursorOptions::grab_mode` in the same frame and winit's Win32 lock still
-    /// confines the physical pointer to one pixel until unlock completes.
-    pending_cursor_restore: Option<Vec2>,
-    /// Defer cursor restoration until the frame after unlock (true on Windows,
-    /// false on Wayland/Linux/macOS where locked-cursor position hints must be
-    /// submitted on the unlock frame).
-    defer_cursor_restore: bool,
-}
-
-impl Default for RightDragCursorState {
-    fn default() -> Self {
-        Self {
-            anchor: None,
-            accumulated_motion: 0.0,
-            pending_delta: Vec2::ZERO,
-            look_delta: Vec2::ZERO,
-            dragging: false,
-            pending_cursor_restore: None,
-            defer_cursor_restore: cfg!(target_os = "windows"),
-        }
-    }
-}
-
-impl RightDragCursorState {
-    /// The view is being dragged around: the pointer holds still at the
-    /// center of the view while the scene sweeps under it.
-    pub(crate) fn look_dragging(&self) -> bool {
-        self.dragging
-    }
-
-    /// True while the cursor is pinned for look-drag or waiting one frame for
-    /// a deferred post-unlock restore, so active selection drags stay anchored
-    /// instead of reading the center-warped pointer.
-    pub(crate) fn cursor_locked_or_restoring(&self) -> bool {
-        self.dragging || self.pending_cursor_restore.is_some()
-    }
-
-    /// Classified camera-look motion delta for this frame.
-    pub(crate) fn look_delta(&self) -> Vec2 {
-        self.look_delta
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_look_dragging_for_test(&mut self, dragging: bool) {
-        self.dragging = dragging;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_defer_cursor_restore_for_test(&mut self, defer: bool) {
-        self.defer_cursor_restore = defer;
-    }
-}
-
 /// Frees a large value off the main thread; deallocating tens of thousands
 /// of small allocations is itself a frame-visible cost.
 fn drop_in_background<T: Send + 'static>(value: T) {
@@ -600,6 +554,8 @@ type FlyCameraTransformQuery<'w, 's> =
 struct FlyCameraInput<'w> {
     time: Res<'w, Time>,
     controls: ControlInput<'w>,
+    mode: Res<'w, CameraMode>,
+    animations: Res<'w, AnimationSettings>,
 }
 
 type FlyCameraProjectionQuery<'w, 's> = Query<'w, 's, &'static mut Projection, With<FlyCamera>>;
@@ -644,7 +600,7 @@ fn main() -> Result<()> {
 fn build_app(
     args: ViewerArgs,
     create_render_device: impl FnOnce(Backends) -> (RenderCreation, splat::dlss::DlssCapability),
-    default_plugins: impl FnOnce(usize, RenderCreation) -> PluginGroupBuilder,
+    default_plugins: impl FnOnce(usize, RenderPlugin) -> PluginGroupBuilder,
 ) -> Result<App> {
     let gallery_mode = args.ui_gallery.is_some();
     let client = match &args.api_token {
@@ -742,21 +698,14 @@ fn build_app(
             println!("  {}", describe_source(entry, None).replace('\n', " | "));
         }
     }
-    if let Some(session) = &session {
-        let (bytes, _) = session.gpu_policy(args.texture_budget_mib as usize * 1024 * 1024);
-        println!(
-            "Session texture VRAM ceiling: {} MiB",
-            bytes / (1024 * 1024)
-        );
-    }
     let texture_side = if args.max_texture_side == 0 {
         "source".to_owned()
     } else {
         format!("{} px max", args.max_texture_side)
     };
     println!(
-        "Media loading: {} MiB texture VRAM budget, {} local decode workers, {texture_side} resolution, billboard size {:.2}",
-        args.texture_budget_mib, args.image_concurrency, BILLBOARD_WORLD_SIZE
+        "Media loading: {} local decode workers, {texture_side} resolution, billboard size {:.2}",
+        args.image_concurrency, BILLBOARD_WORLD_SIZE
     );
 
     // Video playback streams on threads of its own (see `ffmpeg_pipe`), so
@@ -785,7 +734,7 @@ fn build_app(
         ArrangementStore::load()
     };
     // Nor the user's control bindings: the harness presses the default keys.
-    let (controls_store, control_bindings) = if measuring {
+    let (controls_store, control_bindings, camera_mode) = if measuring {
         ControlsStore::in_memory()
     } else {
         ControlsStore::load()
@@ -809,6 +758,7 @@ fn build_app(
             view: ViewSettings::default(),
             downloads: DownloadSettings::default(),
             font: FontSettings::default(),
+            ui_size: UiSize::default(),
         }
     } else {
         MediaSettings::load()
@@ -817,6 +767,13 @@ fn build_app(
     // Create the render device before `DefaultPlugins` so NGX Vulkan instance
     // and device extensions are registered when compiled with `--features dlss`.
     let (render_creation, dlss_capability) = create_render_device(preferred_render_backends());
+    let render_plugin = RenderPlugin {
+        render_creation,
+        // What waits for its pipeline is not drawn, and a scripted run must
+        // not depend on how long that takes.
+        synchronous_pipeline_compilation: args.clock_step.is_some(),
+        ..default()
+    };
     let dlss5_capability = splat::dlss5::probe_dlss5_capability();
 
     let splat_quality = args
@@ -898,6 +855,14 @@ fn build_app(
         splat::SplatSettings::default().with_budget_mib(experimental_settings.splat_budget_mib);
     apply_experimental_to_splat_settings(&experimental_settings, &mut splat_settings);
 
+    if let Some(path) = &args.state_log {
+        app.insert_resource(state_log::StateLog::create(path)?);
+        // After this frame's places and layouts are final.
+        app.add_systems(Last, state_log::write_state_log);
+    }
+    if let Some(step) = args.clock_step {
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(step));
+    }
     if let Some(path) = args.screenshot.clone() {
         app.insert_resource(benchmark::HeadlessScreenshot::new(path));
     }
@@ -917,6 +882,7 @@ fn build_app(
         .insert_resource(settings.view)
         .insert_resource(settings.downloads)
         .insert_resource(settings.font)
+        .insert_resource(settings.ui_size)
         .insert_resource(settings.media.graphics().with_launch_solari(args.solari))
         .insert_resource(args.scenery(settings.media.scenery()))
         .init_resource::<HudVisibility>()
@@ -934,12 +900,15 @@ fn build_app(
             projection: projection.into(),
             bounds,
             image_points,
+            changed_pictures: default(),
             client,
             projection_limit: args.limit,
             folders: FolderScene::default(),
             folder_generation: 0,
             catalog_generation: 0,
-            texture_budget_mib: args.texture_budget_mib,
+            texture_budget_mib: args
+                .texture_budget_mib
+                .map_or(0, |mib| mib.max(spatial_viewer_ui::MIN_TEXTURE_BUDGET_MIB)),
             image_concurrency: args.image_concurrency,
             max_texture_side: args.max_texture_side,
             billboard_world_size: BILLBOARD_WORLD_SIZE,
@@ -953,8 +922,10 @@ fn build_app(
         .insert_resource(restored_catalog)
         .init_resource::<FolderViewState>()
         .init_resource::<BillboardHover>()
+        .init_resource::<hover_growth::HoverGrowth>()
         .init_resource::<WithheldPlaceholders>()
         .add_message::<FolderCommand>()
+        .add_message::<fit_view::FitPicture>()
         .init_resource::<CatalogLoadTask>()
         .init_resource::<TrajectoryPaths>()
         .init_resource::<SessionHudState>()
@@ -964,13 +935,13 @@ fn build_app(
         .init_resource::<LastPickedFolder>()
         .init_resource::<UiInputCapture>()
         .insert_resource(control_bindings)
+        .insert_resource(camera_mode)
         .insert_resource(controls_store)
         .init_resource::<ControlInputState>()
         .init_resource::<BindingEditor>()
         .insert_resource(ControlsSheetState::with_session_viewport(session_viewport))
         .init_resource::<TextEntry>()
         .init_resource::<TypingFocus>()
-        .init_resource::<RightDragCursorState>()
         .init_resource::<CameraFlight>()
         .init_resource::<FolderHandles>()
         .init_resource::<FolderRename>()
@@ -985,7 +956,6 @@ fn build_app(
         .init_resource::<ScoreRimAssets>()
         .insert_resource(FolderControls::with_display(arrangements.folder_display()))
         .insert_resource(arrangements)
-        .add_message::<WorldRightClick>()
         .init_resource::<BillboardMenuTarget>()
         .init_non_send_resource::<ClipboardHandle>()
         .add_plugins(ContextMenuPlugin::<BillboardMenuCommand>::default())
@@ -1000,7 +970,7 @@ fn build_app(
         // from the start so the scheduler can never miss the resource.
         .init_resource::<BillboardTextureEncoding>()
         .init_resource::<TranslateGizmo>()
-        .add_plugins(default_plugins(decode_budget, render_creation))
+        .add_plugins(default_plugins(decode_budget, render_plugin))
         .add_plugins(splat::SplatPlugin {
             settings: splat_settings,
             initially_active: gaussian_splats,
@@ -1054,6 +1024,7 @@ fn build_app(
         .add_plugins(FolderWallPlugin)
         .add_plugins(distance_indicator::DistanceIndicatorPlugin)
         .add_plugins(ImageMorphPlugin)
+        .add_plugins(search_outline::SearchOutlinePlugin)
         .add_plugins(graphics::GraphicsPlugin)
         .add_plugins(scenery::SceneryPlugin)
         .add_plugins(spatial_viewer_ui::SceneryPanelPlugin)
@@ -1064,8 +1035,13 @@ fn build_app(
         .init_resource::<CameraMotionTracker>()
         .init_resource::<FrameUploadBudget>()
         .add_plugins(video_texture::VideoTexturePlugin)
+        .add_plugins(scene_pointer::ScenePointerPlugin)
+        .add_plugins(window_frame::WindowFramePlugin)
+        .add_plugins(VideoStripPlugin)
         .add_plugins(live_windows::LiveWindowsPlugin)
         .add_plugins(discover_world::DiscoverWorldPlugin)
+        .add_plugins(ui_picture_bias::UiPictureBiasPlugin)
+        .add_plugins(frame_pacing::FramePacingPlugin)
         .add_plugins(performance::PerformanceHarnessPlugin)
         // Feeds the in-app catalog benchmark's hardware section. Sampling is
         // throttled internally and runs off the main thread.
@@ -1076,22 +1052,21 @@ fn build_app(
         .init_resource::<benchmark::BenchmarkRun>()
         .add_systems(
             Startup,
-            (setup_scene, disable_camera_msaa, setup_audio_playback).chain(),
+            (
+                resolve_texture_budget,
+                setup_scene,
+                disable_camera_msaa,
+                setup_audio_playback,
+            )
+                .chain(),
         )
         .add_systems(PostUpdate, (disable_camera_msaa, sync_billboard_mip_bias))
         // Between the menu reading this frame's presses and redrawing, so a
         // command's effect shows the frame it is picked.
-        .configure_sets(
-            Update,
-            (
-                ContextMenuSystems::Input.after(show_look_crosshair),
-                spatial_viewer_ui::PluginUiInputSystems.after(manage_right_drag_cursor),
-            ),
-        )
+        .configure_sets(Update, ContextMenuSystems::Input.after(show_look_crosshair))
         .add_systems(
             Update,
             billboard_menu_systems()
-                .after(manage_right_drag_cursor)
                 .after(ContextMenuSystems::Input)
                 .before(handle_axis_gizmo_clicks)
                 .before(ContextMenuSystems::Render),
@@ -1121,22 +1096,19 @@ fn build_app(
         )
         .add_systems(PreUpdate, pace_gpu_uploads)
         .add_systems(Update, enable_gpu_upload_budget_after_startup)
-        // Sampled after bevy_ui focus so every Update system shares one
-        // consistent picture of whether the pointer belongs to the UI.
+        // Sampled after bevy_ui focus, so the scene's pointer is resolved
+        // knowing whether it belongs to the UI.
         .add_systems(
             PreUpdate,
             update_ui_input_capture
-                .after(bevy::ui::UiSystems::Focus)
-                .after(spatial_viewer_ui::discovery_panel::apply_discover_pointer),
+                .in_set(spatial_viewer_ui::UiInputCaptureSystems)
+                .after(bevy::ui::UiSystems::Focus),
         )
         // Before anything reads input as actions, so double-taps and the
         // actions that toggle are current for the whole frame.
-        .add_systems(
-            PreUpdate,
-            update_control_input_state
-                .after(bevy::input::InputSystems)
-                .after(update_ui_input_capture),
-        )
+        .add_systems(PreUpdate, read_controls())
+        .add_plugins(spatial_viewer_ui::UiSizePlugin)
+        .add_plugins(menu_keys)
         .init_resource::<performance::FrameStageProbe>()
         // Clears the previous frame's stamps before recording this one, so
         // the probe measures a single frame whether or not anything is
@@ -1167,40 +1139,47 @@ fn build_app(
                     handle_billboard_buttons,
                     handle_folder_buttons,
                     handle_edit_buttons,
-                    (handle_search_buttons, handle_score_buttons).chain(),
+                    (
+                        handle_search_buttons,
+                        handle_score_buttons,
+                        (
+                            spatial_viewer_ui::read_panel_shortcut,
+                            spatial_viewer_ui::apply_panel_shortcut,
+                        )
+                            .chain(),
+                    )
+                        .chain(),
                     apply_search_typing,
-                    handle_debug_buttons,
+                    (handle_debug_buttons, spatial_viewer_ui::announce_benchmark).chain(),
                     handle_performance_buttons,
                     (
                         handle_pause_menu_buttons,
+                        // The page asks for its list on the frame it opens.
                         handle_window_picker_buttons,
                         handle_session_hud_buttons,
-                    ),
+                    )
+                        .chain(),
                     (
                         handle_resolution_buttons,
                         spatial_viewer_ui::handle_graphics_buttons,
                         handle_font_settings_buttons,
                         handle_audio_buttons,
+                        spatial_viewer_ui::handle_ui_size_controls,
                     ),
-                    (
-                        handle_animation_buttons,
-                        handle_experimental_buttons,
-                        scroll_experimental_screen,
-                    )
-                        .chain(),
+                    (handle_animation_buttons, handle_experimental_buttons).chain(),
                     // Typing reaches the URL draft before the buttons read it.
                     (
                         apply_source_typing,
                         handle_start_menu_buttons,
-                        spatial_viewer_ui::discovery_panel::input.before(toggle_pause_menu),
+                        spatial_viewer_ui::discovery_panel::input,
                     )
                         .chain(),
                     (
+                        spatial_viewer_ui::handle_camera_mode_buttons,
                         handle_controls_sheet_buttons,
                         // After the sheet's buttons, so the click that begins
                         // a capture is not taken for the binding.
                         capture_binding,
-                        scroll_controls_sheet,
                     )
                         .chain(),
                     // Last, so keys stand down the frame typing starts.
@@ -1219,7 +1198,7 @@ fn build_app(
                         apply_folder_requests,
                         apply_edit_requests,
                         poll_catalog_load_task,
-                        poll_session_stream,
+                        (poll_session_stream, reframe_overview).chain(),
                         // After the poll, so a finished load frees the task
                         // for a relayout in the same frame.
                         apply_folder_changes,
@@ -1244,11 +1223,8 @@ fn build_app(
             Update,
             (
                 (
-                    toggle_pause_menu,
-                    // A wheel event can arrive with the pause shortcut.
                     fit_hud_right_column,
                     toggle_hud,
-                    manage_right_drag_cursor,
                     show_look_crosshair,
                     handle_axis_gizmo_clicks,
                     update_axis_gizmo_hover,
@@ -1344,6 +1320,7 @@ fn build_app(
                             animate_billboards,
                             animate_retiring_billboards,
                             report_session_viewport,
+                            hover_growth::grow_hovered_pictures,
                             sync_folder_shells,
                             animate_folder_shells,
                             sync_folder_labels,
@@ -1359,9 +1336,7 @@ fn build_app(
                         (
                             apply_billboard_visibility,
                             sync_video_strips,
-                            // Labels first: layout right-aligns each label
-                            // by its freshly rendered width.
-                            update_video_strip_labels,
+                            draw_strip_atlas,
                             layout_video_strip_parts,
                         )
                             .chain(),
@@ -1422,7 +1397,11 @@ fn build_app(
                 update_performance_text,
                 update_resolution_text,
                 spatial_viewer_ui::update_graphics_ui,
-                update_font_settings_ui,
+                (
+                    update_font_settings_ui,
+                    spatial_viewer_ui::update_ui_size_text,
+                )
+                    .chain(),
                 update_audio_text,
                 update_animation_text,
                 update_experimental_text,
@@ -1446,15 +1425,15 @@ fn build_app(
                 update_billboard_panels,
                 update_folder_panels,
                 update_search_panels,
-                update_debug_panels,
                 update_performance_panels,
-                update_pause_panels,
+                (update_pause_panels, update_settings_sliders).chain(),
                 update_animation_panels,
                 update_start_panels,
                 update_window_picker_panels,
                 update_perf_graph_bars,
                 update_rename_prompt,
                 update_controls_sheet,
+                spatial_viewer_ui::update_camera_mode_ui,
                 update_hud_panels,
                 update_selection_box,
             )
@@ -1547,6 +1526,19 @@ fn detect_billboard_texture_encoding(device: Option<&RenderDevice>) -> Billboard
     }
 }
 
+// Resolve once, before scene setup reads video positions from the same
+// settings resource and creates the initial atlas and session budgets.
+fn resolve_texture_budget(
+    mut scene: ResMut<ExplorerScene>,
+    mut settings: ResMut<MediaSettings>,
+    device: Option<Res<RenderDevice>>,
+) {
+    scene.texture_budget_mib = settings.launch_texture_budget(
+        (scene.texture_budget_mib != 0).then_some(scene.texture_budget_mib),
+        || graphics::memory::default_budget_mib(device.as_deref()),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn setup_scene(
     mut commands: Commands,
@@ -1554,7 +1546,6 @@ fn setup_scene(
     experimental: Res<ExperimentalSettings>,
     render_device: Option<Res<RenderDevice>>,
     adapter: Option<Res<RenderAdapterInfo>>,
-    mut initial_player_placement: ResMut<InitialPlayerPlacement>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut point_cloud_materials: ResMut<Assets<PointCloudMaterial>>,
@@ -1568,7 +1559,7 @@ fn setup_scene(
 ) {
     // DLSS can select the device before the file logger exists. Record the
     // final adapter here so a switch to an integrated GPU is visible in logs.
-    if let Some(adapter) = adapter {
+    if let Some(adapter) = adapter.as_deref() {
         info!(
             "Rendering on {} ({:?}, {:?}), driver {} {}",
             adapter.name, adapter.device_type, adapter.backend, adapter.driver, adapter.driver_info
@@ -1642,21 +1633,26 @@ fn setup_scene(
     ));
     commands.insert_resource(billboard_axis_labels(&scene.projection.axis_labels));
     commands.insert_resource(scene_render_target);
-    let slider_budget = scene.texture_budget_mib as usize * 1024 * 1024;
+    let texture_budget_mib = scene.texture_budget_mib;
+    let slider_budget = texture_budget_mib as usize * 1024 * 1024;
     let mut loading = ImageLoadingState::new(
         scene.image_points.clone(),
         slider_budget,
         scene.image_concurrency,
         scene.max_texture_side,
     );
+    loading.texture_backend = adapter.as_deref().map(|info| info.backend);
     loading.configure_encoding(texture_encoding, scene.max_texture_side);
     if let Some(session) = &session {
-        let (budget, yielding) = session.gpu_policy(slider_budget);
-        let constrained = session.gpu_policy_is_constrained(slider_budget);
-        loading.set_session_gpu_policy_constrained(budget, yielding, constrained);
+        let (ceiling, yielding) = session.gpu_policy();
+        loading.apply_session_limit(ceiling, yielding, slider_budget);
     }
     let hero_side_cap = loading.effective_hero_side_cap();
     let effective_budget = loading.total_texture_budget_bytes();
+    info!(
+        "Texture budget {texture_budget_mib} MiB, session limit {} MiB",
+        effective_budget >> 20
+    );
     let loading_uploads_paused = loading.uploads_paused();
     let any_scored = loading.any_scored();
     let mut initial_classifier_bytes: Vec<(usize, usize)> = Vec::new();
@@ -1699,16 +1695,10 @@ fn setup_scene(
         );
     commands.insert_resource(BillboardControls {
         grow_on_hover: media_settings.grow_on_hover(),
-        texture_sharpness: media_settings.texture_sharpness(),
+        counters_open: media_settings.counters_open(),
         tile_cache_enabled,
         tile_cache_budget_mib,
-        ..BillboardControls::new(
-            scene.texture_budget_mib.clamp(
-                spatial_viewer_ui::MIN_TEXTURE_BUDGET_MIB,
-                spatial_viewer_ui::MAX_TEXTURE_BUDGET_MIB,
-            ),
-            scene.max_texture_side,
-        )
+        ..BillboardControls::new(texture_budget_mib, scene.max_texture_side)
     });
     let mut base_loader = if in_memory_only {
         BaseTileLoader::in_memory(scene.image_concurrency)
@@ -1803,9 +1793,8 @@ fn setup_scene(
         &mut images,
         label_font.as_ref(),
     );
-    commands.insert_resource(BillboardLabelFont(label_font.clone()));
-    commands.insert_resource(VideoControlsFont(label_font));
-    commands.insert_resource(VideoStripAssets::new(&mut meshes, &mut materials));
+    commands.insert_resource(BillboardLabelFont(label_font));
+    commands.insert_resource(VideoStripAssets::new(&mut meshes));
     // Images keep their configured worker ceiling when no videos play; the
     // headroom is what simultaneous video playback may add on top.
     commands.insert_resource(DecodeBudget::new(scene.image_concurrency));
@@ -1845,30 +1834,8 @@ fn setup_scene(
         .map(|point| point.position)
         .collect();
     let dense_center = median_position(&image_positions);
-    let distance = scene.initial_view_distance;
-    let mut camera_transform = Transform::default();
-    let mut fly_camera = FlyCamera {
-        yaw: 0.0,
-        pitch: 0.0,
-        sensitivity: 0.0025,
-        velocity: Vec3::ZERO,
-        velocity_response: CAMERA_VELOCITY_RESPONSE_PER_SECOND,
-    };
-    if !scene.projection.points.is_empty() {
-        place_camera_at_initial_view(
-            &mut camera_transform,
-            &mut fly_camera,
-            dense_center,
-            distance,
-        );
-        initial_player_placement.positioned = true;
-        initial_player_placement.record_placed(
-            camera_transform.translation,
-            fly_camera.yaw,
-            fly_camera.pitch,
-            scene.camera_speed,
-        );
-    }
+    let camera_transform = Transform::default();
+    let fly_camera = FlyCamera::default();
     let scene_camera = commands
         .spawn((
             Camera3d::default(),
@@ -2121,6 +2088,7 @@ fn apply_experimental_camera_pipeline_on_spawn(
 
 #[derive(SystemParam)]
 struct ExperimentalSyncInputs<'w, 's> {
+    billboards: Option<Res<'w, BillboardControls>>,
     splat_capability: Res<'w, splat::SplatCapability>,
     splat_stats: Res<'w, splat::SplatStats>,
     dlss_state: Res<'w, splat::dlss::DlssState>,
@@ -2269,6 +2237,19 @@ fn sync_experimental_settings(
         );
     }
 
+    // The splat pool is one indivisible allocation. Evicting individual
+    // sidecars cannot make it smaller. Avoid allocating it over the limit.
+    if experimental.splats_active()
+        && inputs.billboards.as_deref().is_some_and(|controls| {
+            splat_settings.residency_bytes() > controls.texture_budget_bytes()
+        })
+    {
+        experimental.gaussian_splats = false;
+        notices.post(format!(
+            "Gaussian splats need at least {} MiB of Texture VRAM. Using billboards.",
+            splat_settings.residency_bytes().div_ceil(1 << 20)
+        ));
+    }
     let mut want_splats = experimental.splats_active();
     let window_size = inputs
         .windows
@@ -2776,34 +2757,16 @@ fn sync_render_target_presentation(
     }
 }
 
-/// Puts the camera at `translation`, looking along `yaw` and `pitch`, at
-/// rest.
+/// Puts the camera at `translation`, turned by `rotation`, at rest.
 fn place_camera_at_pose(
     transform: &mut Transform,
     camera: &mut FlyCamera,
     translation: Vec3,
-    yaw: f32,
-    pitch: f32,
+    rotation: Quat,
 ) {
     transform.translation = translation;
-    transform.rotation = fly_camera_rotation(yaw, pitch);
-    camera.yaw = yaw;
-    camera.pitch = pitch;
-    camera.velocity = Vec3::ZERO;
-}
-
-fn place_camera_at_initial_view(
-    transform: &mut Transform,
-    camera: &mut FlyCamera,
-    center: Vec3,
-    distance: f32,
-) {
-    transform.translation = center + Vec3::new(distance, distance * 0.45, distance);
-    transform.look_at(center, Vec3::Y);
-    let (yaw, pitch) = yaw_pitch_from_rotation(transform.rotation);
-    camera.yaw = yaw;
-    camera.pitch = pitch;
-    camera.velocity = Vec3::ZERO;
+    transform.rotation = rotation;
+    camera.placed();
 }
 
 /// `cell` is the distance between neighbouring layout cubes.
@@ -2830,20 +2793,34 @@ fn enforce_min_window_size(mut windows: Query<&mut Window, With<PrimaryWindow>>)
     let Ok(mut window) = windows.single_mut() else {
         return;
     };
-    let width = window.resolution.width();
-    let height = window.resolution.height();
-    if width >= MIN_WINDOW_WIDTH && height >= MIN_WINDOW_HEIGHT {
+    // A window of exactly that size may come out a hair smaller when its
+    // pixels are divided by the scale.
+    let least = MIN_INTERFACE_SIZE - 0.01;
+    if window.resolution.size().cmpge(least).all() {
         return;
     }
-    window
-        .resolution
-        .set(width.max(MIN_WINDOW_WIDTH), height.max(MIN_WINDOW_HEIGHT));
+    let least = (MIN_INTERFACE_SIZE * window.scale_factor()).round();
+    let size = window.resolution.physical_size().max(least.as_uvec2());
+    window.resolution.set_physical_resolution(size.x, size.y);
+}
+
+/// Opens and closes menus by key before anything finds out who has the
+/// pointer: the press or the wheel that comes in the same frame came later,
+/// and is no more for a scene that a menu covers.
+fn menu_keys(app: &mut App) {
+    app.add_systems(
+        PreUpdate,
+        toggle_pause_menu
+            .after(spatial_viewer_ui::UiInputCaptureSystems)
+            .after(spatial_viewer_ui::update_control_input_state)
+            .before(scene_pointer::ScenePointerSystems::Aim),
+    );
 }
 
 /// The pause key steps back one thing at a time: an open right-click menu
 /// closes itself, then whatever is being typed stops, then plugin surface focus
-/// clears, then the selection clears, and only then does the pause menu open
-/// (or step back a level).
+/// clears, then the selection clears, then a question on the Plugins page is
+/// cancelled, and only then does the pause menu open or close.
 /// The controls key opens the menu straight on the controls sheet.
 #[allow(clippy::too_many_arguments)]
 fn toggle_pause_menu(
@@ -2859,11 +2836,13 @@ fn toggle_pause_menu(
     mut active_plugin_text: Option<ResMut<ActivePluginTextInput>>,
     mut plugin_ui_events: Option<ResMut<PluginUiEvents>>,
     mut discovery_panel: Option<ResMut<spatial_viewer_ui::discovery_panel::Panel>>,
+    plugins_panel: Option<ResMut<PluginsPanel>>,
+    menu_focus: Option<ResMut<MenuFocus>>,
     mut query: Query<&mut FlyCamera>,
 ) {
     let stop_camera = |query: &mut Query<&mut FlyCamera>| {
         if let Ok(mut camera) = query.single_mut() {
-            camera.velocity = Vec3::ZERO;
+            camera.halt();
         }
     };
     let blur_plugin_focus = |plugin_focus: &mut Option<ResMut<PluginKeyboardFocus>>,
@@ -2905,13 +2884,7 @@ fn toggle_pause_menu(
             &mut active_plugin_text,
             &mut plugin_ui_events,
         );
-        if pause_menu.paused {
-            pause_menu.resume();
-        } else if pause_menu.discovering() {
-            pause_menu.close_discovery();
-        } else {
-            pause_menu.escape_pressed();
-        }
+        pause_menu.escape_pressed();
         stop_camera(&mut query);
         return;
     }
@@ -2921,6 +2894,10 @@ fn toggle_pause_menu(
             &mut active_plugin_text,
             &mut plugin_ui_events,
         );
+        // The box or list being typed into is behind the sheet from now on.
+        text_entry.commit_on_blur();
+        controls.blur_text();
+        menu_combobox.close();
         pause_menu.toggle_controls();
         stop_camera(&mut query);
         return;
@@ -2958,7 +2935,16 @@ fn toggle_pause_menu(
         return;
     }
     if pause_menu.discovering() && !pause_menu.paused {
-        pause_menu.close_discovery();
+        // Discover has shortcuts on the keys that work its controls, and gets
+        // them back first.
+        if !menu_focus.is_some_and(|mut focus| focus.leave()) {
+            pause_menu.close_discovery();
+        }
+        return;
+    }
+    if pause_menu.shows(PauseScreen::Plugins)
+        && plugins_panel.is_some_and(|mut panel| panel.cancel_question())
+    {
         return;
     }
     if !pause_menu.paused
@@ -2977,13 +2963,28 @@ fn toggle_pause_menu(
     stop_camera(&mut query);
 }
 
-/// Hero's standard material and both atlas passes read the scene view's mip
-/// bias. Updating it after UI input also sharpens already resident textures.
+/// Spatial scaling already changes the texture derivatives. Only a temporal
+/// reconstruction can resolve detail above the rendered pixel grid.
+fn billboard_mip_bias(config: &splat::dlss::DlssConfig, state: &splat::dlss::DlssState) -> f32 {
+    let output = config.output_size;
+    let ratio = if config.view_upscaling && output.x > 0 {
+        state.render_size(output).x.max(1) as f32 / output.x as f32
+    } else {
+        1.0
+    };
+    // A moving 2:1 upscale resolves more fine strokes with one further
+    // mip of detail. Native frames shimmer with that extra bias. Taper it
+    // out at smaller upscales, down to what a native frame gets.
+    let bias = ratio.min(1.0).log2();
+    (bias + bias.max(-1.0)).min(NATIVE_MIP_BIAS)
+}
+
 fn sync_billboard_mip_bias(
-    controls: Res<BillboardControls>,
+    config: Res<splat::dlss::DlssConfig>,
+    state: Res<splat::dlss::DlssState>,
     mut cameras: Query<&mut MipBias, With<FlyCamera>>,
 ) {
-    let bias = -controls.texture_sharpness();
+    let bias = billboard_mip_bias(&config, &state);
     for mut current in &mut cameras {
         if current.0 != bias {
             current.0 = bias;
@@ -3051,6 +3052,7 @@ fn apply_navigation_ui_requests(
     scene: Res<ExplorerScene>,
     morph: Res<ImageMorph>,
     simulation: Option<Res<scenery::Simulation>>,
+    mut autopilot: Autopilot,
     mut query: Query<(&mut Transform, &mut FlyCamera)>,
 ) {
     if !navigation.has_navigation_request() {
@@ -3081,11 +3083,9 @@ fn apply_navigation_ui_requests(
         .max(scene.billboard_world_size * 1.5)
         .max(1.0);
     transform.translation = target + direction.normalize() * distance;
-    transform.look_at(target, Vec3::Y);
-    let (yaw, pitch) = yaw_pitch_from_rotation(transform.rotation);
-    camera.yaw = yaw;
-    camera.pitch = pitch;
-    camera.velocity = Vec3::ZERO;
+    transform.rotation = level_looking_along(-direction, transform.rotation);
+    camera.placed();
+    autopilot.disengage();
 }
 
 fn navigation_request_target(
@@ -3107,15 +3107,6 @@ fn navigation_request_target(
     }
 }
 
-/// Whether this frame's wheel changes the fly speed. While the control panel
-/// owns the keyboard (a dropdown open, or a text field focused) the wheel
-/// scrolls that control. While a manual-spacing drag is live it adjusts the
-/// dragged selection's distance. Over a HUD panel it scrolls the panel, and
-/// over a window in the world it scrolls the window.
-fn wheel_sets_fly_speed(typing: bool, dragging: bool, ui_capture: &UiInputCapture) -> bool {
-    !(typing || dragging || ui_capture.pointer_taken())
-}
-
 fn fly_camera_controls(
     input: FlyCameraInput,
     mut navigation_settings: ResMut<NavigationSettings>,
@@ -3130,7 +3121,7 @@ fn fly_camera_controls(
     };
 
     if spatial_viewer_ui::pause_menu_captures_input(Some(&pause_menu), Some(&ui_capture)) {
-        camera.velocity = Vec3::ZERO;
+        camera.halt();
         return;
     }
 
@@ -3141,12 +3132,21 @@ fn fly_camera_controls(
     // Camera look motion is classified by `manage_right_drag_cursor` so
     // live-scene look (everywhere except fullscreen modals) and `WorldRightClick`
     // share one exact gesture classification with no sub-threshold camera nudge.
-    let look_delta = right_drag.look_delta();
-    if look_delta != Vec2::ZERO {
-        camera.yaw -= look_delta.x * camera.sensitivity;
-        camera.pitch -= look_delta.y * camera.sensitivity;
-        camera.pitch = camera.pitch.clamp(-MAX_CAMERA_PITCH, MAX_CAMERA_PITCH);
-        transform.rotation = fly_camera_rotation(camera.yaw, camera.pitch);
+    let held = |action| f32::from(u8::from(!panel_focused && input.controls.pressed(action)));
+    let look = LookInput {
+        turn: right_drag.look_delta() * camera.sensitivity,
+        roll: held(Action::RollLeft) - held(Action::RollRight),
+        level: !panel_focused && input.controls.just_pressed(Action::LevelHorizon),
+        instant: !input.animations.plays(Animation::CameraFlights),
+    };
+    let rotation = camera.steering.step(
+        transform.rotation,
+        look,
+        *input.mode,
+        input.time.delta_secs(),
+    );
+    if rotation != transform.rotation {
+        transform.rotation = rotation;
         axis_gizmo.clear_selection();
     }
 
@@ -3194,157 +3194,23 @@ fn fly_camera_controls(
     transform.translation += camera.velocity * input.time.delta_secs();
 }
 
-/// Applies mouse-wheel ticks to fly speed after `handle_selection_and_drag`
-/// has resolved whether this frame's press grabbed a world item, so same-frame
-/// item grabs adjust hold distance without altering fly speed while non-grab
-/// presses (empty space, gizmo) still preserve fly-speed wheel ticks.
+/// Changes the fly speed with the wheel, where nothing under the pointer
+/// scrolls. While the control panel owns the keyboard (a dropdown open, or a
+/// text field focused) the wheel scrolls that control. Runs after
+/// `handle_selection_and_drag`, so a wheel tick arriving with a press that
+/// grabs an item already moves the item instead.
 pub(crate) fn apply_fly_speed_wheel(
-    mut mouse_wheel: MessageReader<MouseWheel>,
+    pointer: Res<ScenePointer>,
     controls: ControlInput,
     mut navigation_settings: ResMut<NavigationSettings>,
-    pause_menu: Res<PauseMenuState>,
-    ui_capture: Res<UiInputCapture>,
     selection: Res<SelectionState>,
 ) {
-    if spatial_viewer_ui::pause_menu_captures_input(Some(&pause_menu), Some(&ui_capture))
-        || !wheel_sets_fly_speed(controls.typing(), selection.holds_item(), &ui_capture)
-    {
-        mouse_wheel.clear();
+    if controls.typing() || selection.holds_item() {
         return;
     }
-    for wheel in mouse_wheel.read() {
-        navigation_settings.apply_scroll_delta(wheel.y);
+    for &notches in pointer.free_wheel() {
+        navigation_settings.apply_scroll_delta(notches);
     }
-}
-
-/// Hides the cursor and pins it to the center of the view while the right
-/// button is dragged anywhere over the live scene (including over HUD panels,
-/// live windows, open context menus, or the 3D Discover gallery), so hover
-/// effects follow the look crosshair, and shows it there again on release. A
-/// plain right click (no motion beyond `RIGHT_DRAG_MOTION_THRESHOLD`, including
-/// release-frame motion) leaves the cursor untouched and emits
-/// [`WorldRightClick`]. Only fullscreen modal overlays (`menu_open`) suspend
-/// right-drag camera look.
-fn manage_right_drag_cursor(
-    input: ControlInput,
-    mut mouse_motion: MessageReader<MouseMotion>,
-    ui_capture: Res<UiInputCapture>,
-    pause_menu: Res<PauseMenuState>,
-    selection: Option<Res<SelectionState>>,
-    mut state: ResMut<RightDragCursorState>,
-    mut right_clicks: MessageWriter<WorldRightClick>,
-    view_pointer: Res<live_windows::ViewPointer>,
-    mut windows: Query<(&mut Window, &mut CursorOptions), With<PrimaryWindow>>,
-) {
-    state.look_delta = Vec2::ZERO;
-    let Ok((mut window, mut cursor_options)) = windows.single_mut() else {
-        return;
-    };
-    if let Some(restore_pos) = state.pending_cursor_restore.take() {
-        window.set_cursor_position(Some(restore_pos));
-    }
-    let menu_open =
-        spatial_viewer_ui::pause_menu_captures_input(Some(&pause_menu), Some(&ui_capture));
-    let center = view_center(&window);
-    let (frame_motion, frame_delta) = mouse_motion
-        .read()
-        .fold((0.0_f32, Vec2::ZERO), |(len, sum), motion| {
-            (len + motion.delta.length(), sum + motion.delta)
-        });
-
-    // Right-drag camera look is built-in everywhere while the scene is live —
-    // over the world, HUD panels, open context menus, live windows, and the 3D
-    // Discover gallery, even while left-clicking/holding on them. A click
-    // without a drag emits `WorldRightClick` on release so surfaces open menus
-    // without capturing look.
-    if input.just_pressed(Action::Look) && !menu_open {
-        state.anchor = selection
-            .as_deref()
-            .and_then(SelectionState::drag_cursor_anchor)
-            .or_else(|| window.cursor_position())
-            .or(view_pointer.0);
-        state.accumulated_motion = 0.0;
-        state.pending_delta = Vec2::ZERO;
-    }
-
-    let drag_active = state.anchor.is_some() && input.pressed(Action::Look) && !menu_open;
-    if drag_active {
-        if !state.dragging {
-            state.accumulated_motion += frame_motion;
-            state.pending_delta += frame_delta;
-            if state.accumulated_motion >= RIGHT_DRAG_MOTION_THRESHOLD {
-                state.dragging = true;
-                state.look_delta = state.pending_delta;
-                state.pending_delta = Vec2::ZERO;
-                // Move to the center before flipping grab/visibility: bevy's
-                // window sync applies a cursor-position change before grab
-                // mode changes within the same frame, so `Locked` captures
-                // this position rather than wherever the threshold crossed.
-                window.set_cursor_position(Some(center));
-                cursor_options.visible = false;
-                // `Locked` holds the cursor where it is on every platform;
-                // `Confined` with a hidden cursor happens to clip to the
-                // window's center on Windows only.
-                cursor_options.grab_mode = CursorGrabMode::Locked;
-            }
-        } else {
-            state.look_delta = frame_delta;
-            window.set_cursor_position(Some(center));
-        }
-        return;
-    }
-
-    if state.dragging {
-        if !menu_open {
-            state.look_delta = frame_delta;
-        }
-        cursor_options.visible = true;
-        cursor_options.grab_mode = CursorGrabMode::None;
-        // While carrying a selection drag, the carried item stayed at its
-        // pre-look screen position, so restore the cursor right back onto the
-        // grabbed handle instead of detaching it at center.
-        let restore_pos = selection
-            .as_deref()
-            .and_then(SelectionState::drag_cursor_anchor);
-        if state.defer_cursor_restore {
-            // On Windows, Bevy applies cursor position before grab mode in the
-            // same frame, so an off-center drag anchor waits one frame until
-            // native unlock finishes. Ordinary look releases (no item carried,
-            // or anchor already at center) unlock at center naturally — do not
-            // queue a next-frame center warp that would discard free pointer
-            // movement after release.
-            if let Some(anchor) = restore_pos.filter(|pos| pos.distance_squared(center) > 0.25) {
-                state.pending_cursor_restore = Some(anchor);
-            }
-        } else {
-            window.set_cursor_position(Some(restore_pos.unwrap_or(center)));
-        }
-    } else if !menu_open && state.anchor.is_some() && input.just_released(Action::Look) {
-        if state.accumulated_motion + frame_motion < RIGHT_DRAG_MOTION_THRESHOLD {
-            // Released before the drag threshold (including any motion arriving
-            // in the release frame): a click, not a look.
-            right_clicks.write(WorldRightClick);
-        } else {
-            // Fast flick crossed the drag threshold on the release frame:
-            // suppress `WorldRightClick` and apply the flick to camera look.
-            state.look_delta = state.pending_delta + frame_delta;
-        }
-    }
-    if state.anchor.is_some()
-        || state.accumulated_motion != 0.0
-        || state.pending_delta != Vec2::ZERO
-        || state.dragging
-    {
-        state.anchor = None;
-        state.accumulated_motion = 0.0;
-        state.pending_delta = Vec2::ZERO;
-        state.dragging = false;
-    }
-}
-
-/// The center of the window, in logical pixels.
-pub(crate) fn view_center(window: &Window) -> Vec2 {
-    Vec2::new(window.width(), window.height()) * 0.5
 }
 
 /// Shows the look crosshair for exactly as long as the view is dragged, and
@@ -3412,6 +3278,7 @@ fn teleport_on_arrow_keys(
     morph: Res<ImageMorph>,
     simulation: Option<Res<scenery::Simulation>>,
     bounds: Res<ViewBounds>,
+    mut autopilot: Autopilot,
     mut query: FlyCameraTransformQuery,
     mut last_teleport: Local<Option<TeleportAnchor>>,
 ) {
@@ -3490,6 +3357,7 @@ fn teleport_on_arrow_keys(
     // over from the anchor to the target unchanged.
     transform.translation = camera_position + (target - anchor);
     camera.velocity = Vec3::ZERO;
+    autopilot.disengage();
     *last_teleport = Some(TeleportAnchor {
         camera_position: transform.translation,
         target,
@@ -3524,6 +3392,7 @@ fn teleport_front_distance(scene: &ExplorerScene) -> f32 {
 
 fn apply_axis_gizmo_requests(
     mut axis_gizmo: ResMut<AxisGizmoState>,
+    mut autopilot: Autopilot,
     mut query: Query<(&mut Transform, &mut FlyCamera)>,
 ) {
     if !axis_gizmo.has_pending_request() {
@@ -3547,10 +3416,8 @@ fn apply_axis_gizmo_requests(
     // it is: rotate in place to face `direction` rather than repositioning
     // the camera to orbit some scene-derived center.
     transform.look_to(-direction, up);
-    let (yaw, pitch) = yaw_pitch_from_rotation(transform.rotation);
-    camera.yaw = yaw;
-    camera.pitch = pitch;
-    camera.velocity = Vec3::ZERO;
+    camera.placed();
+    autopilot.disengage();
 }
 
 type SliceBillboards<'w, 's> = Query<
@@ -3683,14 +3550,6 @@ pub(crate) fn cursor_to_render_target_position(
         return None;
     }
 
-    if cursor_position.x < 0.0
-        || cursor_position.x > window_size.x
-        || cursor_position.y < 0.0
-        || cursor_position.y > window_size.y
-    {
-        return None;
-    }
-
     Some(cursor_position / window_size * render_size.as_vec2())
 }
 
@@ -3706,17 +3565,6 @@ fn inertial_velocity(
     current_velocity.lerp(target_velocity, blend.clamp(0.0, 1.0))
 }
 
-fn yaw_pitch_from_rotation(rotation: Quat) -> (f32, f32) {
-    let forward = rotation.mul_vec3(Vec3::NEG_Z);
-    let yaw = (-forward.x).atan2(-forward.z);
-    let pitch = forward.y.clamp(-1.0, 1.0).asin();
-    (yaw, pitch)
-}
-
-fn fly_camera_rotation(yaw: f32, pitch: f32) -> Quat {
-    Quat::from_axis_angle(Vec3::Y, yaw) * Quat::from_axis_angle(Vec3::X, pitch)
-}
-
 /// Axis names used to prefix a billboard's coordinate labels; `None` where
 /// the server named no axis.
 fn billboard_axis_labels(axis_labels: &[Option<String>; 3]) -> BillboardAxisLabels {
@@ -3726,6 +3574,9 @@ fn billboard_axis_labels(axis_labels: &[Option<String>; 3]) -> BillboardAxisLabe
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::camera_look::{fly_camera_rotation, yaw_pitch_from_rotation};
+    use crate::video_strip::StripMaterial;
+    use spatial_viewer_ui::hud_style::{HudFonts, HudTheme};
     use spatial_viewer_ui::AxisGizmoFace;
 
     #[test]
@@ -3744,7 +3595,7 @@ mod tests {
 
     #[test]
     fn gpu_upload_budget_activates_after_static_startup_assets() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.init_resource::<RenderAssetBytesPerFrame>()
             .init_resource::<FrameUploadBudget>()
             .init_resource::<live_windows::LiveWindowFrameBytes>()
@@ -3942,10 +3793,7 @@ mod tests {
 
     #[test]
     fn cursor_to_render_target_position_scales_full_window() {
-        let window = Window {
-            resolution: (1600u32, 1000u32).into(),
-            ..default()
-        };
+        let window = crate::test_fixtures::window_with_cursor(UVec2::new(1600, 1000), None);
         let render_size = UVec2::new(800, 500);
 
         assert_eq!(
@@ -3957,8 +3805,9 @@ mod tests {
             Some(Vec2::new(400.0, 25.0))
         );
         assert_eq!(
-            cursor_to_render_target_position(&window, Vec2::new(1601.0, 500.0), render_size),
-            None
+            cursor_to_render_target_position(&window, Vec2::new(1700.0, 500.0), render_size),
+            Some(Vec2::new(850.0, 250.0)),
+            "where a press can be held"
         );
     }
 
@@ -3983,26 +3832,20 @@ mod tests {
 
     #[test]
     fn video_controls_systems_run_without_query_conflicts() {
-        let mut app = App::new();
-        app.add_plugins(MinimalPlugins);
-        app.insert_resource(test_scene());
+        let mut app = crate::test_fixtures::scene_app();
         app.insert_resource(VideoControlsState::default());
-        app.insert_resource(SelectionState::default());
-        app.insert_resource(PauseMenuState::default());
         app.insert_resource(AudioPlaybackState::without_output());
         app.init_resource::<VideoPlaybackState>();
-        app.insert_resource(MediaSettings::in_memory());
-        app.init_resource::<MediaProbes>();
-        app.init_resource::<PlaybackSettings>();
-        app.insert_resource(VideoControlsFont(None));
-        app.init_resource::<Assets<Mesh>>();
-        app.init_resource::<Assets<StandardMaterial>>();
-        app.init_resource::<Assets<Image>>();
+        app.init_resource::<HudTheme>();
+        app.init_resource::<HudFonts>();
+        app.init_resource::<Assets<Font>>();
+        app.init_resource::<Assets<StripMaterial>>();
+        app.insert_resource(VideoStripAssets::new(&mut Assets::default()));
         app.add_systems(
             Update,
             (
                 advance_video_clocks,
-                update_video_strip_labels,
+                draw_strip_atlas,
                 layout_video_strip_parts,
             )
                 .chain(),
@@ -4012,32 +3855,14 @@ mod tests {
     }
 
     fn billboard_menu_test_app(scene: ExplorerScene, actions: item_actions::ItemActions) -> App {
-        let mut app = App::new();
-        app.add_plugins(MinimalPlugins);
+        let mut app = crate::test_fixtures::scene_app_with(scene);
         app.add_plugins(ContextMenuPlugin::<BillboardMenuCommand>::default());
-        app.insert_resource(scene);
-        app.init_resource::<RenderResolutionSettings>();
-        app.init_resource::<PauseMenuState>();
-        app.init_resource::<UiInputCapture>();
-        app.init_resource::<ButtonInput<KeyCode>>();
-        app.init_resource::<ButtonInput<MouseButton>>();
         app.init_resource::<VideoControlsState>();
         app.init_resource::<VideoPlaybackState>();
-        app.init_resource::<MediaProbes>();
-        app.init_resource::<FolderHandles>();
-        app.init_resource::<ArrangementHistory>();
-        app.init_resource::<FolderControls>();
         app.insert_resource(actions);
         app.init_resource::<DownloadSettings>();
-        app.init_resource::<StartMenuState>();
-        app.init_resource::<spatial_viewer_ui::PluginsPanel>();
-        app.init_resource::<spatial_viewer_ui::ViewerNotices>();
-        app.init_resource::<ImageMorph>();
-        app.insert_resource(MediaSettings::in_memory());
         app.init_resource::<BillboardMenuTarget>();
         app.init_non_send_resource::<ClipboardHandle>();
-        app.add_message::<WorldRightClick>();
-        app.add_message::<FolderCommand>();
         app.add_systems(
             Update,
             billboard_menu_systems()
@@ -4100,8 +3925,8 @@ mod tests {
                     match listener.accept() {
                         Ok((mut socket, _)) => {
                             let _ = socket.set_nonblocking(false);
-                            let _ =
-                                socket.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                            let _ = socket
+                                .set_read_timeout(Some(crate::test_fixtures::TEST_HANG_TIMEOUT));
                             let mut reader = BufReader::new(socket.try_clone().expect("clone"));
                             let mut request_line = String::new();
                             if reader.read_line(&mut request_line).unwrap_or(0) > 0 {
@@ -4299,7 +4124,7 @@ mod tests {
             "normal viewer runs must still open the host audio output"
         );
 
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.insert_resource(ui_gallery::UiGalleryRun::new(std::path::PathBuf::from(
             "unused-gallery-out",
         )));
@@ -4354,8 +4179,6 @@ mod tests {
         for _ in 0..5 {
             app.update();
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        app.update();
 
         assert_eq!(
             app.world().resource::<MediaSettings>().video(PATH).speed,
@@ -4391,23 +4214,16 @@ mod tests {
         scene.client = SpatialApiClient::new(&server.base_url);
         let mut app = billboard_menu_test_app(scene, item_actions::ItemActions::new(true));
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            app.update();
-            let loaded = !app
-                .world()
-                .resource::<item_actions::ItemActions>()
-                .sections_for(spatial_api::ActionTargetScope::SingleBillboard, None, &[])
-                .is_empty();
-            if loaded {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "regular viewer session did not fetch the action catalog within timeout"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        crate::test_fixtures::advance_frames_until(
+            &mut app,
+            "regular viewer session did not fetch the action catalog within timeout",
+            |app| {
+                !app.world()
+                    .resource::<item_actions::ItemActions>()
+                    .sections_for(spatial_api::ActionTargetScope::SingleBillboard, None, &[])
+                    .is_empty()
+            },
+        );
 
         let sections = app
             .world()
@@ -4431,7 +4247,7 @@ mod tests {
     fn the_cutaway_spares_a_morph() {
         use bevy::ecs::system::RunSystemOnce;
 
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.init_resource::<ControlPanelState>()
             .init_resource::<ButtonInput<MouseButton>>()
             .insert_resource(test_scene())
@@ -4463,16 +4279,7 @@ mod tests {
             },
             spatial_viewer_ui::ViewerUiButton::SetSliceDepthFromSlider,
         ));
-        app.world_mut().spawn((
-            FlyCamera {
-                yaw: 0.0,
-                pitch: 0.0,
-                sensitivity: 0.002,
-                velocity: Vec3::ZERO,
-                velocity_response: 6.5,
-            },
-            Transform::IDENTITY,
-        ));
+        crate::test_fixtures::camera_at(Transform::IDENTITY).spawn(app.world_mut());
         let mut point = image_morph::tests::scattered(1).remove(0);
         point.position = Vec3::NEG_Z * BILLBOARD_WORLD_SIZE;
         let points = [point.clone()];
@@ -4505,7 +4312,7 @@ mod tests {
     fn menu_cap_toggles_directly_while_escape_steps_back() {
         use spatial_viewer_ui::{ControlBindings, Input, TextEntryTarget, ViewerUiButton};
 
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.init_resource::<ControlBindings>()
             .init_resource::<ControlInputState>()
             .init_resource::<ButtonInput<KeyCode>>()
@@ -4570,10 +4377,98 @@ mod tests {
     }
 
     #[test]
+    fn what_comes_with_the_pause_key_is_not_for_the_scene() {
+        let mut app = crate::test_fixtures::scene_app();
+        /// What was told whoever passes presses and the wheel on: windows,
+        /// plugins and the Discover panel with its cards.
+        #[derive(Resource, Default)]
+        struct Delivered(bool);
+
+        let deliver = |pointer: Res<ScenePointer>, mut delivered: ResMut<Delivered>| {
+            delivered.0 = pointer.pressed().is_some() || pointer.wheel() != 0.0;
+        };
+        app.add_plugins((scene_pointer::ScenePointerPlugin, menu_keys))
+            .init_resource::<Delivered>()
+            .add_systems(
+                PreUpdate,
+                (
+                    spatial_viewer_ui::update_ui_input_capture
+                        .in_set(spatial_viewer_ui::UiInputCaptureSystems),
+                    deliver.in_set(scene_pointer::ScenePointerSystems::Deliver),
+                ),
+            )
+            .add_systems(Update, apply_fly_speed_wheel);
+        let size = UVec2::new(800, 600);
+        let cursor = Some(size.as_vec2() * 0.5);
+        crate::test_fixtures::spawn_primary_window(app.world_mut(), size, cursor);
+        crate::test_fixtures::camera_at(Transform::IDENTITY)
+            .with_viewport(size)
+            .spawn(app.world_mut());
+        let select = crate::test_fixtures::mouse_button(&app, Action::Select);
+        let pause = crate::test_fixtures::key(&app, Action::PauseMenu);
+        let speed = |app: &App| app.world().resource::<NavigationSettings>().base_speed;
+        app.update();
+
+        // Opening the menu, closing it, and with it closed.
+        for (pauses, paused, scene_scrolls) in [
+            (true, true, false),
+            (true, false, false),
+            (false, false, true),
+        ] {
+            let before = speed(&app);
+            let world = app.world_mut();
+            world.resource_mut::<ButtonInput<KeyCode>>().reset(pause);
+            if pauses {
+                world.resource_mut::<ButtonInput<KeyCode>>().press(pause);
+            }
+            let mut buttons = world.resource_mut::<ButtonInput<MouseButton>>();
+            buttons.reset(select);
+            buttons.press(select);
+            crate::test_fixtures::scroll(world, 1.0);
+            app.update();
+            assert_eq!(app.world().resource::<PauseMenuState>().paused, paused);
+            let pointer = app.world().resource::<scene_pointer::ScenePointer>();
+            assert_eq!(pointer.pressed().is_some(), scene_scrolls);
+            assert_eq!(app.world().resource::<Delivered>().0, scene_scrolls);
+            assert_eq!(speed(&app) != before, scene_scrolls, "paused: {paused}");
+        }
+    }
+
+    #[test]
+    fn the_controls_key_leaves_the_box_behind_the_sheet() {
+        use spatial_viewer_ui::{ControlBindings, Input, TextEntryTarget};
+
+        let mut app = crate::test_fixtures::scene_app();
+        app.add_systems(Update, toggle_pause_menu);
+        let bindings = app.world().resource::<ControlBindings>();
+        let Some(Input::Key(key)) = bindings
+            .chords(Action::ShowControls)
+            .next()
+            .map(|chord| chord.input)
+        else {
+            panic!("the default controls binding is a keyboard key");
+        };
+        let world = app.world_mut();
+        let mut entry = world.resource_mut::<TextEntry>();
+        entry.begin(TextEntryTarget::TargetPole(2), "calm sea");
+        world.resource_mut::<ButtonInput<KeyCode>>().press(key);
+        app.update();
+        let world = app.world_mut();
+        assert_eq!(
+            world.resource::<PauseMenuState>().screen,
+            PauseScreen::Controls
+        );
+        let mut entry = world.resource_mut::<TextEntry>();
+        assert!(!entry.is_active());
+        let kept = vec![(2, "calm sea".to_owned())];
+        assert_eq!(entry.drain_submitted_poles(), kept);
+    }
+
+    #[test]
     fn pause_menu_button_and_escape_close_in_world_discover_without_pausing() {
         use spatial_viewer_ui::{ControlBindings, Input, ViewerUiButton};
 
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.init_resource::<ControlBindings>()
             .init_resource::<ControlInputState>()
             .init_resource::<ButtonInput<KeyCode>>()
@@ -4623,6 +4518,84 @@ mod tests {
         }
     }
 
+    #[test]
+    fn escape_cancels_a_plugin_question_before_it_closes_the_menu() {
+        use spatial_api::PluginsListResponse;
+        use spatial_viewer_ui::{ControlBindings, Input};
+
+        let mut app = crate::test_fixtures::scene_app();
+        let mut plugins = PluginsPanel::default();
+        plugins.set_supported(true);
+        plugins.set_connected(true);
+        plugins.show_list(PluginsListResponse {
+            plugins: vec![],
+            rollback_available: true,
+        });
+        plugins.begin_rollback();
+        plugins.resolve_rollback_preview(None);
+        app.insert_resource(plugins)
+            .insert_resource(PauseMenuState {
+                paused: true,
+                screen: PauseScreen::Plugins,
+                ..default()
+            })
+            .add_systems(Update, toggle_pause_menu);
+        let Input::Key(escape) = app
+            .world()
+            .resource::<ControlBindings>()
+            .chords(Action::PauseMenu)
+            .next()
+            .unwrap()
+            .input
+        else {
+            panic!("the default pause binding is a keyboard key");
+        };
+        for paused in [true, false] {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.reset_all();
+            keys.press(escape);
+            app.update();
+            let world = app.world();
+            assert!(world
+                .resource::<PluginsPanel>()
+                .pending_rollback()
+                .is_none());
+            assert_eq!(world.resource::<PauseMenuState>().paused, paused);
+        }
+    }
+
+    #[test]
+    fn the_controls_key_opens_and_closes_the_controls_page() {
+        use spatial_viewer_ui::{ControlBindings, Input};
+
+        let mut app = crate::test_fixtures::scene_app();
+        app.init_resource::<PauseMenuState>()
+            .add_systems(Update, toggle_pause_menu);
+        let bindings = app.world().resource::<ControlBindings>();
+        let chord = bindings.chords(Action::ShowControls).next().unwrap();
+        let Input::Key(controls_key) = chord.input else {
+            panic!("the default controls binding is a keyboard key");
+        };
+        let press = |app: &mut App| {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.reset_all();
+            keys.press(controls_key);
+            app.update();
+        };
+        for from in [None, Some(PauseScreen::Plugins)] {
+            if let Some(page) = from {
+                app.world_mut()
+                    .resource_mut::<PauseMenuState>()
+                    .open_page(page);
+            }
+            press(&mut app);
+            let menu = app.world().resource::<PauseMenuState>();
+            assert!(menu.shows(PauseScreen::Controls), "from {from:?}");
+            press(&mut app);
+            assert!(!app.world().resource::<PauseMenuState>().paused);
+        }
+    }
+
     /// Holding a slider while Escape closes its menu leaves the value where
     /// it was: the hidden slider follows neither the pointer nor the release.
     /// The next time the menu opens, the slider drags as usual.
@@ -4639,10 +4612,7 @@ mod tests {
         const SIZE: UVec2 = UVec2::new(1920, 1080);
 
         fn point_at(app: &mut App, position: Vec2) {
-            let world = app.world_mut();
-            let mut windows = world.query_filtered::<&mut Window, With<PrimaryWindow>>();
-            let mut window = windows.single_mut(world).unwrap();
-            window.set_cursor_position(Some(position));
+            crate::test_fixtures::set_primary_cursor(app.world_mut(), Some(position));
             app.update();
         }
         fn input(app: &App, action: Action) -> Input {
@@ -4692,7 +4662,7 @@ mod tests {
         fn open_settings(app: &mut App) -> impl Fn(f32) -> Vec2 {
             escape(app);
             let key = button_rect(app, |button| {
-                matches!(button, ViewerUiButton::PauseSettings)
+                matches!(button, ViewerUiButton::PausePage(PauseScreen::Settings))
             });
             point_at(app, key.center());
             click(app, ButtonState::Pressed);
@@ -4710,9 +4680,9 @@ mod tests {
             format!("{:.0}%", volume * 100.0)
         }
 
-        // One press of Escape leaves the Settings page, two close the menu.
-        for escapes in [1, 2] {
-            let mut app = App::new();
+        // Escape closes the menu; a key such as F1 changes the page.
+        for closes in [true, false] {
+            let mut app = crate::test_fixtures::bare_app();
             app.add_plugins((
                 MinimalPlugins,
                 AssetPlugin::default(),
@@ -4749,6 +4719,7 @@ mod tests {
             .init_resource::<TextEntry>()
             .init_resource::<SelectionState>()
             .init_resource::<RenderResolutionSettings>()
+            .init_resource::<UiSize>()
             .init_resource::<AudioSettings>()
             .init_resource::<PlaybackSettings>()
             .init_resource::<ViewSettings>()
@@ -4758,24 +4729,19 @@ mod tests {
             .add_systems(Startup, |mut commands: Commands| {
                 spawn_viewer_ui(&mut commands);
             })
+            .add_plugins(menu_keys)
             .add_systems(
                 Update,
                 (
                     handle_pause_menu_buttons,
                     handle_audio_buttons,
-                    toggle_pause_menu,
                     update_pause_panels,
+                    update_settings_sliders,
                     update_start_panels,
                 )
                     .chain(),
             );
-            app.world_mut().spawn((
-                Window {
-                    resolution: bevy::window::WindowResolution::new(SIZE.x, SIZE.y),
-                    ..default()
-                },
-                PrimaryWindow,
-            ));
+            crate::test_fixtures::spawn_primary_window(app.world_mut(), SIZE, None);
             app.update();
             let world = app.world_mut();
             let mut cameras = world.query::<&mut Camera>();
@@ -4799,21 +4765,25 @@ mod tests {
             click(&mut app, ButtonState::Pressed);
             assert_eq!(volume(&app), "75%");
 
-            for _ in 0..escapes {
+            if closes {
                 escape(&mut app);
+            } else {
+                let mut menu = app.world_mut().resource_mut::<PauseMenuState>();
+                menu.toggle_controls();
+                app.update();
             }
             let menu = app.world().resource::<PauseMenuState>();
-            assert_eq!(menu.paused, escapes == 1);
-            assert!(menu.screen != PauseScreen::Settings);
+            assert_eq!(menu.paused, !closes);
+            assert!(!menu.shows(PauseScreen::Settings));
             for fraction in [0.5, 0.1, -0.5] {
                 point_at(&mut app, on_slider(fraction));
-                assert_eq!(volume(&app), "75%", "moved with the menu closed");
+                assert_eq!(volume(&app), "75%", "moved with the page closed");
             }
             click(&mut app, ButtonState::Released);
             app.update();
-            assert_eq!(volume(&app), "75%", "released with the menu closed");
+            assert_eq!(volume(&app), "75%", "released with the page closed");
 
-            if escapes == 1 {
+            if !closes {
                 escape(&mut app);
             }
             let on_slider = open_settings(&mut app);
@@ -4832,57 +4802,64 @@ mod tests {
         }
     }
 
-    /// Scrolling a HUD panel scrolls only the panel, not the fly speed too.
     #[test]
-    fn the_wheel_sets_fly_speed_only_over_the_world() {
-        let world = UiInputCapture::default();
-        assert!(wheel_sets_fly_speed(false, false, &world));
-        let over_panel = UiInputCapture {
-            pointer_over_ui: true,
-            ..default()
-        };
-        assert!(!wheel_sets_fly_speed(false, false, &over_panel));
-        let over_window = UiInputCapture {
-            pointer_over_live_window: true,
-            ..default()
-        };
-        assert!(!wheel_sets_fly_speed(false, false, &over_window));
-        assert!(!wheel_sets_fly_speed(true, false, &world));
-        assert!(!wheel_sets_fly_speed(false, true, &world));
+    fn billboard_detail_tracks_only_active_whole_view_upscaling() {
+        use splat::dlss::{DlssConfig, DlssResolutions, DlssState};
+        for percent in [50, 75, 100, 150] {
+            let size = UVec2::new(1600, 1000) * percent / 100;
+            let mut config = DlssConfig {
+                output_size: size,
+                view_upscaling: true,
+                ..default()
+            };
+            let active = DlssState::active_only(DlssResolutions {
+                render: size / 2,
+                upscaled: size,
+                feature: spatial_viewer_ui::DlssFeature::SuperResolution,
+            });
+            assert_eq!(
+                billboard_mip_bias(&config, &DlssState::OFF),
+                NATIVE_MIP_BIAS
+            );
+            assert_eq!(billboard_mip_bias(&config, &active), -2.0);
+            config.view_upscaling = false;
+            assert_eq!(billboard_mip_bias(&config, &active), NATIVE_MIP_BIAS);
+            config.view_upscaling = true;
+            config.output_size = size * 2;
+            assert_eq!(billboard_mip_bias(&config, &active), NATIVE_MIP_BIAS);
+        }
     }
 
     #[test]
-    fn texture_sharpness_updates_only_the_scene_camera_live() {
-        let mut app = App::new();
-        app.insert_resource(BillboardControls::new(512, 0))
-            .add_systems(PostUpdate, sync_billboard_mip_bias);
-        let scene = app
-            .world_mut()
-            .spawn(FlyCamera {
-                yaw: 0.0,
-                pitch: 0.0,
-                sensitivity: 0.0025,
-                velocity: Vec3::ZERO,
-                velocity_response: CAMERA_VELOCITY_RESPONSE_PER_SECOND,
-            })
-            .id();
-        let other = app.world_mut().spawn(MipBias(0.25)).id();
-        app.update();
-        assert_eq!(app.world().get::<MipBias>(scene).unwrap().0, -0.5);
+    fn only_a_window_below_the_minimum_grows_and_only_where_it_is_too_small() {
+        use bevy::ecs::system::RunSystemOnce;
 
-        for sharpness in [0.0, 0.75, 1.0, 0.0] {
-            app.world_mut()
-                .resource_mut::<BillboardControls>()
-                .texture_sharpness = sharpness;
-            app.update();
-            assert_eq!(app.world().get::<MipBias>(scene).unwrap().0, -sharpness);
-            assert_eq!(app.world().get::<MipBias>(other).unwrap().0, 0.25);
+        for (scale, before, after) in [
+            // 1152 pixels at 120% come out a hair below 960.
+            (1.2, [1152, 924], [1152, 924]),
+            (1.2, [1100, 924], [1152, 924]),
+            (1.0, [900, 500], [960, 540]),
+            (2.0, [1920, 900], [1920, 1080]),
+        ] {
+            let mut world = World::new();
+            let mut window = Window::default();
+            window.resolution.set_scale_factor(scale);
+            window
+                .resolution
+                .set_physical_resolution(before[0], before[1]);
+            let window = world.spawn((window, PrimaryWindow)).id();
+            // Every frame looks again: nothing may drift.
+            for _ in 0..5 {
+                world.run_system_once(enforce_min_window_size).unwrap();
+            }
+            let size = world.get::<Window>(window).unwrap().physical_size();
+            assert_eq!(size.to_array(), after, "{before:?} at {scale}");
         }
     }
 
     #[test]
     fn camera_experimental_pipeline_syncs_hdr_prepasses_and_markers_live() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins(MinimalPlugins);
         app.insert_resource(ExperimentalSettings {
             status: ExperimentalStatus {
@@ -4897,16 +4874,7 @@ mod tests {
         });
         let camera = app
             .world_mut()
-            .spawn((
-                Camera3d::default(),
-                FlyCamera {
-                    yaw: 0.0,
-                    pitch: 0.0,
-                    sensitivity: 0.0025,
-                    velocity: Vec3::ZERO,
-                    velocity_response: CAMERA_VELOCITY_RESPONSE_PER_SECOND,
-                },
-            ))
+            .spawn((Camera3d::default(), crate::test_fixtures::fly_camera()))
             .id();
         app.add_systems(Update, sync_scene_camera_experimental_pipeline);
 
@@ -5131,40 +5099,7 @@ mod tests {
         ));
     }
 
-    pub(crate) fn test_scene() -> ExplorerScene {
-        ExplorerScene {
-            projection: spatial_api::ProjectionPage {
-                axis_labels: [None, None, None],
-                axis_pole_labels: None,
-                score_label: None,
-                cap_table: Vec::new(),
-                offset: 0,
-                limit: 0,
-                total: 0,
-                points: Vec::new(),
-            }
-            .into(),
-            bounds: Bounds3 {
-                minimum: Vec3::ZERO,
-                maximum: Vec3::ZERO,
-                center: Vec3::ZERO,
-                max_extent: 1.0,
-            },
-            image_points: Vec::new(),
-            client: SpatialApiClient::new("http://127.0.0.1:8765"),
-            projection_limit: 0,
-            folders: FolderScene::default(),
-            folder_generation: 0,
-            catalog_generation: 0,
-            texture_budget_mib: 1024,
-            image_concurrency: 1,
-            max_texture_side: 0,
-            billboard_world_size: BILLBOARD_WORLD_SIZE,
-            camera_speed: 2.0,
-            navigation_reference_distance: 6.0,
-            initial_view_distance: 15.0,
-            axis_labels: Default::default(),
-            debug_probe_billboard: false,
-        }
+    fn test_scene() -> ExplorerScene {
+        crate::test_fixtures::empty_scene()
     }
 }

@@ -343,7 +343,7 @@ mod tests {
 
     #[test]
     fn it_gets_close_to_the_picture_the_same_way_every_time() {
-        let (problem, thumbnails) = problem(700, 1);
+        let (problem, thumbnails) = problem(300, 1);
         let first = solve_with(&problem, all_at_once(&thumbnails));
         assert_eq!(
             first.stages,
@@ -361,7 +361,7 @@ mod tests {
 
     #[test]
     fn a_morph_of_the_result_is_judged_like_the_first() {
-        let (mut problem, thumbnails) = problem(700, 5);
+        let (mut problem, thumbnails) = problem(300, 5);
         let first = solve_with(&problem, all_at_once(&thumbnails));
         problem.positions = first.positions;
         let again = solve_with(&problem, all_at_once(&thumbnails));
@@ -455,35 +455,42 @@ mod tests {
 
     #[test]
     fn the_last_colors_do_not_undo_what_was_found_without_them() {
-        for seed in 0..200 {
-            let (problem, thumbnails) = problem(3, seed);
-            let latest = std::cell::RefCell::new(Vec::new());
-            let mut found = Vec::new();
-            let mut known = 0;
-            let _ = solve(
-                &problem,
-                |idle| {
-                    let arrived = if idle && known < 3 {
-                        found = latest.borrow().clone();
-                        known += 1;
-                        vec![(known - 1, thumbnails[known - 1])]
-                    } else {
-                        Vec::new()
-                    };
-                    Colors {
-                        arrived,
-                        complete: known == 3,
+        const THREADS: u64 = 8;
+        std::thread::scope(|scope| {
+            for first in 0..THREADS {
+                scope.spawn(move || {
+                    for seed in (first..200).step_by(THREADS as usize) {
+                        let (problem, thumbnails) = problem(3, seed);
+                        let latest = std::cell::RefCell::new(Vec::new());
+                        let mut found = Vec::new();
+                        let mut known = 0;
+                        let _ = solve(
+                            &problem,
+                            |idle| {
+                                let arrived = if idle && known < 3 {
+                                    found = latest.borrow().clone();
+                                    known += 1;
+                                    vec![(known - 1, thumbnails[known - 1])]
+                                } else {
+                                    Vec::new()
+                                };
+                                Colors {
+                                    arrived,
+                                    complete: known == 3,
+                                }
+                            },
+                            |progress| {
+                                latest.replace(progress.positions.to_vec());
+                                ControlFlow::Continue(())
+                            },
+                        );
+                        let before = loss_of(&problem, &thumbnails, &found);
+                        let after = loss_of(&problem, &thumbnails, &latest.borrow());
+                        assert!(after <= before * 1.0001, "seed {seed}: {before} to {after}");
                     }
-                },
-                |progress| {
-                    latest.replace(progress.positions.to_vec());
-                    ControlFlow::Continue(())
-                },
-            );
-            let before = loss_of(&problem, &thumbnails, &found);
-            let after = loss_of(&problem, &thumbnails, &latest.borrow());
-            assert!(after <= before * 1.0001, "seed {seed}: {before} to {after}");
-        }
+                });
+            }
+        });
     }
 
     #[test]

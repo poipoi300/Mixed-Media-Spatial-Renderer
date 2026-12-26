@@ -3,19 +3,44 @@ use std::{collections::HashMap, path::PathBuf};
 use bevy::prelude::*;
 use crossbeam_channel::TryRecvError;
 
-use crate::ffmpeg_pipe::{spawn_ffmpeg_stream, FfmpegStream, StreamEnd, StreamItem};
+use crate::ffmpeg_pipe::{FfmpegStream, StreamEnd, StreamItem};
 use crate::media_decode::{
-    video_decode_side, video_stream_arguments, DecodedImage, MediaLocation, SubtitleBurn,
-    VideoSource, VideoTiming, DEFAULT_MAX_VIDEO_FPS,
+    video_decode_side, video_stream_arguments, MediaLocation, SubtitleBurn, VideoSource,
+    VideoTiming, DEFAULT_MAX_VIDEO_FPS,
 };
-use crate::media_probe::MediaProbe;
+use crate::media_probe::{MediaProbe, VideoStreamInfo};
+use crate::video_frame::Frame;
 
-/// Frames a stream decodes ahead of the playhead, in seconds of playback.
-/// Each frame is uncompressed RGBA (4 MiB at the 1024 px video side), so this
-/// is kept to what rides out a decoder briefly falling behind.
-const VIDEO_READ_AHEAD_SECONDS: f32 = 0.5;
-const VIDEO_MIN_READ_AHEAD_FRAMES: usize = 2;
-const VIDEO_MAX_READ_AHEAD_FRAMES: usize = 30;
+const READ_AHEAD_BYTES: usize = 64 * 1024 * 1024;
+
+/// Keep up to half a second available without queuing more than 64 MiB
+/// per decoder at its probed size. A single large frame can always pass.
+fn read_ahead_frames(fps: f32, frame_bytes: Option<usize>) -> usize {
+    let by_bytes = frame_bytes.map_or(1, |bytes| READ_AHEAD_BYTES / bytes.max(1));
+    ((fps * 0.5).ceil() as usize).min(by_bytes).clamp(1, 30)
+}
+
+/// The probe only describes the first frame. Count the actual bytes after
+/// conversion and mip generation. Only the decoder can wait for space.
+/// Dropping the player disconnects the return channel and wakes it.
+struct QueueBytes {
+    used: std::cell::Cell<usize>,
+    returned: crossbeam_channel::Receiver<usize>,
+}
+
+impl QueueBytes {
+    fn reserve(&self, bytes: usize) {
+        let mut used = self.used.get() - self.returned.try_iter().sum::<usize>();
+        while used > 0 && used + bytes > READ_AHEAD_BYTES {
+            let Ok(released) = self.returned.recv() else {
+                return;
+            };
+            used -= released;
+        }
+        self.used.set(used + bytes);
+    }
+}
+
 /// A playhead this far past the last frame a stream decoded is reached
 /// sooner by restarting ffmpeg at it (one keyframe seek) than by decoding
 /// every frame up to it.
@@ -36,6 +61,7 @@ pub struct VideoPlaybackState {
     /// Ceiling on any video's playback rate; slower sources play natively.
     max_fps: f32,
     active: HashMap<usize, ActiveVideoPlayback>,
+    pub(crate) storage_limit: Option<usize>,
 }
 
 impl Default for VideoPlaybackState {
@@ -73,25 +99,30 @@ struct ActiveVideoPlayback {
     /// Set when a stream failed without a frame; the video then stays on
     /// the frame it shows instead of respawning ffmpeg every frame.
     broken: bool,
+    rgba_only: bool,
 }
 
 /// One running ffmpeg frame stream.
 #[derive(Debug)]
 struct FrameStream {
-    decoder: FfmpegStream<Vec<u8>>,
+    decoder: FfmpegStream<Frame>,
+    native: bool,
+    release: Option<crossbeam_channel::Sender<usize>>,
     start_frame_index: u64,
     /// Index the next frame read off the stream carries: frames come out one
     /// per playback frame from the start frame on.
     next_frame_index: u64,
-    /// A frame read off the stream that is not due yet.
-    pending: Option<(u64, Vec<u8>)>,
+    /// The first decoded frame not yet due.
+    pending: Option<(u64, Frame)>,
     end: Option<StreamEnd>,
 }
 
 impl FrameStream {
-    fn new(records: FfmpegStream<Vec<u8>>, start_frame_index: u64) -> Self {
+    fn new(records: FfmpegStream<Frame>, start_frame_index: u64) -> Self {
         Self {
             decoder: records,
+            native: false,
+            release: None,
             start_frame_index,
             next_frame_index: start_frame_index,
             pending: None,
@@ -116,15 +147,16 @@ impl FrameStream {
 
     /// Reads frames up to `target`, keeping the latest one due and holding
     /// the first one past it. Returns whether the stream's end was read.
-    fn read_to(&mut self, target: u64, due: &mut Option<(u64, Vec<u8>)>) -> bool {
-        if self.end.is_some() {
-            return false;
-        }
+    fn read_to(&mut self, target: u64, due: &mut Option<(u64, Frame)>) -> bool {
         loop {
             let frame = match self.pending.take() {
                 Some(frame) => frame,
+                None if self.end.is_some() => return false,
                 None => match self.decoder.records.try_recv() {
                     Ok(StreamItem::Record(rgba)) => {
+                        if let Some(release) = &self.release {
+                            let _ = release.send(rgba.bytes.len());
+                        }
                         let index = self.next_frame_index;
                         self.next_frame_index += 1;
                         (index, rgba)
@@ -169,6 +201,7 @@ impl VideoPlaybackState {
         Self {
             max_fps,
             active: HashMap::new(),
+            storage_limit: Some(crate::video_frame::MAX_FRAME_BYTES),
         }
     }
 
@@ -222,8 +255,24 @@ impl VideoPlaybackState {
                 last_frame_index: None,
                 end_probe_frames: 1,
                 broken: false,
+                rgba_only: false,
             },
         );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_test_frame(&mut self, image_id: usize) {
+        self.activate(image_id, "unreadable.mp4", 1024);
+        let active = self.active.get_mut(&image_id).unwrap();
+        active.timing = Some(VideoTiming::new(Some(60.), 60.));
+        let (tx, rx) = crossbeam_channel::bounded(2);
+        tx.send(StreamItem::Record(Frame::rgba(
+            UVec2::splat(1024),
+            vec![255; 4 * 1024 * 1024],
+        )))
+        .unwrap();
+        tx.send(StreamItem::End(StreamEnd::Finished)).unwrap();
+        active.stream = Some(FrameStream::new(FfmpegStream::for_test(rx), 0));
     }
 
     pub fn deactivate(&mut self, image_id: usize) {
@@ -266,6 +315,21 @@ impl VideoPlaybackState {
         })
     }
 
+    pub(crate) fn playing_or_seeking(
+        &self,
+        controls: &crate::video_controls::VideoControlsState,
+    ) -> bool {
+        self.active.iter().any(|(&id, video)| {
+            // A failed probe may still try ffmpeg with a fallback rate. Only
+            // count that stream once it actually delivers a picture.
+            !video.broken
+                && (video.video_stream_index.is_some() || video.applied_frame_index.is_some())
+                && controls.clock(id).is_some_and(|clock| {
+                    controls.clock_advancing(id) || !self.shows_frame_at(id, clock.time_seconds())
+                })
+        })
+    }
+
     /// ffmpeg frame streams currently running across all videos.
     pub fn stream_count(&self) -> usize {
         self.active
@@ -283,11 +347,11 @@ impl VideoPlaybackState {
         position: PlaybackPosition,
         probe: &MediaProbe,
         subtitles: Option<SubtitleBurn>,
-    ) -> Option<DecodedImage> {
+    ) -> Option<Frame> {
         let max_fps = self.max_fps;
         let active = self.active.get_mut(&image_id)?;
         let timing = active.resolve_timing(probe, max_fps)?;
-        if active.broken {
+        if active.broken || crate::video_frame::outdated_ffmpeg() {
             return None;
         }
         active.choose_subtitles(subtitles);
@@ -301,7 +365,8 @@ impl VideoPlaybackState {
             return None;
         }
         if active.stream_must_restart(timing, target, position.advancing) {
-            active.start_stream(image_id, timing, target);
+            let video = probe.info().and_then(|i| i.video.as_ref());
+            active.start_stream(image_id, timing, target, video, self.storage_limit);
         }
         let image = active.read_stream_to(image_id, target);
         if active.broken
@@ -388,12 +453,34 @@ impl ActiveVideoPlayback {
         }
     }
 
-    fn start_stream(&mut self, image_id: usize, timing: VideoTiming, start_frame_index: u64) {
+    fn start_stream(
+        &mut self,
+        image_id: usize,
+        timing: VideoTiming,
+        start_frame_index: u64,
+        video: Option<&VideoStreamInfo>,
+        storage_limit: Option<usize>,
+    ) {
         self.stream = None;
         let side = video_decode_side(self.max_texture_side);
-        let read_ahead_frames = ((timing.fps() * VIDEO_READ_AHEAD_SECONDS).ceil() as usize)
-            .clamp(VIDEO_MIN_READ_AHEAD_FRAMES, VIDEO_MAX_READ_AHEAD_FRAMES);
-        match spawn_ffmpeg_stream(
+        let probed = video.map_or(UVec2::ZERO, |v| UVec2::new(v.width, v.height));
+        let limit = storage_limit.unwrap_or(crate::video_frame::MAX_FRAME_BYTES);
+        let native = storage_limit
+            .filter(|_| !self.rgba_only)
+            .and(video)
+            .and_then(|v| v.native.as_ref())
+            .filter(|n| {
+                crate::video_frame::Layout::new(n.planes, side, probed, limit).fits(probed)
+            });
+        let planes = native.map(|n| n.planes).unwrap_or_default();
+        let layout = crate::video_frame::Layout::new(planes, side, probed, limit);
+        let bytes = planes.len(probed);
+        let (release, returned) = crossbeam_channel::unbounded();
+        let queue = QueueBytes {
+            used: Default::default(),
+            returned,
+        };
+        match crate::video_frame::spawn(
             format!("video-{image_id}"),
             video_stream_arguments(
                 &VideoSource {
@@ -406,13 +493,30 @@ impl ActiveVideoPlayback {
                 },
                 timing,
                 start_frame_index,
-                side,
+                native,
+                video.and_then(|v| v.chroma),
             ),
-            side as usize * side as usize * 4,
-            read_ahead_frames,
-            |rgba| rgba,
+            layout,
+            read_ahead_frames(timing.fps(), bytes),
+            move |mut frame, _| {
+                // On a downlevel device the decoder worker prepares the
+                // same linear-light RGBA mip chain as a still poster.
+                if storage_limit.is_none() {
+                    use crate::media_decode::{video_mips, DecodedImage};
+                    let image = DecodedImage::video(frame.source, frame.bytes, side);
+                    frame.bytes = video_mips(image.rgba, frame.size).0;
+                    frame.cpu_mips = true;
+                }
+                queue.reserve(frame.bytes.len());
+                frame
+            },
         ) {
-            Ok(records) => self.stream = Some(FrameStream::new(records, start_frame_index)),
+            Ok(records) => {
+                let mut stream = FrameStream::new(records, start_frame_index);
+                stream.native = native.is_some();
+                stream.release = Some(release);
+                self.stream = Some(stream);
+            }
             Err(error) => {
                 eprintln!("Failed to stream video {image_id}: {error:#}");
                 self.broken = true;
@@ -423,7 +527,7 @@ impl ActiveVideoPlayback {
     /// Advances the stream to `target` and returns the frame to show, if it
     /// changed. A stream that lands just past the target (the clock eased
     /// back) still shows its first frame rather than nothing.
-    fn read_stream_to(&mut self, image_id: usize, target: u64) -> Option<DecodedImage> {
+    fn read_stream_to(&mut self, image_id: usize, target: u64) -> Option<Frame> {
         let stream = self.stream.as_mut()?;
         let mut due = None;
         let ended = stream.read_to(target, &mut due);
@@ -433,13 +537,12 @@ impl ActiveVideoPlayback {
         if ended {
             self.learn_from_stream_end(image_id);
         }
-        let (frame_index, rgba) = due?;
+        let (frame_index, frame) = due?;
         if self.applied_frame_index == Some(frame_index) {
             return None;
         }
         self.applied_frame_index = Some(frame_index);
-        let side = video_decode_side(self.max_texture_side);
-        Some(DecodedImage::full(side, rgba))
+        Some(frame)
     }
 
     /// Records what a finished stream says about the file: where its frames
@@ -451,6 +554,13 @@ impl ActiveVideoPlayback {
         let Some(end) = stream.end.as_ref() else {
             return;
         };
+        if stream.native && matches!(end, StreamEnd::Failed(_)) {
+            // The source can outgrow a storage binding after a seek or
+            // mid-stream. Retry once through the CPU-readable RGBA pipe.
+            self.rgba_only = true;
+            self.stream = None;
+            return;
+        }
         if stream.delivered_any() {
             match end {
                 StreamEnd::Failed(error) => {
@@ -517,7 +627,8 @@ mod tests {
                 width: 16,
                 height: 16,
                 frame_rate,
-                opaque: true,
+                native: None,
+                chroma: None,
             }),
             audio_tracks: Vec::new(),
             subtitle_tracks: Vec::new(),
@@ -543,7 +654,7 @@ mod tests {
     }
 
     /// The frame lookup for a video whose timing is already settled.
-    fn take(state: &mut VideoPlaybackState, position: PlaybackPosition) -> Option<DecodedImage> {
+    fn take(state: &mut VideoPlaybackState, position: PlaybackPosition) -> Option<Frame> {
         state.take_frame_for_time(VIDEO, position, &MediaProbe::Pending, None)
     }
 
@@ -552,7 +663,7 @@ mod tests {
     fn attach_stream(
         state: &mut VideoPlaybackState,
         start_frame_index: u64,
-    ) -> Sender<StreamItem<Vec<u8>>> {
+    ) -> Sender<StreamItem<Frame>> {
         let (sender, records) = bounded(16);
         state.active.get_mut(&VIDEO).expect("registered").stream = Some(FrameStream::new(
             FfmpegStream::for_test(records),
@@ -561,16 +672,67 @@ mod tests {
         sender
     }
 
-    fn send_frames(sender: &Sender<StreamItem<Vec<u8>>>, count: usize) {
+    fn send_frames(sender: &Sender<StreamItem<Frame>>, count: usize) {
         for _ in 0..count {
             sender
-                .send(StreamItem::Record(vec![0; 4]))
+                .send(StreamItem::Record(Frame::rgba(UVec2::ONE, vec![0; 4])))
                 .expect("stream listening");
         }
     }
 
     fn timing(state: &VideoPlaybackState) -> VideoTiming {
         state.active[&VIDEO].timing.expect("probed")
+    }
+
+    #[test]
+    fn video_queue_counts_actual_bytes_after_a_resolution_change() {
+        let (release, returned) = crossbeam_channel::unbounded();
+        let queue = QueueBytes {
+            used: Default::default(),
+            returned,
+        };
+        queue.reserve(32);
+        queue.reserve(64);
+        release.send(32).unwrap();
+        queue.reserve(128);
+        assert_eq!(queue.used.get(), 64 + 128);
+        let large = 2 * READ_AHEAD_BYTES;
+        let done = std::thread::spawn(move || {
+            queue.reserve(large);
+            assert_eq!(queue.used.get(), large);
+            queue.reserve(large);
+            queue.used.get()
+        });
+        release.send(64).unwrap();
+        release.send(128).unwrap();
+        // Cancelling a stream must release a blocked reader.
+        drop(release);
+        assert_eq!(done.join().unwrap(), large);
+    }
+
+    #[test]
+    fn read_ahead_keeps_half_a_second_only_when_the_frames_fit() {
+        assert_eq!(read_ahead_frames(60., Some(256 * 144 * 4)), 30);
+        assert_eq!(read_ahead_frames(24., Some(1024 * 576 * 4)), 12);
+        assert_eq!(read_ahead_frames(60., Some(3840 * 2160 * 3)), 2);
+        assert_eq!(read_ahead_frames(60., Some(8192 * 4096 * 4)), 1);
+        assert_eq!(read_ahead_frames(60., None), 1);
+    }
+
+    #[test]
+    fn playing_and_seeking_draw_until_paused_or_failed() {
+        let mut controls = crate::video_controls::VideoControlsState::default();
+        let path = std::sync::Arc::from(TEST_PATH);
+        controls.start_keyed_clock(VIDEO, &path, &path, 0, Some(60.), 0.);
+        let mut state = state_with_probed_video(30.);
+        assert!(state.playing_or_seeking(&controls));
+        state.active.get_mut(&VIDEO).unwrap().applied_frame_index = Some(0);
+        assert!(!state.playing_or_seeking(&controls));
+        controls.set_playing(VIDEO, true);
+        assert!(state.playing_or_seeking(&controls));
+        state.active.get_mut(&VIDEO).unwrap().broken = true;
+        assert!(!state.playing_or_seeking(&controls));
+        assert!(!state_with_probe(&MediaProbe::Failed).playing_or_seeking(&controls));
     }
 
     #[test]
@@ -768,6 +930,27 @@ mod tests {
         let active = &state.active[&VIDEO];
         assert_eq!(active.last_frame_index, None);
         assert!(!active.broken);
+        assert_eq!(state.stream_count(), 0);
+    }
+
+    #[test]
+    fn an_oversized_native_video_restarts_as_rgba_even_at_the_first_frame() {
+        let mut state = state_with_probed_video(24.);
+        let sender = attach_stream(&mut state, 0);
+        state
+            .active
+            .get_mut(&VIDEO)
+            .unwrap()
+            .stream
+            .as_mut()
+            .unwrap()
+            .native = true;
+        sender
+            .send(StreamItem::End(StreamEnd::Failed("frame too large".into())))
+            .unwrap();
+        assert!(take(&mut state, at(0., true)).is_none());
+        assert!(state.active[&VIDEO].rgba_only);
+        assert!(!state.has_failed(VIDEO));
         assert_eq!(state.stream_count(), 0);
     }
 

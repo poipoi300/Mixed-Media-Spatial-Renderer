@@ -28,16 +28,17 @@ use crate::control_panel::{
 };
 use crate::hud_frame::{hud_dock_rect, hud_safe_frame, HUD_GAP, HUD_INSET};
 use crate::hud_style::{
-    floating_drop_shadow, Chassis, FontSettings, HudFonts, HudIcon, HudKey, HudKeyLabel, HudKeyPip,
+    floating_drop_shadow, Chassis, FontSettings, HudFonts, HudKey, HudKeyLabel, HudKeyPip,
     HudSegmented, HudTheme, HudToggle, TextRole,
 };
-use crate::menu_style::{MenuInk, MenuText, SMALL_KEY_HEIGHT};
+use crate::kit::{segment_node, spawn_dropdown_key, switch, track_node, KeySize, SwitchSize};
+use crate::menu_style::{MenuInk, MenuText};
 use crate::plugins_panel::{ConfigField, FieldKind, PluginsPanel};
 use crate::text_edit::{TextEditBuffer, TextKeyOutcome, TextShortcutInput};
-use crate::text_field_view::{spawn_text_field_viewport_with_extra, TextFieldBinding};
+use crate::text_field_view::spawn_filter_field;
 use crate::{
-    display_if, set_field, HudVisibility, PauseMenuState, PauseScreen, SourcesForm, ViewerUiButton,
-    ViewerUiPanel, ViewerUiText,
+    display_if, set_field, HudVisibility, PauseMenuState, PauseScreen, SourcesForm, UiPointerInput,
+    ViewerUiButton, ViewerUiPanel, ViewerUiText,
 };
 
 /// Option rows a combobox list shows at once.
@@ -80,10 +81,10 @@ const WHEEL_PIXELS_PER_ROW: f32 = 20.0;
 pub enum ChoiceForm {
     /// Nothing to pick: a muted, disabled well.
     Unavailable,
-    /// One option: a checkbox labelled with it. A `clearable` choice may be
-    /// left empty, so the box turns it on and off; otherwise the only option
-    /// is required and the box shows it checked and disabled.
-    Checkbox { clearable: bool },
+    /// One option that must be taken: its name, with nothing to press.
+    Fixed,
+    /// One option that may be left out: a switch labelled with it.
+    Checkbox,
     /// Two options: a two-segment switch.
     Toggle,
     /// Three or more: a key showing the choice, opening a filterable list.
@@ -95,7 +96,8 @@ pub enum ChoiceForm {
 pub fn choice_form(option_count: usize, clearable: bool) -> ChoiceForm {
     match option_count {
         0 => ChoiceForm::Unavailable,
-        1 => ChoiceForm::Checkbox { clearable },
+        1 if clearable => ChoiceForm::Checkbox,
+        1 => ChoiceForm::Fixed,
         2 => ChoiceForm::Toggle,
         _ => ChoiceForm::Combobox,
     }
@@ -121,6 +123,8 @@ pub enum FieldPart {
     Well,
     /// The `−` and `+` steppers of a number.
     Steps,
+    /// The name of an option there is no choice about.
+    Fixed,
     /// A switch, with the single option's label beside it.
     Check,
     /// The two-segment switch.
@@ -137,8 +141,9 @@ impl FieldForm {
             (Self::Text | Self::Number, FieldPart::Well)
                 | (Self::Choice(ChoiceForm::Unavailable), FieldPart::Well)
                 | (Self::Number, FieldPart::Steps)
+                | (Self::Choice(ChoiceForm::Fixed), FieldPart::Fixed)
                 | (
-                    Self::Switch | Self::Choice(ChoiceForm::Checkbox { .. }),
+                    Self::Switch | Self::Choice(ChoiceForm::Checkbox),
                     FieldPart::Check
                 )
                 | (Self::Choice(ChoiceForm::Toggle), FieldPart::Segments)
@@ -174,10 +179,7 @@ pub fn choice_press(
 ) -> Option<ControlValue> {
     match (&field.kind, field_form(field)) {
         (FieldKind::Toggle, _) => Some(ControlValue::Bool(!current.as_bool())),
-        (
-            FieldKind::Choice(options),
-            FieldForm::Choice(ChoiceForm::Checkbox { clearable: true }),
-        ) => {
+        (FieldKind::Choice(options), FieldForm::Choice(ChoiceForm::Checkbox)) => {
             let option = options.first()?;
             Some(ControlValue::Text(if current.as_text() == option.value {
                 String::new()
@@ -196,14 +198,10 @@ pub fn choice_press(
 }
 
 /// Whether choice key `index` of `field`, which holds `current`, shows as
-/// selected: a switch that is on, a checked box, or the picked segment. A
-/// required single option always shows checked.
+/// selected: a switch that is on, a checked box, or the picked segment.
 pub fn choice_active(field: &ConfigField, current: &ControlValue, index: usize) -> bool {
     match (&field.kind, field_form(field)) {
         (FieldKind::Toggle, _) => current.as_bool(),
-        (FieldKind::Choice(_), FieldForm::Choice(ChoiceForm::Checkbox { clearable: false })) => {
-            true
-        }
         (FieldKind::Choice(options), _) => options
             .get(index)
             .is_some_and(|option| option.value == current.as_text()),
@@ -217,8 +215,7 @@ pub fn choice_key_enabled(field: &ConfigField, index: usize) -> bool {
         return false;
     }
     match field_form(field) {
-        FieldForm::Switch => index == 0,
-        FieldForm::Choice(ChoiceForm::Checkbox { clearable }) => clearable && index == 0,
+        FieldForm::Switch | FieldForm::Choice(ChoiceForm::Checkbox) => index == 0,
         FieldForm::Choice(ChoiceForm::Toggle) => index < 2,
         FieldForm::Choice(ChoiceForm::Combobox) => true,
         _ => false,
@@ -239,6 +236,17 @@ pub fn choice_option_label(field: &ConfigField, index: usize) -> String {
 /// What a well shows for a choice with nothing to pick.
 pub const NO_OPTIONS: &str = "No options";
 
+/// What the empty well of `field` says.
+pub fn field_hint(field: &ConfigField) -> String {
+    if field_form(field) == FieldForm::Choice(ChoiceForm::Unavailable) {
+        return NO_OPTIONS.to_owned();
+    }
+    field
+        .placeholder
+        .clone()
+        .unwrap_or_else(|| "Type or paste\u{2026}".to_owned())
+}
+
 // ---------------------------------------------------------------------------
 // List
 // ---------------------------------------------------------------------------
@@ -249,6 +257,9 @@ pub const NO_OPTIONS: &str = "No options";
 pub struct ComboList {
     filter: TextEditBuffer,
     start: usize,
+    /// The option the arrows are at, among those that pass the filter. The
+    /// selected one until a key moves it.
+    highlight: Option<usize>,
 }
 
 impl Default for ComboList {
@@ -256,6 +267,7 @@ impl Default for ComboList {
         Self {
             filter: TextEditBuffer::new("", COMBO_FILTER_MAX_CHARS, false),
             start: 0,
+            highlight: None,
         }
     }
 }
@@ -276,9 +288,10 @@ impl ComboList {
         &mut self.filter
     }
 
-    /// Scrolls back to the top after a filter text change.
+    /// Back to the first match after a filter text change.
     pub(crate) fn reset_scroll(&mut self) {
         self.start = 0;
+        self.highlight = Some(0);
     }
 
     /// Index, among the filtered options, of the first row shown.
@@ -290,6 +303,7 @@ impl ComboList {
     pub fn reset(&mut self) {
         self.filter.reset("", COMBO_FILTER_MAX_CHARS, false);
         self.start = 0;
+        self.highlight = None;
     }
 
     /// Whether `option` passes the filter, by label or by value.
@@ -325,14 +339,14 @@ impl ComboList {
     /// Types `character` into the filter, back at the top of the list.
     pub fn push_char(&mut self, character: char) {
         if self.filter.insert_char(character) {
-            self.start = 0;
+            self.reset_scroll();
         }
     }
 
     /// Deletes the filter's last character, back at the top of the list.
     pub fn pop_char(&mut self) {
         self.filter.backspace();
-        self.start = 0;
+        self.reset_scroll();
     }
 
     /// Scrolls `rows` rows down (negative: up), within the filtered list.
@@ -357,6 +371,30 @@ impl ComboList {
         self.start = position
             .saturating_sub(COMBO_VISIBLE_ROWS / 2)
             .min(self.max_start(options));
+    }
+
+    /// Where the arrows are among the options that pass the filter.
+    fn highlighted(&self, options: &[ControlOption], selected: &str) -> Option<usize> {
+        let filtered = self.filtered(options);
+        let last = filtered.len().checked_sub(1)?;
+        let at = self
+            .highlight
+            .or_else(|| filtered.iter().position(|option| option.value == selected))
+            .unwrap_or(0);
+        Some(at.min(last))
+    }
+
+    /// Moves the arrows' place by `rows`, scrolling to keep it in view.
+    fn step_highlight(&mut self, rows: i32, options: &[ControlOption], selected: &str) {
+        let Some(at) = self.highlighted(options, selected) else {
+            return;
+        };
+        let last = self.filtered(options).len() - 1;
+        let next = at.saturating_add_signed(rows as isize).min(last);
+        self.highlight = Some(next);
+        self.start = self
+            .start
+            .clamp((next + 1).saturating_sub(COMBO_VISIBLE_ROWS), next);
     }
 
     fn max_start(&self, options: &[ControlOption]) -> usize {
@@ -507,7 +545,7 @@ pub(crate) fn logical_rect(node: &ComputedNode, transform: &UiGlobalTransform) -
 
 /// [`logical_rect`] with the scale the node is drawn at, for a node its
 /// `UiTransform` may shrink.
-pub(crate) fn drawn_rect(node: &ComputedNode, transform: &UiGlobalTransform) -> Rect {
+pub fn drawn_rect(node: &ComputedNode, transform: &UiGlobalTransform) -> Rect {
     let drawn = Vec2::new(
         transform.matrix2.x_axis.length(),
         transform.matrix2.y_axis.length(),
@@ -557,24 +595,13 @@ pub struct ComboPopup(pub ComboSource);
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ComboHead(pub ComboSource);
 
-/// Parts of a combobox popup's live filter line toggled by whether filter text
-/// is present.
+/// The word before what is typed into a popup's filter line, shown while
+/// there is any.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ComboFilterPart {
-    Prefix(ComboSource),
-    Placeholder(ComboSource),
-}
+pub struct ComboFilterPrefix(pub ComboSource);
 
-/// Spawns the clipped, scrollable filter row shared by both menu and
-/// control-panel combobox popups so cursor movement and selection highlight
-/// are always visible.
-pub(crate) fn spawn_combo_filter_row(
-    popup: &mut ChildSpawnerCommands,
-    source: ComboSource,
-    prefix_style: impl Bundle,
-    value_style: impl Bundle,
-    placeholder_style: impl Bundle,
-) {
+/// The filter line at the top of an option list's popup.
+pub(crate) fn spawn_combo_filter_row(popup: &mut ChildSpawnerCommands, source: ComboSource) {
     popup
         .spawn((
             Node {
@@ -591,32 +618,16 @@ pub(crate) fn spawn_combo_filter_row(
         .with_children(|row| {
             row.spawn((
                 Text::new("filter: "),
-                prefix_style,
+                MenuText::new(TextRole::Label, MenuInk::SECONDARY),
                 TextLayout::new_with_no_wrap(),
                 Node {
                     display: Display::None,
                     flex_shrink: 0.0,
                     ..default()
                 },
-                ComboFilterPart::Prefix(source),
+                ComboFilterPrefix(source),
             ));
-            spawn_text_field_viewport_with_extra(
-                row,
-                TextFieldBinding::ComboFilter(source),
-                (Text::default(), value_style),
-                |viewport| {
-                    viewport.spawn((
-                        Text::new("type to filter, scroll to browse"),
-                        placeholder_style,
-                        TextLayout::new_with_no_wrap(),
-                        Node {
-                            flex_shrink: 0.0,
-                            ..default()
-                        },
-                        ComboFilterPart::Placeholder(source),
-                    ));
-                },
-            );
+            spawn_filter_field(row, source, "type to filter, scroll to browse");
         });
 }
 
@@ -834,7 +845,7 @@ fn control_button_key(button: &ControlWidgetButton) -> Option<(u8, usize)> {
     match button.action {
         ControlAction::SelectOption(index) => Some((0, index)),
         ControlAction::ToggleDropdown => Some((1, 0)),
-        ControlAction::ToggleChoice { .. } => Some((2, 0)),
+        ControlAction::ToggleChoice => Some((2, 0)),
         _ => None,
     }
 }
@@ -1134,8 +1145,10 @@ pub enum ComboOwner {
     DiscoverDestination,
     /// The Target workspace's overflow sampler picker on Discover.
     DiscoverSampler,
-    /// The Settings > Display > Font picker.
+    /// The General > Display > Font picker.
     SettingsFont,
+    /// The controls sheet's camera mode picker.
+    CameraMode,
 }
 
 impl ComboOwner {
@@ -1145,7 +1158,8 @@ impl ComboOwner {
             (Self::SourceType, ViewerUiButton::SourceTypeOpen)
             | (Self::DiscoverDestination, ViewerUiButton::DiscoverDestinationOpen)
             | (Self::DiscoverSampler, ViewerUiButton::DiscoverSamplerOpen)
-            | (Self::SettingsFont, ViewerUiButton::SettingsFontOpen) => true,
+            | (Self::SettingsFont, ViewerUiButton::SettingsFontOpen)
+            | (Self::CameraMode, ViewerUiButton::CameraModeOpen) => true,
             (Self::SourceField(owner), ViewerUiButton::SourceFieldOpen(index))
             | (Self::PluginField(owner), ViewerUiButton::PluginFieldOpen(index)) => owner == index,
             _ => false,
@@ -1158,9 +1172,10 @@ impl ComboOwner {
             Self::SourceType | Self::SourceField(_) => {
                 pause_menu.catalog_options_open() || pause_menu.discovering()
             }
-            Self::PluginField(_) => pause_menu.paused && pause_menu.screen == PauseScreen::Plugins,
+            Self::PluginField(_) => pause_menu.shows(PauseScreen::Plugins),
             Self::DiscoverDestination | Self::DiscoverSampler => pause_menu.discovering(),
-            Self::SettingsFont => pause_menu.paused && pause_menu.screen == PauseScreen::Settings,
+            Self::SettingsFont => pause_menu.shows(PauseScreen::Settings),
+            Self::CameraMode => pause_menu.shows(PauseScreen::Controls),
         }
     }
 }
@@ -1325,6 +1340,21 @@ impl MenuCombobox {
         self.list.scroll(rows, &self.choices.options);
     }
 
+    /// Moves the arrows' place in the open list by `rows`.
+    pub(crate) fn step_highlight(&mut self, rows: i32) {
+        self.list
+            .step_highlight(rows, &self.choices.options, &self.choices.selected);
+    }
+
+    /// The visible row the arrows are at, unless the list is scrolled away
+    /// from it.
+    pub(crate) fn highlighted_row(&self) -> Option<usize> {
+        self.list
+            .highlighted(&self.choices.options, &self.choices.selected)?
+            .checked_sub(self.list.start)
+            .filter(|&row| row < COMBO_VISIBLE_ROWS)
+    }
+
     /// The popup's heading line.
     pub fn heading_text(&self) -> String {
         self.list
@@ -1396,13 +1426,7 @@ pub(crate) fn spawn_menu_combobox(parent: &mut ChildSpawnerCommands) {
                 ViewerUiText::MenuComboTitle,
                 ComboHead(ComboSource::Menu),
             ));
-            spawn_combo_filter_row(
-                popup,
-                ComboSource::Menu,
-                MenuText::new(TextRole::Label, MenuInk::SECONDARY),
-                MenuText::new(TextRole::Label, MenuInk::PRIMARY),
-                MenuText::new(TextRole::Label, MenuInk::SECONDARY),
-            );
+            spawn_combo_filter_row(popup, ComboSource::Menu);
             popup.spawn(option_measure((
                 MenuText::font_only(TextRole::Control),
                 ComboSource::Menu,
@@ -1433,7 +1457,7 @@ pub fn handle_menu_combobox_input(
     mut combo: ResMut<MenuCombobox>,
     mut text_input: TextShortcutInput,
     mut wheel: MessageReader<MouseWheel>,
-    mouse: Option<Res<ButtonInput<MouseButton>>>,
+    pointer: UiPointerInput,
     pause_menu: Option<Res<PauseMenuState>>,
     in_world: Option<Res<crate::DiscoverInWorld>>,
     discover_pointer: Option<Res<crate::DiscoverUiPointer>>,
@@ -1450,9 +1474,7 @@ pub fn handle_menu_combobox_input(
         *accumulated = 0.0;
         return;
     }
-    let clicked = mouse
-        .as_deref()
-        .is_some_and(|mouse| mouse.just_pressed(MouseButton::Left));
+    let clicked = pointer.primary_just_pressed();
     // The scrim lies over the key that opened the list too, so a click on
     // that key closes it here: the key itself never sees the press.
     let on_scrim = scrims
@@ -1539,6 +1561,8 @@ pub fn close_stale_menu_combobox(
             }
             _ => None,
         },
+        // The modes never change.
+        ComboOwner::CameraMode => None,
     };
     if let Some(current) = current {
         if !combo.still_offered(current.as_ref()) {
@@ -1784,6 +1808,7 @@ impl Plugin for ComboboxPlugin {
                     // before the wheel or typing moves the list this frame.
                     .after(crate::handle_start_menu_buttons)
                     .after(crate::handle_font_settings_buttons)
+                    .after(crate::handle_camera_mode_buttons)
                     .after(crate::plugins_panel::handle_plugins_buttons),
             );
     }
@@ -1807,7 +1832,7 @@ pub(crate) struct ChoiceKeys<'a> {
     pub choice_text: ViewerUiText,
 }
 
-/// The switch, two-segment and combobox parts of a menu choice, each hidden
+/// The fixed, switch, two-segment and combobox parts of a menu choice, each hidden
 /// until the form shows it. The well and steppers, which text and numbers
 /// share, are their owner's.
 pub(crate) fn spawn_choice_parts(controls: &mut ChildSpawnerCommands, keys: &ChoiceKeys) {
@@ -1823,14 +1848,7 @@ pub(crate) fn spawn_choice_parts(controls: &mut ChildSpawnerCommands, keys: &Cho
         ))
         .with_children(|check| {
             check.spawn((
-                Button,
-                Node {
-                    width: Val::Px(crate::menu_style::TOGGLE_SIZE.x),
-                    height: Val::Px(crate::menu_style::TOGGLE_SIZE.y),
-                    flex_shrink: 0.0,
-                    ..default()
-                },
-                HudToggle::default(),
+                switch(SwitchSize::Page, HudToggle::default()),
                 (keys.pick)(0),
             ));
             check.spawn((
@@ -1841,13 +1859,11 @@ pub(crate) fn spawn_choice_parts(controls: &mut ChildSpawnerCommands, keys: &Cho
         });
     controls
         .spawn((
-            Node {
+            track_node(Node {
                 display: Display::None,
                 min_width: Val::Px(180.0),
-                padding: UiRect::all(Val::Px(3.0)),
-                column_gap: Val::Px(2.0),
                 ..default()
-            },
+            }),
             HudSegmented::default(),
             (keys.part)(FieldPart::Segments),
         ))
@@ -1856,16 +1872,7 @@ pub(crate) fn spawn_choice_parts(controls: &mut ChildSpawnerCommands, keys: &Cho
                 track
                     .spawn((
                         Button,
-                        Node {
-                            flex_grow: 1.0,
-                            flex_basis: Val::Px(0.0),
-                            height: Val::Px(SMALL_KEY_HEIGHT - 2.0),
-                            padding: UiRect::horizontal(Val::Px(10.0)),
-                            justify_content: JustifyContent::Center,
-                            align_items: AlignItems::Center,
-                            overflow: Overflow::clip(),
-                            ..default()
-                        },
+                        segment_node(KeySize::Row, true),
                         HudKey::flat(),
                         (keys.pick)(index),
                     ))
@@ -1877,51 +1884,38 @@ pub(crate) fn spawn_choice_parts(controls: &mut ChildSpawnerCommands, keys: &Cho
                     ));
             }
         });
+    spawn_dropdown_key(
+        controls,
+        KeySize::Row,
+        Node {
+            display: Display::None,
+            // As wide as its row allows, whatever the value: the value is cut
+            // to the key.
+            flex_grow: 1.0,
+            min_width: Val::Px(180.0),
+            max_width: Val::Px(360.0),
+            ..default()
+        },
+        (keys.open, (keys.part)(FieldPart::Combo)),
+        keys.choice_text,
+    );
     controls
         .spawn((
-            Button,
             Node {
                 display: Display::None,
-                min_width: Val::Px(180.0),
-                max_width: Val::Px(360.0),
-                height: Val::Px(SMALL_KEY_HEIGHT),
-                padding: UiRect::horizontal(Val::Px(12.0)),
-                column_gap: Val::Px(8.0),
-                justify_content: JustifyContent::SpaceBetween,
+                min_width: Val::Px(0.0),
+                min_height: Val::Px(KeySize::Row.height()),
                 align_items: AlignItems::Center,
-                overflow: Overflow::clip(),
-                flex_shrink: 0.0,
                 ..default()
             },
-            HudKey::raised(),
-            keys.open,
-            (keys.part)(FieldPart::Combo),
+            (keys.part)(FieldPart::Fixed),
         ))
-        .with_children(|key| {
-            key.spawn(Node {
-                flex_grow: 1.0,
-                min_width: Val::Px(0.0),
-                overflow: Overflow::clip(),
-                align_items: AlignItems::Center,
-                ..default()
-            })
-            .with_child((
-                Text::default(),
-                TextLayout::new_with_no_wrap(),
-                HudKeyLabel,
-                keys.choice_text,
-            ));
-            key.spawn((
-                ImageNode::new(HudIcon::ChevronDown.handle()),
-                Node {
-                    width: Val::Px(12.0),
-                    height: Val::Px(12.0),
-                    flex_shrink: 0.0,
-                    ..default()
-                },
-                HudKeyLabel,
-            ));
-        });
+        // Nothing to press here, so a long value takes a second line.
+        .with_child((
+            Text::default(),
+            MenuText::body(MenuInk::PRIMARY),
+            keys.choice_text,
+        ));
 }
 
 /// Whether a menu key takes presses, and whether it shows as selected.
@@ -1985,14 +1979,8 @@ mod tests {
     fn the_form_follows_the_option_count() {
         assert_eq!(choice_form(0, false), ChoiceForm::Unavailable);
         assert_eq!(choice_form(0, true), ChoiceForm::Unavailable);
-        assert_eq!(
-            choice_form(1, true),
-            ChoiceForm::Checkbox { clearable: true }
-        );
-        assert_eq!(
-            choice_form(1, false),
-            ChoiceForm::Checkbox { clearable: false }
-        );
+        assert_eq!(choice_form(1, true), ChoiceForm::Checkbox);
+        assert_eq!(choice_form(1, false), ChoiceForm::Fixed);
         assert_eq!(choice_form(2, false), ChoiceForm::Toggle);
         assert_eq!(choice_form(3, false), ChoiceForm::Combobox);
         assert_eq!(choice_form(40, true), ChoiceForm::Combobox);
@@ -2003,6 +1991,7 @@ mod tests {
         let parts = [
             FieldPart::Well,
             FieldPart::Steps,
+            FieldPart::Fixed,
             FieldPart::Check,
             FieldPart::Segments,
             FieldPart::Combo,
@@ -2021,8 +2010,8 @@ mod tests {
             [FieldPart::Well]
         );
         assert_eq!(
-            shown(FieldForm::Choice(ChoiceForm::Checkbox { clearable: false })),
-            [FieldPart::Check]
+            shown(FieldForm::Choice(ChoiceForm::Fixed)),
+            [FieldPart::Fixed]
         );
         assert_eq!(
             shown(FieldForm::Choice(ChoiceForm::Toggle)),
@@ -2037,10 +2026,7 @@ mod tests {
     #[test]
     fn a_clearable_checkbox_turns_its_option_on_and_off() {
         let field = choice_field(1, "");
-        assert_eq!(
-            field_form(&field),
-            FieldForm::Choice(ChoiceForm::Checkbox { clearable: true })
-        );
+        assert_eq!(field_form(&field), FieldForm::Choice(ChoiceForm::Checkbox));
         let empty = ControlValue::Text(String::new());
         let on = choice_press(&field, &empty, 0).unwrap();
         assert_eq!(on, ControlValue::Text("v0".to_owned()));
@@ -2054,10 +2040,7 @@ mod tests {
     fn a_required_single_option_shows_checked_and_takes_no_press() {
         let field = choice_field(1, "v0");
         let held = ControlValue::Text("v0".to_owned());
-        assert_eq!(
-            field_form(&field),
-            FieldForm::Choice(ChoiceForm::Checkbox { clearable: false })
-        );
+        assert_eq!(field_form(&field), FieldForm::Choice(ChoiceForm::Fixed));
         assert_eq!(choice_press(&field, &held, 0), None);
         assert!(choice_active(&field, &held, 0));
         assert!(!choice_key_enabled(&field, 0));
@@ -3246,18 +3229,18 @@ fn discovery_combo_owners_follow_active_screen() {
         pause.open_discovery();
         assert!(owner.on_screen(&pause));
         assert!(!ComboOwner::PluginField(0).on_screen(&pause));
-        pause.back();
+        pause.escape_pressed();
         assert!(!pause.paused && !owner.on_screen(&pause));
-        pause.open_catalog_options_screen();
+        pause.open_page(PauseScreen::CatalogOptions);
         assert!(owner.on_screen(&pause));
-        pause.back();
+        pause.escape_pressed();
     }
     for owner in [ComboOwner::DiscoverDestination, ComboOwner::DiscoverSampler] {
         pause.open_discovery();
         assert!(owner.on_screen(&pause));
-        pause.open_catalog_options_screen();
+        pause.open_page(PauseScreen::CatalogOptions);
         assert!(!owner.on_screen(&pause));
-        pause.back();
+        pause.escape_pressed();
         assert!(!owner.on_screen(&pause));
     }
     assert!(ComboOwner::DiscoverDestination.opened_by(&ViewerUiButton::DiscoverDestinationOpen));

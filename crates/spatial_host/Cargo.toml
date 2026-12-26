@@ -55,6 +55,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+spatial-plugin-url-catalog = { path = "../../plugins/url-catalog" }
 spatial_test_support = { path = "../spatial_test_support" }
 url_catalog = { path = "../url_catalog" }
 reqwest = { workspace = true, features = ["blocking", "json"] }

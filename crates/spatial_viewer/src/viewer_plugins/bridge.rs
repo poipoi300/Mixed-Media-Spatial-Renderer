@@ -1172,6 +1172,9 @@ fn apply_module_frame_output(
 
     // 1. Apply Surface B pixel updates BEFORE UI/3D so newly created/resized
     //    handles are immediately resolved by `PixelCanvas` and 3D `Quad`.
+    if !output.surfaces.is_empty() {
+        commands.trigger(crate::frame_pacing::Draw);
+    }
     for update in output.surfaces {
         apply_surface_update(
             &module_key_str,
@@ -1190,6 +1193,7 @@ fn apply_module_frame_output(
             .last_ui_revision
             .is_none_or(|prev| ui_snapshot.revision > prev)
         {
+            commands.trigger(crate::frame_pacing::Draw);
             rec.last_ui_revision = Some(ui_snapshot.revision);
             runtime
                 .monotonic_revisions
@@ -1216,6 +1220,7 @@ fn apply_module_frame_output(
             .last_scene_3d_revision
             .is_none_or(|prev| scene_snapshot.revision > prev)
         {
+            commands.trigger(crate::frame_pacing::Draw);
             rec.last_scene_3d_revision = Some(scene_snapshot.revision);
             runtime
                 .monotonic_revisions
@@ -1893,9 +1898,14 @@ fn camera_pose_changed(prev: &CameraPose, next: &CameraPose) -> bool {
     if prev_pos.distance_squared(next_pos) > CAMERA_POS_EPSILON_SQ {
         return true;
     }
-    let prev_fwd = Vec3::from_array(prev.forward).normalize_or_zero();
-    let next_fwd = Vec3::from_array(next.forward).normalize_or_zero();
-    if prev_fwd.dot(next_fwd) < CAMERA_ROT_DOT_THRESHOLD {
+    // The view direction, and the roll around it.
+    let turned = [(prev.forward, next.forward), (prev.up, next.up)]
+        .into_iter()
+        .any(|(prev, next)| {
+            let prev = Vec3::from_array(prev).normalize_or_zero();
+            prev.dot(Vec3::from_array(next).normalize_or_zero()) < CAMERA_ROT_DOT_THRESHOLD
+        });
+    if turned {
         return true;
     }
     (prev.fov_y_radians - next.fov_y_radians).abs() > 1e-3
@@ -2020,14 +2030,11 @@ mod tests {
         PluginRuntimeKind, PointStatus, ProjectionPage, ProjectionPoint, SpatialApiClient,
         ViewerHttpRoute, ViewerModuleDescriptor, ViewerModuleLimits, ViewerSurfaceKind,
     };
-    use spatial_geometry::Bounds3;
     use spatial_viewer_sandbox::{BackendCall, HttpMethod};
-    use spatial_viewer_ui::{HudVisibility, PauseMenuState, PluginSurfacesPlugin};
+    use spatial_viewer_ui::{PauseMenuState, PluginSurfacesPlugin};
 
     use super::*;
     use crate::fit_view::CameraFlight;
-    use crate::folders::FolderScene;
-    use crate::image_loading::BillboardPoint;
     use crate::viewer_plugins::scene_3d::{PluginScene3dEntity, PluginScene3dState};
     use crate::viewer_plugins::ViewerPluginsPlugin;
 
@@ -2053,7 +2060,7 @@ mod tests {
             label: "Spatial Minimap".to_owned(),
             description: "Interactive 2D spatial density radar".to_owned(),
             wit_world: spatial_viewer_sandbox::SUPPORTED_WIT_WORLD.to_owned(),
-            sha256: "853d6d676d7c3a61fec73064f4b7a18e502b33516c0b3bc1390f90a0e06d4cbf".to_owned(),
+            sha256: "857070f8c48727b51579577488d0189b7f426c58e808e1ca839ae1c0f33ab5d9".to_owned(),
             byte_len: 0,
             surfaces: vec![
                 ViewerSurfaceKind::Ui,
@@ -2082,7 +2089,7 @@ mod tests {
             default_visible: true,
             config_rev: 1,
             settings: Default::default(),
-            artifact_url: "/viewer-plugins/artifacts/853d6d676d7c3a61fec73064f4b7a18e502b33516c0b3bc1390f90a0e06d4cbf".to_owned(),
+            artifact_url: "/viewer-plugins/artifacts/857070f8c48727b51579577488d0189b7f426c58e808e1ca839ae1c0f33ab5d9".to_owned(),
             backend_actions: Vec::new(),
             backend_http_routes: Vec::new(),
         }
@@ -2100,7 +2107,7 @@ mod tests {
             label: "Catalog Lens".to_owned(),
             description: "Live catalog summary metrics".to_owned(),
             wit_world: spatial_viewer_sandbox::SUPPORTED_WIT_WORLD.to_owned(),
-            sha256: "f664819066f2d49d8d909641977bf255c9741f712496751ac7c4416db61db088".to_owned(),
+            sha256: "fb106bdd035c8210f00334c1fe9749262de0fd9f1e9f4c0a0cb0d959879c21b2".to_owned(),
             byte_len: 0,
             surfaces: vec![ViewerSurfaceKind::Ui, ViewerSurfaceKind::PixelBuffer],
             permissions: vec![
@@ -2123,7 +2130,7 @@ mod tests {
             default_visible: true,
             config_rev: 1,
             settings: Default::default(),
-            artifact_url: "/viewer-plugins/artifacts/f664819066f2d49d8d909641977bf255c9741f712496751ac7c4416db61db088".to_owned(),
+            artifact_url: "/viewer-plugins/artifacts/fb106bdd035c8210f00334c1fe9749262de0fd9f1e9f4c0a0cb0d959879c21b2".to_owned(),
             backend_actions: Vec::new(),
             backend_http_routes: vec![ViewerHttpRoute {
                 prefix: "/catalog/summary".to_owned(),
@@ -2140,26 +2147,20 @@ mod tests {
             let z = ((i % 3) as f32) * 3.0 - 3.0;
             let raw_path = format!("/private/vault/album_{i}/photo_{i}.png");
             let real_key = format!("file:{raw_path}");
-            points.push(BillboardPoint {
-                semantic_target_eligible: false,
-                image_id: i + 1,
-                point_key: Some(Arc::from(real_key.as_str())),
-                status: PointStatus::Ready,
-                path: Arc::from(raw_path.as_str()),
-                display_face_path: Some(Arc::from(raw_path.as_str())),
-                position: Vec3::new(x * 4.0, 0.0, z * 4.0),
-                metric_position: None,
-                scale: 1.0,
-                score: Some(0.25 + (i as f32) * 0.1),
-                is_query: false,
-                is_video: false,
-                duration_seconds: None,
-                source_size: Some(UVec2::new(1024, 768)),
-                coordinate_labels: [Some(Arc::from("2025-01")), None, None],
-                media_rev: 1,
-                primary_rev: 1,
-                tile: None,
-            });
+            points.push(crate::test_fixtures::point_with(
+                i + 1,
+                Vec3::new(x * 4.0, 0.0, z * 4.0),
+                |point| {
+                    point.point_key = Some(Arc::from(real_key.as_str()));
+                    point.path = Arc::from(raw_path.as_str());
+                    point.display_face_path = Some(Arc::from(raw_path.as_str()));
+                    point.score = Some(0.25 + (i as f32) * 0.1);
+                    point.source_size = Some(UVec2::new(1024, 768));
+                    point.coordinate_labels = [Some(Arc::from("2025-01")), None, None];
+                    point.media_rev = 1;
+                    point.primary_rev = 1;
+                },
+            ));
             proj_points.push(ProjectionPoint {
                 image_id: i + 1,
                 point_key: Some(real_key),
@@ -2187,8 +2188,8 @@ mod tests {
                 position_provisional: false,
             });
         }
-        ExplorerScene {
-            projection: ProjectionPage {
+        crate::test_fixtures::scene_with(|scene| {
+            scene.projection = ProjectionPage {
                 axis_labels: [
                     Some("Date".to_owned()),
                     Some("Score".to_owned()),
@@ -2202,68 +2203,35 @@ mod tests {
                 total: proj_points.len(),
                 points: proj_points,
             }
-            .into(),
-            bounds: Bounds3 {
-                minimum: Vec3::ZERO,
-                maximum: Vec3::ZERO,
-                center: Vec3::ZERO,
-                max_extent: 1.0,
-            },
-            image_points: points,
-            client: SpatialApiClient::new("http://127.0.0.1:1"),
-            projection_limit: 100,
-            folders: FolderScene::default(),
-            folder_generation: 1,
-            catalog_generation: 1,
-            texture_budget_mib: 256,
-            image_concurrency: 2,
-            max_texture_side: 1024,
-            billboard_world_size: 4.0,
-            camera_speed: 10.0,
-            navigation_reference_distance: 20.0,
-            initial_view_distance: 20.0,
-            axis_labels: ["Date".to_owned(), "Score".to_owned(), "Tag".to_owned()],
-            debug_probe_billboard: false,
-        }
+            .into();
+            scene.image_points = points;
+            scene.client = SpatialApiClient::new("http://127.0.0.1:1");
+            scene.projection_limit = 100;
+            scene.folder_generation = 1;
+            scene.catalog_generation = 1;
+            scene.texture_budget_mib = 256;
+            scene.image_concurrency = 2;
+            scene.max_texture_side = 1024;
+            scene.billboard_world_size = 4.0;
+            scene.camera_speed = 10.0;
+            scene.navigation_reference_distance = 20.0;
+            scene.initial_view_distance = 20.0;
+            scene.axis_labels = ["Date".to_owned(), "Score".to_owned(), "Tag".to_owned()];
+        })
     }
 
     fn build_headless_viewer_plugins_app() -> App {
-        let mut app = App::new();
-        app.add_plugins(MinimalPlugins);
-        app.add_message::<bevy::input::mouse::MouseWheel>();
-        app.add_message::<crate::billboard_menu::WorldRightClick>();
-        app.init_resource::<ButtonInput<KeyCode>>();
-        app.init_resource::<ButtonInput<MouseButton>>();
-        app.init_resource::<spatial_viewer_ui::ControlBindings>();
-        app.init_resource::<spatial_viewer_ui::ControlInputState>();
-        app.init_resource::<spatial_viewer_ui::TypingFocus>();
-        app.init_resource::<UiInputCapture>();
-        app.init_resource::<Assets<Image>>();
-        app.init_resource::<Assets<Mesh>>();
-        app.init_resource::<Assets<StandardMaterial>>();
-        app.init_resource::<PauseMenuState>();
-        app.init_resource::<HudVisibility>();
-        app.init_resource::<PluginsPanel>();
-        app.init_resource::<ViewerNotices>();
-        app.init_resource::<CameraFlight>();
-        app.init_resource::<BillboardHover>();
-        app.init_resource::<SelectionState>();
-        app.init_resource::<TextEntry>();
-        app.insert_resource(make_sample_scene());
-        app.add_plugins(PluginSurfacesPlugin);
-        app.add_plugins(ViewerPluginsPlugin::headless_sync());
-
-        app.world_mut().spawn((
-            FlyCamera {
-                yaw: 0.0,
-                pitch: 0.0,
-                sensitivity: 0.002,
-                velocity: Vec3::ZERO,
-                velocity_response: 6.5,
-            },
-            Transform::from_xyz(0.0, 8.0, 24.0).looking_at(Vec3::ZERO, Vec3::Y),
-            Projection::Perspective(PerspectiveProjection::default()),
+        let mut app = crate::test_fixtures::scene_app_with(make_sample_scene());
+        app.add_plugins((
+            crate::scene_pointer::ScenePointerPlugin,
+            PluginSurfacesPlugin,
+            ViewerPluginsPlugin::headless_sync(),
         ));
+
+        crate::test_fixtures::camera_at(
+            Transform::from_xyz(0.0, 8.0, 24.0).looking_at(Vec3::ZERO, Vec3::Y),
+        )
+        .spawn(app.world_mut());
         app
     }
 
@@ -2301,12 +2269,30 @@ mod tests {
     }
 
     #[test]
+    fn plugins_hear_of_a_roll_without_a_turn() {
+        let pose = |rotation: Quat| CameraPose {
+            position_world: [0.0; 3],
+            position_cube: [0.0; 3],
+            forward: (rotation * Vec3::NEG_Z).to_array(),
+            up: (rotation * Vec3::Y).to_array(),
+            fov_y_radians: 1.0,
+            viewport_px: [1280.0, 720.0],
+        };
+        let still = pose(Quat::IDENTITY);
+        assert!(!camera_pose_changed(&still, &still));
+        assert!(camera_pose_changed(
+            &still,
+            &pose(Quat::from_rotation_z(0.1))
+        ));
+    }
+
+    #[test]
     fn guest_presets_update_shadow_maps_in_the_same_frame() {
         use crate::graphics::{GraphicsPlugin, Lighting};
         use spatial_viewer_sandbox::SceneryCommand;
         use spatial_viewer_ui::ExperimentalSettings;
 
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins(GraphicsPlugin)
             .init_resource::<ExperimentalSettings>()
             .init_resource::<Assets<StandardMaterial>>()
@@ -2324,6 +2310,40 @@ mod tests {
             app.update();
             assert_eq!(app.world().resource::<Lighting>().shadow_maps, shadows);
         }
+    }
+
+    #[test]
+    fn minimap_output_wakes_a_parked_viewer() {
+        use crate::test_fixtures::advance_frames;
+        use bevy::{
+            time::TimeUpdateStrategy,
+            winit::{UpdateMode, WinitSettings},
+        };
+
+        let mut app = build_headless_viewer_plugins_app();
+        app.add_plugins(crate::frame_pacing::schedule_frames)
+            .insert_resource(TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_millis(25),
+            ));
+        let mode = |app: &App| app.world().resource::<WinitSettings>().focused_mode;
+        advance_frames(&mut app, 18);
+        let resting = mode(&app);
+        assert!(matches!(resting, UpdateMode::Reactive { .. }));
+        let wasm = bundled_wasm_bytes("../../plugins/spatial-minimap/viewer/spatial-minimap.wasm");
+        let (key, status) = app
+            .world_mut()
+            .resource_mut::<ViewerPluginsRuntime>()
+            .load_module_sync(minimap_descriptor(), wasm);
+        assert!(status.is_running());
+        app.update();
+        assert_eq!(mode(&app), UpdateMode::Continuous);
+        advance_frames(&mut app, 18);
+        assert!(app
+            .world()
+            .resource::<ViewerPluginsRuntime>()
+            .module_status(&key)
+            .is_some_and(ModuleStatus::is_running));
+        assert_eq!(mode(&app), resting);
     }
 
     #[test]

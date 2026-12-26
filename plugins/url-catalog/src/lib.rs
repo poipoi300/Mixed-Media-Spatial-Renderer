@@ -1,8 +1,5 @@
 //! Bundled `builtin:url-catalog` source and action plugin wrapping `url_catalog`.
 
-// The host's tests compile `crawler.rs` in place, where this crate is a
-// dependency: the crawler names it the same way here.
-extern crate self as spatial_plugin_url_catalog;
 pub mod actions;
 pub mod crawler;
 mod demo;

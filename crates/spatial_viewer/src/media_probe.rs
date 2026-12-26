@@ -87,8 +87,9 @@ pub struct VideoStreamInfo {
     /// Average rate, falling back to the nominal one; `None` when the file
     /// reports neither.
     pub frame_rate: Option<f32>,
-    /// The stream is known to have no alpha channel.
-    pub opaque: bool,
+    /// Only streams with a supported opaque format and matrix travel as planes.
+    pub native: Option<crate::video_frame::Native>,
+    pub chroma: crate::video_frame::Chroma,
 }
 
 /// One sound or subtitle track.
@@ -327,8 +328,18 @@ impl MediaProbes {
     }
 }
 
-pub fn receive_media_probes(mut probes: ResMut<MediaProbes>) {
+pub fn receive_media_probes(
+    mut probes: ResMut<MediaProbes>,
+    notices: Option<ResMut<spatial_viewer_ui::ViewerNotices>>,
+    mut warned: Local<bool>,
+) {
     probes.receive();
+    if !*warned && crate::video_frame::outdated_ffmpeg() {
+        if let Some(mut notices) = notices {
+            notices.post(crate::video_frame::VERSION_NOTICE);
+            *warned = true;
+        }
+    }
 }
 
 /// Asks the server where the streamed video at `path` plays from, and
@@ -365,19 +376,24 @@ fn probe_stream(
 
 /// A local target must release the file picker even if ffprobe hangs.
 pub(crate) fn probe_video_target(path: &Path) -> Result<(MediaInfo, f32, VideoStart)> {
-    let mut command = Command::new("ffprobe");
-    let entries = probe_entries();
-    command
-        .args(["-v", "error", "-show_entries", &entries, "-of", "json"])
-        .args(MediaLocation::SingleVideo(path.to_owned(), VideoStart::default()).input_arguments());
-    let output = crate::ffmpeg_pipe::run_command_bounded(
-        command,
-        1024 * 1024,
+    probe_video_file(
+        path,
         std::time::Instant::now() + crate::media_decode::VIDEO_STILL_TIMEOUT,
     )
-    .context("Could not probe the video with ffprobe")?;
+}
+
+pub(crate) fn probe_video_file(
+    path: &Path,
+    deadline: std::time::Instant,
+) -> Result<(MediaInfo, f32, VideoStart)> {
+    let command = probe_command(&MediaLocation::SingleVideo(
+        path.to_owned(),
+        VideoStart::default(),
+    ));
+    let output = crate::ffmpeg_pipe::run_command_bounded(command, 1024 * 1024, deadline)
+        .context("Could not probe the video with ffprobe")?;
     anyhow::ensure!(output.status.success(), "ffprobe failed: {}", output.stderr);
-    let report: ProbeReport = serde_json::from_slice(&output.stdout)?;
+    let report = ProbeReport::read(&output.stdout)?;
     let stream = report
         .streams
         .iter()
@@ -420,7 +436,8 @@ fn displayed_pixel_aspect(stream: &ProbeStream) -> f32 {
 
 fn probe_entries() -> String {
     format!(
-        "stream=index,codec_type,codec_name,pix_fmt,width,height,start_time,sample_aspect_ratio,avg_frame_rate,r_frame_rate\
+        "stream=index,codec_type,codec_name,pix_fmt,color_range,color_space,chroma_location,width,height,start_time,sample_aspect_ratio,avg_frame_rate,r_frame_rate\
+         :frame=stream_index:frame_side_data=rotation,displaymatrix\
          :stream_tags=language,title,alpha_mode\
          :stream_disposition=default,attached_pic\
          :{}\
@@ -429,11 +446,28 @@ fn probe_entries() -> String {
     )
 }
 
-fn probe_media(location: &MediaLocation) -> Result<MediaInfo> {
+fn probe_command(location: &MediaLocation) -> Command {
     let entries = probe_entries();
-    let output = Command::new("ffprobe")
-        .args(["-v", "error", "-show_entries", &entries, "-of", "json"])
-        .args(location.input_arguments())
+    let mut command = Command::new("ffprobe");
+    command
+        .args([
+            "-v",
+            "error",
+            "-read_intervals",
+            "%+#1",
+            "-show_entries",
+            &entries,
+            "-of",
+            "json",
+        ])
+        .args(location.input_arguments());
+    command
+}
+
+fn probe_media(location: &MediaLocation) -> Result<MediaInfo> {
+    // Cache the installed FFmpeg's output options off the viewer thread.
+    crate::video_frame::passthrough_args();
+    let output = probe_command(location)
         .output()
         .context("failed to start ffprobe from PATH")?;
     if !output.status.success() {
@@ -443,17 +477,8 @@ fn probe_media(location: &MediaLocation) -> Result<MediaInfo> {
         );
     }
     let report: ProbeReport =
-        serde_json::from_slice(&output.stdout).context("ffprobe wrote unreadable JSON")?;
+        ProbeReport::read(&output.stdout).context("ffprobe wrote unreadable JSON")?;
     Ok(media_info_from_report(report))
-}
-
-/// Whether FFmpeg's pixel format of this name has no alpha channel. One that
-/// is not listed counts as having one.
-fn is_opaque_format(name: &str) -> bool {
-    let starts_with = |prefixes: &[&str]| prefixes.iter().any(|prefix| name.starts_with(prefix));
-    starts_with(&[
-        "yuv", "nv", "p0", "p2", "p4", "y21", "gray", "gbrp", "rgb", "bgr", "uyvy", "yuyv",
-    ]) && !starts_with(&["yuva", "rgba", "bgra"])
 }
 
 /// Reads an image's size on disk and, from its header alone, its dimensions
@@ -473,7 +498,8 @@ fn probe_image(path: &Path) -> Result<MediaInfo> {
             height,
             frame_rate: None,
             // Only playback asks.
-            opaque: false,
+            native: None,
+            chroma: None,
         })
     });
     Ok(MediaInfo {
@@ -508,16 +534,38 @@ fn media_info_from_report(report: ProbeReport) -> MediaInfo {
                     stream.height.unwrap_or(0),
                     rotation,
                 );
+                let fmt = stream.pix_fmt.as_deref().unwrap_or_default();
+                let location = stream.chroma_location.as_deref().unwrap_or("center");
+                let chroma = crate::video_frame::rotated_chroma(
+                    fmt,
+                    location,
+                    UVec2::new(stream.width.unwrap_or(0), stream.height.unwrap_or(0)),
+                    rotation,
+                    stream
+                        .side_data_list
+                        .iter()
+                        .find_map(|side| side.get("displaymatrix")?.as_str()),
+                );
                 // VP8 and VP9 have their alpha on the side, and say so in a tag.
-                let opaque = stream.tags.alpha_mode.is_none()
-                    && stream.pix_fmt.as_deref().is_some_and(is_opaque_format);
+                let native = if stream.tags.alpha_mode.is_none() {
+                    crate::video_frame::Native::new(
+                        fmt,
+                        location,
+                        stream.color_range.as_deref().unwrap_or_default(),
+                        stream.color_space.as_deref().unwrap_or_default(),
+                        chroma,
+                    )
+                } else {
+                    None
+                };
                 video = Some(VideoStreamInfo {
                     stream_index: stream.index,
                     codec: stream.codec_name,
                     width,
                     height,
                     frame_rate,
-                    opaque,
+                    native,
+                    chroma,
                 });
                 continue;
             }
@@ -590,9 +638,38 @@ fn language_name(code: &str) -> String {
 #[derive(Deserialize)]
 struct ProbeReport {
     #[serde(default)]
+    frames: Vec<ProbeFrame>,
+    #[serde(default)]
     streams: Vec<ProbeStream>,
     #[serde(default)]
     format: ProbeFormat,
+}
+
+#[derive(Deserialize)]
+struct ProbeFrame {
+    stream_index: usize,
+    #[serde(default)]
+    side_data_list: Vec<serde_json::Value>,
+}
+
+impl ProbeReport {
+    fn read(bytes: &[u8]) -> Result<Self> {
+        let mut report: Self = serde_json::from_slice(bytes)?;
+        // H.264 display orientation SEI can exist only on the decoded
+        // picture. ffprobe reads a single packet for that case.
+        for frame in report.frames.drain(..) {
+            if spatial_api::display_matrix_rotation(&frame.side_data_list).is_some() {
+                if let Some(stream) = report
+                    .streams
+                    .iter_mut()
+                    .find(|s| s.index == frame.stream_index)
+                {
+                    stream.side_data_list = frame.side_data_list;
+                }
+            }
+        }
+        Ok(report)
+    }
 }
 
 #[derive(Deserialize)]
@@ -603,6 +680,9 @@ struct ProbeStream {
     #[serde(default)]
     codec_name: String,
     pix_fmt: Option<String>,
+    color_range: Option<String>,
+    color_space: Option<String>,
+    chroma_location: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
     start_time: Option<String>,
@@ -752,7 +832,7 @@ mod tests {
     const EPISODE_REPORT: &str = r#"{
         "streams": [
             {"index": 0, "codec_name": "hevc", "codec_type": "video", "width": 1920, "height": 1080,
-             "r_frame_rate": "24000/1001", "avg_frame_rate": "24000/1001", "pix_fmt": "yuv420p10le",
+             "r_frame_rate": "24000/1001", "avg_frame_rate": "24000/1001", "pix_fmt": "yuv420p10le", "color_space":"bt709",
              "disposition": {"default": 1, "attached_pic": 0}, "tags": {"title": "Presented By EMBER"}},
             {"index": 1, "codec_name": "aac", "codec_type": "audio",
              "disposition": {"default": 1, "attached_pic": 0}, "tags": {"language": "eng", "title": "Golumpa@FUNI"}},
@@ -796,7 +876,7 @@ mod tests {
     fn only_a_stream_known_to_have_no_alpha_is_opaque() {
         let opaque = |report: &str| {
             let info = media_info_from_report(serde_json::from_str(report).unwrap());
-            info.video.unwrap().opaque
+            info.video.unwrap().native.is_some()
         };
         assert!(opaque(EPISODE_REPORT));
         for format in [
@@ -849,6 +929,35 @@ mod tests {
         assert_eq!(info.audio_tracks[1].label(), "Japanese");
         assert!(!info.subtitle_tracks[2].is_text_subtitle());
         assert!(info.subtitle_tracks[0].is_text_subtitle());
+    }
+
+    #[test]
+    fn mirrored_video_chroma_follows_both_display_axes() {
+        for (matrix, origin) in [
+            ([1, 0, 0, 1], [0, 0]),
+            ([-1, 0, 0, 1], [256, 0]),
+            ([1, 0, 0, -1], [0, 256]),
+            ([-1, 0, 0, -1], [256, 256]),
+            ([0, 1, 1, 0], [0, 0]),
+            ([0, 1, -1, 0], [256, 0]),
+            ([0, -1, 1, 0], [0, 256]),
+            ([0, -1, -1, 0], [256, 256]),
+        ] {
+            let [a, b, c, d] = matrix.map(|n| n * 65536);
+            let report = serde_json::from_value(serde_json::json!({"streams":[{
+                "index":0, "codec_type":"video", "width":320, "height":180, "pix_fmt":"yuv420p",
+                "chroma_location":"topleft", "side_data_list":[{
+                    "displaymatrix":format!("00000000: {a} {b} 0\n00000001: {c} {d} 0")
+                }]
+            }]}))
+            .unwrap();
+            let info = media_info_from_report(report).video.unwrap();
+            assert_eq!(
+                info.native.unwrap().planes.origin,
+                origin.map(|n| n as f32 / 256.),
+                "{matrix:?}"
+            );
+        }
     }
 
     #[test]

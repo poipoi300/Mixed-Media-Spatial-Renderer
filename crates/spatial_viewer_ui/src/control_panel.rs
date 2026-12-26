@@ -30,13 +30,13 @@ use bevy::ui::{RelativeCursorPosition, UiGlobalTransform, UiTransform, Val2};
 use bevy::window::PrimaryWindow;
 
 use spatial_api::{
-    ControlPanel, ControlSection, ControlValue, ControlValues, ControlWidget, LocalActionKind,
-    PanelLayoutHint, TextCommitMode, WidgetAccent,
+    nearest_step, ControlPanel, ControlSection, ControlValue, ControlValues, ControlWidget,
+    LocalActionKind, PanelLayoutHint, TextCommitMode, WidgetAccent,
 };
 
 use crate::choice_control::{
-    combo_bounds, popup_rect, popup_width, trigger_min_width, ComboList, MenuCombobox,
-    COMBO_VISIBLE_ROWS,
+    choice_form, combo_bounds, popup_rect, popup_width, trigger_min_width, ChoiceForm, ComboList,
+    MenuCombobox, COMBO_VISIBLE_ROWS,
 };
 use crate::hud_chrome::{open_drawers, DockDrawers};
 use crate::hud_frame::{
@@ -48,12 +48,17 @@ use crate::hud_style::{
     HudToggle,
 };
 use crate::text_edit::{TextEditBuffer, TextKeyOutcome, TextShortcutInput};
-use crate::{display_if, truncate_ui_label, ViewerUiButton, ViewerUiPanel, ViewerUiText};
+use crate::text_field_view::{set_field_hints, TextFieldBinding, TextFieldViewport};
+use crate::{
+    display_if, truncate_ui_label, UiPointerInput, ViewerUiButton, ViewerUiPanel, ViewerUiText,
+};
 
 mod view;
 
 use crate::choice_control::{ComboRowLabel, ComboRowViewport, ComboSource};
 pub(crate) use view::spawn_control_panel_pill;
+#[cfg(test)]
+pub(crate) use view::spawn_sources_key;
 use view::FitToOptions;
 pub use view::{ControlPanelBody, PanelFill, PanelInk, SectionHeading};
 
@@ -80,6 +85,8 @@ const DROPDOWN_MARQUEE_RETURN_PX: f32 = 72.0;
 const PILL_COLLAPSED_WIDTH: f32 = 250.0;
 /// Width of the open panel for a flat list of widgets.
 const PILL_NARROW_WIDTH: f32 = 360.0;
+/// The narrowest the open panel gets to leave room for a message beside it.
+const PILL_MIN_WIDTH: f32 = 300.0;
 /// Width of the open panel when it holds section bays or the server asks
 /// for a wide layout: room for two trays side by side.
 const PILL_WIDE_WIDTH: f32 = 760.0;
@@ -102,11 +109,8 @@ pub enum ControlAction {
     /// A segment of a two-option choice: pick the option at this index in
     /// the current panel, which may have renamed it since the key spawned.
     SelectOption(usize),
-    /// The checkbox of a single-option choice: sets the option, or clears
-    /// the choice when it may be left empty.
-    ToggleChoice {
-        clearable: bool,
-    },
+    /// The switch of a single option that may be left out: sets or clears it.
+    ToggleChoice,
     /// Drop the unapplied edits of the submit scope named by the button's
     /// control id.
     DiscardScope,
@@ -133,8 +137,6 @@ pub enum ControlTextRole {
     Heading,
     /// A text field's fixed prefix.
     Prefix,
-    /// A text field's placeholder, shown while it is empty.
-    Placeholder,
     /// A slider's unit.
     Unit,
     /// A meter's value text.
@@ -289,7 +291,8 @@ pub struct ControlPanelState {
     pending_initial_values: ControlValues,
     /// Revision the spawned widget entities were built for; `None` until the
     /// first build. Drives the despawn/respawn in [`rebuild_control_widgets`].
-    rendered_revision: Option<u64>,
+    /// What the widgets were last built from; see [`WidgetShape`].
+    rendered_shape: Option<WidgetShape>,
     pub pill_expanded: bool,
     pub projected_points: usize,
     pub projected_total: usize,
@@ -342,7 +345,7 @@ impl ControlPanelState {
             collapsed_groups: HashSet::new(),
             component_request: None,
             pending_initial_values: initial_values,
-            rendered_revision: None,
+            rendered_shape: None,
             pill_expanded: false,
             projected_points: 0,
             projected_total: 0,
@@ -505,7 +508,7 @@ impl ControlPanelState {
     pub fn apply_panel(&mut self, panel: ControlPanel, points: usize, total: usize) {
         self.committed = panel.values();
         for (control_id, value) in std::mem::take(&mut self.pending_initial_values) {
-            if panel.find(&control_id).is_some() {
+            if panel.find(&control_id).is_some() || panel.withheld.contains_key(&control_id) {
                 self.committed.insert(control_id, value);
             } else {
                 self.pending_initial_values.insert(control_id, value);
@@ -531,8 +534,12 @@ impl ControlPanelState {
 
         // Every piece of state naming a control id is reconciled here, so
         // none can outlive the control it points at.
-        if matches!(&self.focus, FocusOwner::Dropdown(id) | FocusOwner::TextField(id) if panel.find(id).is_none())
-        {
+        let is_gone = match &self.focus {
+            FocusOwner::None => false,
+            FocusOwner::Dropdown(id) => !has_list(panel.find(id)),
+            FocusOwner::TextField(id) => !takes_text(panel.find(id)),
+        };
+        if is_gone {
             self.clear_focus();
         }
         if self
@@ -1012,7 +1019,26 @@ impl ControlPanelState {
             .collect()
     }
 
-    /// Ends typing into one of `control_ids`, returning the text it has yet
+    /// The value the text being typed into `control_id` stands for. A slider's
+    /// is the nearest one it can hold, and nothing where that is no number.
+    fn typed_value(&self, control_id: &str) -> Option<ControlValue> {
+        let text = self.text_edit.text();
+        let Some(ControlWidget::Slider {
+            minimum,
+            maximum,
+            step,
+            ..
+        }) = self.panel.find(control_id)
+        else {
+            return Some(ControlValue::Text(text.to_owned()));
+        };
+        let typed: f64 = text.trim().parse().ok()?;
+        typed
+            .is_finite()
+            .then(|| ControlValue::Number(nearest_step(typed, *minimum, *maximum, *step)))
+    }
+
+    /// Ends typing into one of `control_ids`, returning the value it has yet
     /// to commit.
     fn take_typed_text(&mut self, control_ids: &[&str]) -> Option<(String, ControlValue)> {
         let control_id = self
@@ -1021,7 +1047,8 @@ impl ControlPanelState {
             .to_owned();
         let typed = self
             .has_uncommitted_text()
-            .then(|| ControlValue::Text(self.text_edit.text().to_owned()));
+            .then(|| self.typed_value(&control_id))
+            .flatten();
         self.clear_focus();
         typed.map(|value| (control_id, value))
     }
@@ -1124,7 +1151,7 @@ impl ControlPanelState {
         };
         match action {
             ControlAction::SelectOption(index) => options.get(*index),
-            ControlAction::ToggleChoice { .. } => options.first(),
+            ControlAction::ToggleChoice => options.first(),
             ControlAction::ToggleDropdown => {
                 let current = self
                     .values
@@ -1206,6 +1233,7 @@ impl ControlPanelState {
             {
                 *commit_mode
             }
+            Some(ControlWidget::Slider { .. }) => TextCommitMode::Blur,
             _ => TextCommitMode::Enter,
         }
     }
@@ -1310,8 +1338,9 @@ impl ControlPanelState {
             return;
         };
         let action = self.text_commit_action(&control_id);
-        let value = ControlValue::Text(self.text_edit.text().to_owned());
+        let value = self.typed_value(&control_id);
         self.clear_focus();
+        let Some(value) = value else { return };
         self.set_value(&control_id, value);
         if action.is_some() {
             self.submit(action);
@@ -1330,7 +1359,9 @@ impl ControlPanelState {
             return;
         };
         self.text_last_committed = self.text_edit.text().to_owned();
-        let value = ControlValue::Text(self.text_edit.text().to_owned());
+        let Some(value) = self.typed_value(&control_id) else {
+            return;
+        };
         if self.values.get(&control_id) == Some(&value) {
             return;
         }
@@ -1435,23 +1466,17 @@ impl ControlPanelState {
             minimum,
             maximum,
             step,
+            scale,
             ..
         }) = self.panel.find(control_id)
         else {
             return;
         };
-        let (minimum, maximum, step) = (*minimum, *maximum, *step);
-        let span = maximum - minimum;
-        if span <= 0.0 {
+        if maximum <= minimum {
             return;
         }
-        let raw = minimum + span * f64::from(normalized_x.clamp(0.0, 1.0));
-        let snapped = if step > 0.0 {
-            minimum + ((raw - minimum) / step).round() * step
-        } else {
-            raw
-        };
-        let value = ControlValue::Number(snapped.clamp(minimum, maximum));
+        let value =
+            ControlValue::Number(scale.value(f64::from(normalized_x), *minimum, *maximum, *step));
         // A drag is one gesture: the value tracks the cursor locally and the
         // submission waits for release, so dragging is not one request per
         // frame.
@@ -1478,21 +1503,21 @@ impl ControlPanelState {
     /// Where a slider's fill bar ends, as a percentage of its track.
     pub fn slider_percent(&self, control_id: &str) -> f32 {
         let Some(ControlWidget::Slider {
-            minimum, maximum, ..
+            minimum,
+            maximum,
+            step,
+            scale,
+            ..
         }) = self.panel.find(control_id)
         else {
             return 0.0;
         };
-        let span = maximum - minimum;
-        if span <= 0.0 {
-            return 0.0;
-        }
         let value = self
             .values
             .get(control_id)
             .and_then(ControlValue::as_number)
             .unwrap_or(*minimum);
-        (((value - minimum) / span) as f32).clamp(0.0, 1.0) * 100.0
+        scale.fraction(value, *minimum, *maximum, *step) as f32 * 100.0
     }
 
     #[cfg(test)]
@@ -1698,10 +1723,10 @@ pub(crate) fn control_stats_text(state: &ControlPanelState) -> String {
 
 pub(crate) fn control_summary_text(state: &ControlPanelState) -> String {
     if !state.panel.title.is_empty() {
-        return truncate_ui_label(&state.panel.title, 30);
+        return state.panel.title.clone();
     }
     if !state.panel.summary.is_empty() {
-        return truncate_ui_label(&state.panel.summary, 30);
+        return state.panel.summary.clone();
     }
     format!("{:>6} pts", crate::compact_usize(state.projected_points))
 }
@@ -1919,6 +1944,14 @@ fn find_section<'a>(widgets: &'a [ControlWidget], section_id: &str) -> Option<&'
     })
 }
 
+/// What a text widget's box says while it is empty.
+fn control_field_hint(state: &ControlPanelState, control_id: &str) -> Option<String> {
+    match state.panel.find(control_id)? {
+        ControlWidget::Text { placeholder, .. } => Some(placeholder.clone().unwrap_or_default()),
+        _ => None,
+    }
+}
+
 /// The text a widget's text node shows in `role`. Section roles take a
 /// section id.
 pub(crate) fn control_widget_text(
@@ -1939,17 +1972,6 @@ pub(crate) fn control_widget_text(
                 prefix: Some(prefix),
                 ..
             }) => prefix.clone(),
-            _ => String::new(),
-        },
-        ControlTextRole::Placeholder => match widget() {
-            Some(ControlWidget::Text {
-                placeholder: Some(placeholder),
-                ..
-            }) if state.focused_text_id() != Some(control_id)
-                && state.display_value(control_id).is_empty() =>
-            {
-                truncate_ui_label(placeholder, CONTROL_VALUE_MAX_CHARS)
-            }
             _ => String::new(),
         },
         ControlTextRole::Unit => match widget() {
@@ -2049,7 +2071,7 @@ type WidgetSliderQuery<'w, 's> = Query<
 
 pub fn handle_control_buttons(
     mut state: ResMut<ControlPanelState>,
-    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    pointer: UiPointerInput,
     active_slider: Option<Res<crate::menu_style::ActiveMenuSlider>>,
     slider_query: WidgetSliderQuery,
     shell_sliders: crate::MenuSliderQuery,
@@ -2067,7 +2089,7 @@ pub fn handle_control_buttons(
                 .find(&button.control_id)
                 .is_some_and(ControlWidget::disabled)
         };
-        let mut pressed = mouse_buttons.just_pressed(MouseButton::Left)
+        let mut pressed = pointer.primary_just_pressed()
             || shell_query
                 .iter()
                 .any(|(interaction, _)| *interaction == Interaction::Pressed);
@@ -2085,7 +2107,7 @@ pub fn handle_control_buttons(
 
     // A slider follows the held cursor rather than discrete presses, so it is
     // read before the press-driven buttons below.
-    if mouse_buttons.pressed(MouseButton::Left) {
+    if pointer.primary_pressed() {
         for (interaction, button, cursor_position, node, display) in &slider_query {
             if *interaction != Interaction::Pressed || button.action != ControlAction::SliderDrag {
                 continue;
@@ -2110,7 +2132,7 @@ pub fn handle_control_buttons(
     }
     for (button, fraction) in crate::dragged_sliders(
         &shell_sliders,
-        Some(&mouse_buttons),
+        pointer.primary_pressed(),
         active_slider.as_deref(),
     ) {
         if matches!(button, ViewerUiButton::SetSliceDepthFromSlider) {
@@ -2159,10 +2181,7 @@ pub fn handle_control_buttons(
                     state.set_value(&control_id, ControlValue::Text(value));
                 }
             }
-            // A required single option is checked and disabled: its box
-            // takes no press, whatever value is held.
-            ControlAction::ToggleChoice { clearable: false } => {}
-            ControlAction::ToggleChoice { clearable: true } => {
+            ControlAction::ToggleChoice => {
                 let Some(option) = choice_options(state.panel(), &control_id).first() else {
                     continue;
                 };
@@ -2269,8 +2288,52 @@ pub fn handle_control_dropdown_scroll(
     }
 }
 
-/// Despawns and respawns the widget subtree when the server's panel revision
-/// changes.
+/// Whether `widget` has a value that can be typed.
+fn takes_text(widget: Option<&ControlWidget>) -> bool {
+    matches!(
+        widget,
+        Some(ControlWidget::Text { .. } | ControlWidget::Slider { .. })
+    )
+}
+
+/// Whether `widget` is a choice drawn as a key that opens a list.
+fn has_list(widget: Option<&ControlWidget>) -> bool {
+    let Some(ControlWidget::Select { options, .. } | ControlWidget::Segmented { options, .. }) =
+        widget
+    else {
+        return false;
+    };
+    choice_form(options.len(), false) == ChoiceForm::Combobox
+}
+
+/// What the widget subtree has to be rebuilt for: the server's revision, which
+/// says when widgets came or went, and how many options each choice has, up to
+/// the three that make a list, since that decides what it is drawn as.
+#[derive(Debug, PartialEq, Eq)]
+struct WidgetShape {
+    revision: u64,
+    options: Vec<usize>,
+}
+
+impl WidgetShape {
+    fn of(panel: &ControlPanel) -> Self {
+        let options = panel
+            .walk()
+            .into_iter()
+            .filter_map(|(widget, _)| match widget {
+                ControlWidget::Select { options, .. }
+                | ControlWidget::Segmented { options, .. } => Some(options.len().min(3)),
+                _ => None,
+            })
+            .collect();
+        Self {
+            revision: panel.revision,
+            options,
+        }
+    }
+}
+
+/// Despawns and respawns the widget subtree when its [`WidgetShape`] changes.
 ///
 /// Ordered inside the button-handling chain and before the update systems, so
 /// a click is fully applied to [`ControlPanelState`] before the entities it
@@ -2282,13 +2345,18 @@ pub fn rebuild_control_widgets(
     mut state: ResMut<ControlPanelState>,
     root_query: Query<Entity, With<ControlWidgetRoot>>,
 ) {
-    if state.rendered_revision == Some(state.panel.revision) {
+    // Reading the panel on every frame would cost more than drawing it.
+    if state.rendered_shape.is_some() && !state.is_changed() {
+        return;
+    }
+    let shape = Some(WidgetShape::of(&state.panel));
+    if state.rendered_shape == shape {
         return;
     }
     let Ok(root) = root_query.single() else {
         return;
     };
-    state.rendered_revision = Some(state.panel.revision);
+    state.rendered_shape = shape;
     let widgets = state.panel.widgets.clone();
     commands.entity(root).despawn_related::<Children>();
     commands.entity(root).with_children(|parent| {
@@ -2330,6 +2398,7 @@ pub fn update_control_text(
     mut widget_text: Query<(&mut Text, &ControlWidgetText)>,
     mut inks: Query<(Ref<PanelInk>, &mut TextFont, &mut TextColor)>,
     mut headings: Query<(&SectionHeading, &mut EngravedLabel)>,
+    mut fields: Query<&mut TextFieldViewport>,
 ) {
     let theme_changed = theme.as_ref().is_some_and(|theme| theme.is_changed());
     let fonts_changed = fonts.as_ref().is_some_and(|fonts| fonts.is_changed());
@@ -2385,6 +2454,10 @@ pub fn update_control_text(
         };
         set_text(&mut text, value);
     }
+    set_field_hints(&mut fields, |binding| match binding {
+        TextFieldBinding::ControlPanel(id) => control_field_hint(&state, id),
+        _ => None,
+    });
     for (heading, mut label) in &mut headings {
         if let Some(section) = find_section(&state.panel.widgets, &heading.0) {
             if label.text != section.label {
@@ -2513,14 +2586,12 @@ pub(crate) struct PanelRoom {
 
 /// The room a panel whose top-left corner sits at `pill.min` has in a
 /// window of `window` logical pixels: up to the right-hand `column` or the
-/// gizmo, whichever it would reach first, less `trailing` for what follows
-/// it in its row, and down to just above the dock or its open `drawers`.
+/// gizmo, whichever it would reach first, and down to just above the dock or its open `drawers`.
 pub(crate) fn panel_room(
     window: Vec2,
     pill: Rect,
     column: Option<Rect>,
     drawers: Option<Rect>,
-    trailing: f32,
 ) -> PanelRoom {
     let frame = hud_safe_frame(window);
     let dock = hud_dock_rect(window).min.y;
@@ -2533,7 +2604,7 @@ pub(crate) fn panel_room(
         }
     }
     PanelRoom {
-        width: (right - pill.min.x - trailing).max(0.0),
+        width: (right - pill.min.x).max(0.0),
         body_height: (bottom - view::PILL_PADDING_Y - pill.min.y - view::PILL_BODY_TOP).max(0.0),
     }
 }
@@ -2548,6 +2619,7 @@ pub struct PanelFit<'w, 's> {
     columns:
         Query<'w, 's, (&'static ComputedNode, &'static UiGlobalTransform), With<HudRightColumn>>,
     drawers: Query<'w, 's, (&'static ComputedNode, &'static UiGlobalTransform), With<DockDrawers>>,
+    messages: Query<'w, 's, &'static ComputedNode, With<crate::score_hud::HudMessage>>,
     bodies: Query<
         'w,
         's,
@@ -2567,7 +2639,7 @@ impl PanelFit<'_, '_> {
     }
 
     /// The room a panel at `pill` has, once the window is known.
-    fn room(&self, pill: Rect, trailing: f32) -> Option<PanelRoom> {
+    fn room(&self, pill: Rect) -> Option<PanelRoom> {
         let window = self.windows.single().ok()?.resolution.size();
         let column = self
             .columns
@@ -2575,7 +2647,7 @@ impl PanelFit<'_, '_> {
             .map(|(node, transform)| logical_rect(node, transform))
             .next();
         let drawers = open_drawers(self.drawers.iter());
-        Some(panel_room(window, pill, column, drawers, trailing))
+        Some(panel_room(window, pill, column, drawers))
     }
 
     /// Scroll the body with the wheel while the pointer is over it, as the
@@ -2625,16 +2697,13 @@ pub fn update_control_panels(
         .iter()
         .find(|(_, panel, ..)| matches!(panel, ViewerUiPanel::ControlPanelPill))
         .map(|(_, _, node, transform)| logical_rect(node, transform));
-    // The edit pill shares the panel's row, so the panel leaves it room.
-    let trailing = shell_panels
-        .iter()
-        .find(|(node, panel, ..)| {
-            matches!(panel, ViewerUiPanel::EditPill) && node.display != Display::None
-        })
-        .map_or(0.0, |(_, _, computed, _)| {
-            computed.size().x * computed.inverse_scale_factor() + HUD_GAP
-        });
-    let room = pill_rect.and_then(|pill| fit.room(pill, trailing));
+    // A score or notice sits beside the panel, which gives way to it.
+    let trailing = if fit.messages.iter().any(|node| node.size().y > 0.0) {
+        crate::hud_chrome::MESSAGE_WIDTH + HUD_GAP
+    } else {
+        0.0
+    };
+    let room = pill_rect.and_then(|pill| fit.room(pill));
     let anchor_rect = state.open_dropdown_id().and_then(|open| {
         anchors
             .iter()
@@ -2663,7 +2732,10 @@ pub fn update_control_panels(
                 } else {
                     PILL_NARROW_WIDTH
                 };
-                let width = room.map_or(wanted, |room| room.width.min(wanted));
+                let width = room.map_or(wanted, |room| {
+                    let beside_message = (room.width - trailing).max(PILL_MIN_WIDTH);
+                    room.width.min(beside_message).min(wanted)
+                });
                 set_if_differs(&mut node, |n| &mut n.width, Val::Px(width));
             }
             ViewerUiPanel::ControlPanelExpanded => {
@@ -2834,7 +2906,6 @@ type WidgetKeyQuery<'w, 's> = Query<
         &'static ControlWidgetButton,
         Option<&'static mut HudKey>,
         Option<&'static mut HudToggle>,
-        Option<&'static mut Outline>,
     ),
 >;
 
@@ -2872,7 +2943,7 @@ pub fn update_control_button_colors(
             key.set_if_neq(next);
         }
     }
-    for (button, key, toggle, outline) in &mut widget_keys {
+    for (button, key, toggle) in &mut widget_keys {
         let id = button.control_id.as_str();
         let disabled = state.panel().find(id).is_some_and(ControlWidget::disabled);
         if let Some(mut key) = key {
@@ -2888,18 +2959,15 @@ pub fn update_control_button_colors(
         }
         if let Some(mut toggle) = toggle {
             let next = match button.action {
-                // A single option's checkbox shows whether it is picked; a
-                // required one cannot be cleared, so it shows disabled.
-                ControlAction::ToggleChoice { clearable } => HudToggle {
-                    on: !clearable
-                        || choice_options(&state.panel, id)
-                            .first()
-                            .is_some_and(|option| {
-                                state
-                                    .value(id)
-                                    .is_some_and(|value| value.as_text() == option.value)
-                            }),
-                    disabled: disabled || !clearable,
+                ControlAction::ToggleChoice => HudToggle {
+                    on: choice_options(&state.panel, id)
+                        .first()
+                        .is_some_and(|option| {
+                            state
+                                .value(id)
+                                .is_some_and(|value| value.as_text() == option.value)
+                        }),
+                    disabled,
                     ..*toggle
                 },
                 _ => HudToggle {
@@ -2909,19 +2977,6 @@ pub fn update_control_button_colors(
                 },
             };
             toggle.set_if_neq(next);
-        }
-        if let (Some(mut outline), Some(theme)) = (outline, theme.as_deref()) {
-            let focused = state.focused_text_id() == Some(id);
-            let next = Outline {
-                width: Val::Px(if focused { theme.focus.width_px } else { 0.0 }),
-                offset: Val::Px(theme.focus.offset_px),
-                color: if focused {
-                    crate::hud_style::ui_color(theme.focus.ring)
-                } else {
-                    Color::NONE
-                },
-            };
-            outline.set_if_neq(next);
         }
     }
 }
@@ -3028,6 +3083,7 @@ mod tests {
                             minimum: 0.0,
                             maximum: 100.0,
                             step: 5.0,
+                            scale: Default::default(),
                             disabled: false,
                             submits: true,
                             unit: None,
@@ -3273,6 +3329,68 @@ mod tests {
         assert_eq!(state.slider_percent("radius"), 45.0);
     }
 
+    /// The needle of a slider the server declares logarithmic stays under the
+    /// pointer, and what it submits is the plain value.
+    #[test]
+    fn a_logarithmic_slider_follows_the_pointer_and_submits_plain_values() {
+        let panel = serde_json::from_value(serde_json::json!({"revision": 1, "widgets": [
+            {"kind": "slider", "id": "columns", "label": "Columns", "value": 12.0,
+             "minimum": 1.0, "maximum": 512.0, "step": 1.0, "scale": "log"},
+        ]}))
+        .expect("panel parses");
+        let mut state = ControlPanelState::default();
+        state.apply_panel(panel, 0, 0);
+        for (x, columns) in [(0.0, 1.0), (0.4, 12.0), (0.5, 23.0), (1.0, 512.0)] {
+            state.drag_slider("columns", x);
+            assert_eq!(state.value("columns"), Some(&ControlValue::Number(columns)));
+            assert!((state.slider_percent("columns") / 100.0 - x).abs() < 0.01);
+        }
+        state.release_slider();
+        let submit = state.take_pending_submit().expect("release submitted");
+        assert_eq!(
+            submit.values.get("columns"),
+            Some(&ControlValue::Number(512.0))
+        );
+    }
+
+    /// A drag along Columns passes over most of its values; typing reaches
+    /// every one, and nothing the slider cannot hold.
+    #[test]
+    fn a_typed_slider_value_is_one_the_slider_can_hold() {
+        let panel = serde_json::from_value(serde_json::json!({"revision": 1, "widgets": [
+            {"kind": "slider", "id": "columns", "label": "Columns", "value": 12.0,
+             "minimum": 1.0, "maximum": 512.0, "step": 1.0, "scale": "log",
+             "editable": true, "submits": true},
+        ]}))
+        .expect("panel parses");
+        let mut state = ControlPanelState::default();
+        state.apply_panel(panel, 0, 0);
+        for (typed, columns) in [
+            ("298", Some(298.0)),
+            (" 7.6 ", Some(8.0)),
+            ("9000", Some(512.0)),
+            ("-4", Some(1.0)),
+            ("many", None),
+            ("", None),
+            ("inf", None),
+        ] {
+            let before = state.value("columns").cloned();
+            state.focus_text("columns");
+            state
+                .text_edit
+                .reset_preserving_initial(typed, CONTROL_TEXT_MAX_CHARS, false);
+            // Clicking elsewhere keeps the value, as Enter does.
+            state.blur_text();
+            assert!(!state.input_focused(), "{typed:?} left the field");
+            let submitted = state
+                .take_pending_submit()
+                .and_then(|submit| submit.values.get("columns").cloned());
+            let expected = columns.map(ControlValue::Number);
+            assert_eq!(submitted, expected, "typed {typed:?}");
+            assert_eq!(state.value("columns").cloned(), expected.or(before));
+        }
+    }
+
     #[test]
     fn slider_drag_clamps_outside_the_track() {
         let mut state = sample_state();
@@ -3337,7 +3455,7 @@ mod tests {
             "collapsing is display state and must never hit the server"
         );
         assert_eq!(
-            state.rendered_revision, None,
+            state.rendered_shape, None,
             "nor may it trigger a widget rebuild"
         );
     }
@@ -3379,6 +3497,26 @@ mod tests {
             state.take_unknown_initial_controls().is_empty(),
             "a streaming load delivers many snapshots; the warning is reported once"
         );
+    }
+
+    #[test]
+    fn a_value_outlives_the_time_its_control_is_not_offered() {
+        let id = "__unmapped".to_owned();
+        let hide = ControlValue::Text("hide".to_owned());
+        let mut state = ControlPanelState::new(ControlValues::from([(id.clone(), hide.clone())]));
+        let withholding = || ControlPanel {
+            withheld: ControlValues::from([(id.clone(), hide.clone())]),
+            ..sample_panel(1)
+        };
+        for load in ["the first", "a reload", "a new session"] {
+            state.apply_panel(withholding(), 10, 10);
+            assert!(state.take_unknown_initial_controls().is_empty(), "{load}");
+            assert_eq!(state.submitted_values().get(&id), Some(&hide), "{load}");
+            if load == "a reload" {
+                state = ControlPanelState::new(state.submitted_values());
+            }
+        }
+        assert_eq!(state.panel().values().get(&id), Some(&hide));
     }
 
     #[test]
@@ -5335,6 +5473,7 @@ mod tests {
             (
                 rebuild_control_widgets,
                 update_control_text,
+                crate::menu_style::style_menu_text,
                 update_control_panels,
                 style_key_labels,
                 fit_hud_right_column,
@@ -5481,12 +5620,42 @@ mod tests {
                     "the panel {pill:?} covers the gizmo {gizmo:?} at {size}"
                 );
             }
+            assert!(
+                edit.max.x < pill.min.x,
+                "undo and redo come first at {size}"
+            );
             for (name, rect) in [("panel", pill), ("edit pill", edit)] {
                 assert!(
                     rect.intersect(column).is_empty(),
                     "the {name} {rect:?} covers the right column {column:?} at {size}"
                 );
             }
+        }
+    }
+
+    /// Undo and redo stay under the pointer while the panel opens and closes.
+    #[test]
+    fn opening_the_panel_never_moves_undo_and_redo() {
+        for size in [UVec2::new(960, 600), UVec2::new(5120, 1440)] {
+            let mut app = laid_out_viewer_ui(size, tall_patchbay_panel());
+            let edit = |app: &mut App| {
+                let world = app.world_mut();
+                let edit = world
+                    .query::<(Entity, &ViewerUiPanel)>()
+                    .iter(world)
+                    .find(|(_, panel)| matches!(panel, ViewerUiPanel::EditPill))
+                    .map(|(entity, _)| entity)
+                    .expect("edit pill");
+                outer_rect(world, edit)
+            };
+            let open = edit(&mut app);
+            app.world_mut()
+                .resource_mut::<ControlPanelState>()
+                .pill_expanded = false;
+            for _ in 0..3 {
+                app.update();
+            }
+            assert_eq!(edit(&mut app), open, "{size}");
         }
     }
 
@@ -5644,6 +5813,42 @@ mod tests {
         )
     }
 
+    /// Only an editable slider's value is a box to type in, wide enough for
+    /// the largest value of any slider here.
+    #[test]
+    fn an_editable_slider_shows_its_value_in_a_box_that_fits_it() {
+        let slider = |id: &str, editable: bool| {
+            serde_json::json!({"kind": "slider", "id": id, "label": "Top items",
+                "value": 100_000.0, "minimum": 1.0, "maximum": 100_000.0, "step": 1.0,
+                "scale": "log", "editable": editable})
+        };
+        let panel = serde_json::from_value(serde_json::json!({"revision": 1,
+            "widgets": [slider("typed", true), slider("dragged", false)]}))
+        .expect("panel parses");
+        let mut app = laid_out_viewer_ui(UVec2::new(960, 540), panel);
+        let world = app.world_mut();
+        let boxes: Vec<_> = world
+            .query::<(Entity, &ControlWidgetButton)>()
+            .iter(world)
+            .filter(|(_, button)| button.action == ControlAction::FocusText)
+            .map(|(entity, button)| (entity, button.control_id.clone()))
+            .collect();
+        let [(well, id)] = boxes.as_slice() else {
+            panic!("one box: {boxes:?}");
+        };
+        assert_eq!(id, "typed");
+        let value = world
+            .query::<(Entity, &ControlWidgetText, &Text)>()
+            .iter(world)
+            .find(|(_, text, _)| text.control_id == "typed" && text.role == ControlTextRole::Value)
+            .map(|(entity, _, text)| (entity, text.0.clone()))
+            .expect("the value is shown");
+        assert_eq!(value.1, "100000");
+        let (well, text) = (node_rect(world, *well), node_rect(world, value.0));
+        assert!(text.width() > 0.0 && text.width() <= well.width());
+        assert!(text.min.x >= well.min.x - 0.5 && text.max.x <= well.max.x + 0.5);
+    }
+
     #[test]
     fn axis_pole_fields_show_common_values_in_full() {
         for size in [UVec2::new(1440, 900), UVec2::new(960, 540)] {
@@ -5739,6 +5944,7 @@ mod tests {
             },
         ];
         let panel = ControlPanel {
+            withheld: ControlValues::new(),
             revision: 1,
             title: "Dimensions".to_owned(),
             summary: "Dims 0/1/2".to_owned(),
@@ -5850,6 +6056,7 @@ mod tests {
             children: vec![],
         };
         let panel = ControlPanel {
+            withheld: ControlValues::new(),
             revision: 1,
             title: "Dimensions".to_owned(),
             summary: "Dims 0/1/2".to_owned(),
@@ -5961,6 +6168,7 @@ mod tests {
 
     fn shape_panel(options: Vec<ControlOption>) -> ControlPanel {
         ControlPanel {
+            withheld: ControlValues::new(),
             revision: 1,
             title: "Shapes".to_owned(),
             summary: String::new(),
@@ -6167,11 +6375,11 @@ mod tests {
         assert!(actions("none", &mut world).is_empty(), "nothing to press");
         assert_eq!(
             actions("optional", &mut world),
-            [ControlAction::ToggleChoice { clearable: true }]
+            [ControlAction::ToggleChoice]
         );
-        assert_eq!(
-            actions("required", &mut world),
-            [ControlAction::ToggleChoice { clearable: false }]
+        assert!(
+            actions("required", &mut world).is_empty(),
+            "a required option is not a switch"
         );
         let mut pair = actions("pair", &mut world);
         pair.sort_by_key(|action| format!("{action:?}"));
@@ -6193,7 +6401,7 @@ mod tests {
     }
 
     #[test]
-    fn a_single_option_checkbox_sets_and_clears_only_when_clearable() {
+    fn a_single_option_that_may_be_left_out_is_a_switch() {
         let single = |id: &str, value: &str| ControlWidget::Select {
             id: id.to_owned(),
             label: id.to_owned(),
@@ -6216,20 +6424,20 @@ mod tests {
         state.apply_panel(
             ControlPanel {
                 revision: 1,
-                widgets: vec![single("free", ""), single("fixed", "on")],
+                widgets: vec![single("free", "")],
                 ..ControlPanel::default()
             },
             0,
             0,
         );
         app.insert_resource(state);
-        let press = |app: &mut App, id: &str, clearable: bool| {
+        let press = |app: &mut App, id: &str| {
             app.world_mut().spawn((
                 Button,
                 Interaction::Pressed,
                 ControlWidgetButton {
                     control_id: id.to_owned(),
-                    action: ControlAction::ToggleChoice { clearable },
+                    action: ControlAction::ToggleChoice,
                 },
             ));
             app.update();
@@ -6244,18 +6452,12 @@ mod tests {
                 .value(id)
                 .map(ControlValue::as_text)
         };
-        assert_eq!(press(&mut app, "free", true).as_deref(), Some("on"));
-        assert_eq!(press(&mut app, "free", true).as_deref(), Some(""));
-        assert_eq!(press(&mut app, "fixed", false).as_deref(), Some("on"));
-        assert_eq!(
-            press(&mut app, "fixed", false).as_deref(),
-            Some("on"),
-            "a required option stays checked"
-        );
+        assert_eq!(press(&mut app, "free").as_deref(), Some("on"));
+        assert_eq!(press(&mut app, "free").as_deref(), Some(""));
     }
 
     #[test]
-    fn a_required_single_option_shows_checked_and_disabled_and_takes_no_press() {
+    fn a_required_single_option_is_plain_text_with_nothing_to_press() {
         use bevy::ecs::system::RunSystemOnce;
 
         let single = |id: &str, value: &str| ControlWidget::Select {
@@ -6296,45 +6498,112 @@ mod tests {
             .run_system_once(rebuild_control_widgets)
             .unwrap();
         app.world_mut()
-            .run_system_once(update_control_button_colors)
+            .run_system_once(update_control_text)
             .unwrap();
         let world = app.world_mut();
-        let toggles: Vec<(String, ControlAction, HudToggle)> = world
+        let switches: Vec<_> = world
             .query::<(&ControlWidgetButton, &HudToggle)>()
             .iter(world)
-            .map(|(button, toggle)| (button.control_id.clone(), button.action.clone(), *toggle))
+            .map(|(button, _)| button.control_id.clone())
             .collect();
-        let toggle = |id: &str| {
-            toggles
-                .iter()
-                .find(|(control, ..)| control == id)
-                .cloned()
-                .unwrap()
-        };
-        let (_, action, required) = toggle("required");
-        assert_eq!(action, ControlAction::ToggleChoice { clearable: false });
-        assert!(required.on && required.disabled, "checked and disabled");
-        let (_, action, optional) = toggle("optional");
-        assert_eq!(action, ControlAction::ToggleChoice { clearable: true });
-        assert!(!optional.on && !optional.disabled);
+        assert_eq!(switches, ["optional"], "only the optional one switches");
+        let shown = world
+            .query::<(&ControlWidgetText, &Text)>()
+            .iter(world)
+            .find(|(widget, _)| {
+                widget.control_id == "required" && widget.role == ControlTextRole::OptionLabel(0)
+            })
+            .map(|(_, text)| text.0.clone());
+        assert_eq!(shown.as_deref(), Some("Only"));
+    }
 
-        // A press on the required box changes nothing, stale value or not.
-        let world = app.world_mut();
-        let mut buttons = world.query::<(&ControlWidgetButton, &mut Interaction)>();
-        for (button, mut interaction) in buttons.iter_mut(world) {
-            if button.control_id == "required" {
-                *interaction = Interaction::Pressed;
+    #[test]
+    fn a_choice_changes_form_with_its_number_of_options() {
+        let panel = |count: usize| ControlPanel {
+            revision: 1,
+            widgets: vec![serde_json::from_value(serde_json::json!({
+                "kind": "select", "id": "layout", "label": "Layout", "value": "v0",
+                "options": (0..count)
+                    .map(|index| serde_json::json!({"value": format!("v{index}"), "label": "One"}))
+                    .collect::<Vec<_>>(),
+            }))
+            .unwrap()],
+            ..ControlPanel::default()
+        };
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<ControlPanelState>()
+            .add_systems(Update, rebuild_control_widgets);
+        app.world_mut().spawn(ControlWidgetRoot);
+        let mut last = Vec::new();
+        for (count, buttons) in [(1, 0), (2, 2), (1, 0), (3, 1), (4, 1), (2, 2)] {
+            app.world_mut()
+                .resource_mut::<ControlPanelState>()
+                .apply_panel(panel(count), 0, 0);
+            app.update();
+            let world = app.world_mut();
+            let found: Vec<Entity> = world
+                .query_filtered::<Entity, With<ControlWidgetButton>>()
+                .iter(world)
+                .collect();
+            assert_eq!(found.len(), buttons, "{count} options");
+            if count == 4 {
+                assert_eq!(found, last, "a longer list is the same list");
             }
+            last = found;
         }
+    }
+
+    #[test]
+    fn a_control_that_changes_form_keeps_its_value_from_what_was_open_on_it() {
+        let choice = |values: &[&str]| -> ControlWidget {
+            serde_json::from_value(serde_json::json!({
+                "kind": "select", "id": "layout", "label": "Layout", "value": "stale",
+                "options": values
+                    .iter()
+                    .map(|value| serde_json::json!({"value": value, "label": value}))
+                    .collect::<Vec<_>>(),
+            }))
+            .unwrap()
+        };
+        let text: ControlWidget = serde_json::from_value(serde_json::json!({
+            "kind": "text", "id": "layout", "label": "Layout", "value": "stale",
+        }))
+        .unwrap();
+        let panel = |widget: ControlWidget| ControlPanel {
+            revision: 1,
+            widgets: vec![widget],
+            ..ControlPanel::default()
+        };
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<ControlPanelState>()
+            .add_systems(Update, handle_control_buttons);
+        let row = app
+            .world_mut()
+            .spawn((Button, ViewerUiButton::SelectControlDropdownOption(0)))
+            .id();
+        let mut state = app.world_mut().resource_mut::<ControlPanelState>();
+        state.apply_panel(panel(choice(&["a", "b", "stale"])), 0, 0);
+        state.toggle_dropdown("layout");
+        assert!(state.dropdown_active());
+        state.apply_panel(panel(choice(&["a", "b", "c", "stale"])), 0, 0);
+        assert!(state.dropdown_active(), "still a list");
+        state.apply_panel(panel(choice(&["a"])), 0, 0);
+        assert!(!state.dropdown_active() && !state.input_focused());
+        // Pressed in the frame its list went away.
+        app.world_mut().entity_mut(row).insert(Interaction::Pressed);
         app.update();
-        assert_eq!(
-            app.world()
-                .resource::<ControlPanelState>()
-                .value("required")
-                .map(ControlValue::as_text)
-                .as_deref(),
-            Some("stale")
-        );
+        let mut state = app.world_mut().resource_mut::<ControlPanelState>();
+        let value = state.value("layout").map(ControlValue::as_text);
+        assert_eq!(value.as_deref(), Some("stale"));
+
+        state.apply_panel(panel(text), 0, 0);
+        state.focus_text("layout");
+        assert!(state.input_focused());
+        state.apply_panel(panel(choice(&["a"])), 0, 0);
+        assert!(!state.input_focused(), "nor is it typed into");
     }
 
     #[test]
@@ -6405,8 +6674,8 @@ mod tests {
         };
         state.apply_panel(panel, 0, 0);
         assert_eq!(
-            control_widget_text(&state, "text_instruction", ControlTextRole::Placeholder),
-            placeholder
+            control_field_hint(&state, "text_instruction").as_deref(),
+            Some(placeholder)
         );
     }
 

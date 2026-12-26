@@ -31,12 +31,12 @@ pub(crate) struct TargetWorldPointer<'w, 's> {
     in_world: Option<Res<'w, DiscoverInWorld>>,
     discover_pointer: Option<Res<'w, DiscoverUiPointer>>,
     active_slider: Option<Res<'w, crate::menu_style::ActiveMenuSlider>>,
-    mouse_buttons: Option<Res<'w, ButtonInput<MouseButton>>>,
 }
 use crate::choice_control::{
     logical_rect, ComboChoices, ComboOwner, DiscoverComboState, MenuCombobox,
 };
 use crate::ellipsize::{ellipsize_for_fonts, measure_text_width_with_fonts, EllipsisMode};
+use crate::focus::OwnKeys;
 use crate::hover_tip::{HoverTip, HoverTipAnchor};
 use crate::hud_style::{
     floating_drop_shadow, ui_color, Chassis, EngravedLabel, HudAccent, HudFonts, HudIcon, HudKey,
@@ -44,16 +44,16 @@ use crate::hud_style::{
     TextRole,
 };
 use crate::input_bindings::{Action, ControlInput, UiPointerInput};
+use crate::kit::{fixed_choice, section_label, spawn_dropdown_key, switch, KeySize, SwitchSize};
 use crate::menu_style::{
     is_slider_captured, key_node, slider_drag_fraction, spawn_chip_with, spawn_key,
     spawn_menu_body, spawn_segmented_with, spawn_slider_with_head, spawn_tray, FocusRing, MenuInk,
     MenuScrollBody, MenuSlider, MenuText, UiCursor, WheelCaptureArea, SMALL_KEY_HEIGHT,
-    TOGGLE_SIZE,
 };
 use crate::set;
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget, TARGET_POLE_COUNT};
-use crate::text_field_view::{spawn_text_field_viewport_with_extra, TextFieldBinding};
-use crate::{display_if, PauseMenuState, PauseScreen, ViewerUiButton};
+use crate::text_field_view::{spawn_text_field_with, FieldWidth, TextField, TextFieldBinding};
+use crate::{display_if, PauseMenuState, ViewerUiButton};
 
 const MAX_SAMPLER_SEGMENTS: usize = 5;
 const POLE_PLACEHOLDERS: [[&str; 2]; 3] = [
@@ -155,13 +155,7 @@ pub struct TargetSamplerSegmentButton(pub usize);
 pub struct TargetSamplerSegmentLabel(pub usize);
 
 #[derive(Component)]
-pub struct TargetSamplerSingleRow;
-
-#[derive(Component)]
-pub struct TargetSamplerSingleToggle;
-
-#[derive(Component)]
-pub struct TargetSamplerSingleLabel;
+pub struct TargetSamplerSingle;
 
 #[derive(Component)]
 pub struct TargetSamplerUnavailableWell;
@@ -180,9 +174,6 @@ pub struct TargetPoleWell(pub u8);
 
 #[derive(Component)]
 pub struct TargetPoleText(pub u8);
-
-#[derive(Component)]
-pub struct TargetPolePlaceholder(pub u8);
 
 #[derive(Component)]
 pub struct TargetPoleDraftLamp(pub u8);
@@ -429,6 +420,8 @@ fn spawn_viewport(parent: &mut ChildSpawnerCommands) {
             HoverTip::default(),
             HoverTipAnchor::default(),
             TargetViewportContainer,
+            // The arrows turn the view.
+            OwnKeys,
         ))
         .with_children(|vp| {
             // 3D rendered perspective image.
@@ -726,18 +719,11 @@ fn spawn_viewport(parent: &mut ChildSpawnerCommands) {
                         TargetNeighborsLabel,
                     ));
                     nb.spawn((
-                        Button,
-                        Node {
-                            width: Val::Px(TOGGLE_SIZE.x),
-                            height: Val::Px(TOGGLE_SIZE.y),
-                            flex_shrink: 0.0,
-                            ..default()
-                        },
-                        HudToggle {
+                        switch(SwitchSize::Page, HudToggle {
                             on: false,
                             accent: HudAccent::Hardware,
                             disabled: false,
-                        },
+                        }),
                         FocusRing::default(),
                         TargetNeighborsToggle,
                     ));
@@ -758,7 +744,7 @@ fn spawn_viewport(parent: &mut ChildSpawnerCommands) {
                     },
                     HudKey::raised(),
                     FocusRing::default(),
-                    HoverTip::new("Reset view (R)"),
+                    HoverTip::new("Reset view (Home)"),
                     TargetResetViewButton,
                 ))
                 .with_children(|btn| {
@@ -795,7 +781,7 @@ fn spawn_viewport(parent: &mut ChildSpawnerCommands) {
             .with_children(|bot| {
                 bot.spawn((
                     Text::new(
-                        "Drag the handle or the sphere: aim \u{00b7} Drag outside / right-drag: orbit \u{00b7} Scroll: zoom",
+                        "Drag handle or sphere: aim \u{00b7} Drag outside / right-drag: orbit \u{00b7} Scroll: zoom",
                     ),
                     TextLayout::new_with_no_wrap(),
                     MenuText::new(TextRole::Label, MenuInk::MUTED),
@@ -838,7 +824,7 @@ fn spawn_controls_column(parent: &mut ChildSpawnerCommands) {
             TargetControlsColumn,
         ))
         .with_children(|col| {
-            spawn_menu_body(col, PauseScreen::Discover, |scroll| {
+            spawn_menu_body(col, MenuScrollBody::Discover, |scroll| {
                 // Provider lost notice (hidden unless ProviderLost).
                 scroll
                     .spawn((
@@ -929,7 +915,7 @@ fn spawn_axes_tray(parent: &mut ChildSpawnerCommands) {
             ..default()
         })
         .with_children(|head| {
-            head.spawn(EngravedLabel::new("Axes").with_ink(LabelInk::Header));
+            head.spawn(section_label("Axes"));
             head.spawn((
                 Text::new("Image space"),
                 MenuText::new(TextRole::Control, MenuInk::MUTED),
@@ -982,38 +968,14 @@ fn spawn_axes_tray(parent: &mut ChildSpawnerCommands) {
                         ));
                     },
                 );
-                // Variant 2: Single required option (checked disabled switch).
+                // Variant 2: the only sampler there is, as plain text.
                 slot.spawn((
+                    fixed_choice(TargetSamplerSingle),
                     Node {
                         display: Display::None,
-                        align_items: AlignItems::Center,
-                        column_gap: Val::Px(8.0),
                         ..default()
                     },
-                    TargetSamplerSingleRow,
-                ))
-                .with_children(|single| {
-                    single.spawn((
-                        Button,
-                        Node {
-                            width: Val::Px(TOGGLE_SIZE.x),
-                            height: Val::Px(TOGGLE_SIZE.y),
-                            flex_shrink: 0.0,
-                            ..default()
-                        },
-                        HudToggle {
-                            on: true,
-                            accent: HudAccent::Hardware,
-                            disabled: true,
-                        },
-                        TargetSamplerSingleToggle,
-                    ));
-                    single.spawn((
-                        Text::default(),
-                        MenuText::body(MenuInk::PRIMARY),
-                        TargetSamplerSingleLabel,
-                    ));
-                });
+                ));
                 // Variant 3: 0 options -> muted "No options" well.
                 slot.spawn((
                     Node {
@@ -1032,47 +994,17 @@ fn spawn_axes_tray(parent: &mut ChildSpawnerCommands) {
                     MenuText::new(TextRole::Mono, MenuInk::MUTED),
                 ));
                 // Variant 4: Combobox trigger (`ComboOwner::DiscoverSampler`).
-                slot.spawn((
-                    Button,
+                spawn_dropdown_key(
+                    slot,
+                    KeySize::Row,
                     Node {
                         display: Display::None,
                         width: Val::Percent(100.0),
-                        height: Val::Px(SMALL_KEY_HEIGHT),
-                        padding: UiRect::horizontal(Val::Px(12.0)),
-                        column_gap: Val::Px(8.0),
-                        justify_content: JustifyContent::SpaceBetween,
-                        align_items: AlignItems::Center,
-                        overflow: Overflow::clip(),
                         ..default()
                     },
-                    HudKey::raised(),
-                    ViewerUiButton::DiscoverSamplerOpen,
-                    TargetSamplerComboButton,
-                ))
-                .with_children(|btn| {
-                    btn.spawn((
-                        Text::default(),
-                        TextLayout::new_with_no_wrap(),
-                        HudKeyLabel,
-                        Node {
-                            flex_grow: 1.0,
-                            min_width: Val::Px(0.0),
-                            overflow: Overflow::clip(),
-                            ..default()
-                        },
-                        TargetSamplerComboLabel,
-                    ));
-                    btn.spawn((
-                        ImageNode::new(HudIcon::ChevronDown.handle()),
-                        Node {
-                            width: Val::Px(12.0),
-                            height: Val::Px(12.0),
-                            flex_shrink: 0.0,
-                            ..default()
-                        },
-                        HudKeyLabel,
-                    ));
-                });
+                    (ViewerUiButton::DiscoverSamplerOpen, TargetSamplerComboButton),
+                    TargetSamplerComboLabel,
+                );
             });
         });
 
@@ -1153,26 +1085,12 @@ fn spawn_pole_well(parent: &mut ChildSpawnerCommands, axis: usize, positive: boo
     let target = TextEntryTarget::TargetPole(pole_index);
     let prefix = if positive { "+" } else { "\u{2212}" };
     let placeholder = POLE_PLACEHOLDERS[axis][usize::from(positive)];
-    parent
-        .spawn((
-            Button,
-            Node {
-                flex_grow: 1.0,
-                flex_basis: Val::Px(0.0),
-                min_width: Val::Px(0.0),
-                height: Val::Px(30.0),
-                padding: UiRect::new(Val::Px(9.0), Val::Px(4.0), Val::Px(0.0), Val::Px(0.0)),
-                column_gap: Val::Px(5.0),
-                align_items: AlignItems::Center,
-                overflow: Overflow::clip(),
-                ..default()
-            },
-            Chassis::well(),
-            TextEntryBox(target),
-            FocusRing::default(),
-            TargetPoleWell(pole_index),
-        ))
-        .with_children(|well| {
+    spawn_text_field_with(
+        parent,
+        TextField::new(TextFieldBinding::Entry(target), placeholder).width(FieldWidth::Rest(0.0)),
+        (TextEntryBox(target), TargetPoleWell(pole_index)),
+        TargetPoleText(pole_index),
+        |well| {
             well.spawn((
                 Text::new(prefix),
                 MenuText::new(TextRole::Mono, MenuInk::MUTED),
@@ -1181,28 +1099,8 @@ fn spawn_pole_well(parent: &mut ChildSpawnerCommands, axis: usize, positive: boo
                     ..default()
                 },
             ));
-            spawn_text_field_viewport_with_extra(
-                well,
-                TextFieldBinding::Entry(target),
-                (
-                    Text::default(),
-                    MenuText::new(TextRole::Body, MenuInk::PRIMARY),
-                    TargetPoleText(pole_index),
-                ),
-                |vp| {
-                    vp.spawn((
-                        Text::new(placeholder),
-                        TextLayout::new_with_no_wrap(),
-                        MenuText::body(MenuInk::MUTED),
-                        Node {
-                            position_type: PositionType::Absolute,
-                            left: Val::Px(0.0),
-                            ..default()
-                        },
-                        TargetPolePlaceholder(pole_index),
-                    ));
-                },
-            );
+        },
+        |well| {
             // Draft pending blink lamp (hidden when acknowledged).
             well.spawn((
                 Node {
@@ -1237,7 +1135,8 @@ fn spawn_pole_well(parent: &mut ChildSpawnerCommands, axis: usize, positive: boo
                 TargetPoleClearButton(pole_index),
             ))
             .with_child((Text::new("\u{00d7}"), HudKeyLabel));
-        });
+        },
+    );
 }
 
 fn spawn_direction_tray(parent: &mut ChildSpawnerCommands) {
@@ -1249,7 +1148,7 @@ fn spawn_direction_tray(parent: &mut ChildSpawnerCommands) {
             ..default()
         })
         .with_children(|head| {
-            head.spawn(EngravedLabel::new("Direction").with_ink(LabelInk::Header));
+            head.spawn(section_label("Direction"));
             spawn_key(
                 head,
                 HudKey::flat(),
@@ -1371,7 +1270,7 @@ fn spawn_mix_tray(parent: &mut ChildSpawnerCommands) {
             ..default()
         })
         .with_children(|head| {
-            head.spawn(EngravedLabel::new("Mix").with_ink(LabelInk::Header));
+            head.spawn(section_label("Mix"));
             spawn_key(
                 head,
                 HudKey::raised(),
@@ -1600,7 +1499,7 @@ fn spawn_mixed_space_tray(parent: &mut ChildSpawnerCommands) {
                             },
                         ));
                         head.spawn(
-                            EngravedLabel::new("Image space needed").with_ink(LabelInk::Header),
+                            section_label("Image space needed"),
                         );
                     });
                     tray.spawn((
@@ -1645,7 +1544,7 @@ fn spawn_no_seed_view(parent: &mut ChildSpawnerCommands) {
                     ..default()
                 })
                 .with_children(|col| {
-                    col.spawn(EngravedLabel::new("No seed image").with_ink(LabelInk::Header));
+                    col.spawn(section_label("No seed image"));
                     col.spawn((
                         Text::new("Pick an image to search around"),
                         MenuText::new(TextRole::Title, MenuInk::PRIMARY),
@@ -2101,14 +2000,14 @@ pub(crate) fn handle_input(
         let mut target_changed = false;
         let discover_pointer = world_pointer.discover_pointer.as_deref();
         let active_slider = world_pointer.active_slider.as_deref();
-        let mouse_buttons = world_pointer.mouse_buttons.as_deref();
+        let is_held = pointer.primary_pressed();
         for (entity, interaction, menu_slider, rel, slider) in &sliders.0 {
             if let Some(pos_x) = slider_drag_fraction(
                 entity,
                 interaction,
                 menu_slider,
                 rel,
-                mouse_buttons,
+                is_held,
                 active_slider,
                 discover_pointer,
             ) {
@@ -2126,7 +2025,7 @@ pub(crate) fn handle_input(
                     interaction,
                     menu_slider,
                     rel,
-                    mouse_buttons,
+                    is_held,
                     active_slider,
                     discover_pointer,
                 ) {
@@ -2145,7 +2044,7 @@ pub(crate) fn handle_input(
                 interaction,
                 menu_slider,
                 rel,
-                mouse_buttons,
+                is_held,
                 active_slider,
                 discover_pointer,
             ) {
@@ -2967,9 +2866,9 @@ pub(crate) fn sync_bottom_and_phase(
     let phase = &panel.target.phase;
     let vp_w = overlay_layout.viewport_size.x.max(298.0);
     let hint_text = if crate::discover_in_world_active(in_world.as_deref(), &pause) {
-        "Drag the handle or the sphere: aim \u{00b7} Drag outside / middle-drag: orbit \u{00b7} Scroll: zoom"
+        "Drag handle or sphere: aim \u{00b7} Drag outside / middle-drag: orbit \u{00b7} Scroll: zoom"
     } else {
-        "Drag the handle or the sphere: aim \u{00b7} Drag outside / right-drag: orbit \u{00b7} Scroll: zoom"
+        "Drag handle or sphere: aim \u{00b7} Drag outside / right-drag: orbit \u{00b7} Scroll: zoom"
     };
 
     for (mut node, mut text) in &mut bottom_and_phase_q.p0() {
@@ -3070,8 +2969,7 @@ pub(crate) fn sync_samplers(
             Without<TargetSamplerSegmented>,
         >,
         Query<(&mut Text, &TargetSamplerSegmentLabel)>,
-        Query<&mut Node, With<TargetSamplerSingleRow>>,
-        Query<&mut Text, With<TargetSamplerSingleLabel>>,
+        Query<(&mut Node, &mut Text), With<TargetSamplerSingle>>,
         Query<&mut Node, With<TargetSamplerUnavailableWell>>,
         Query<(&mut Node, &mut HudKey), With<TargetSamplerComboButton>>,
         Query<&mut Text, With<TargetSamplerComboLabel>>,
@@ -3145,25 +3043,21 @@ pub(crate) fn sync_samplers(
             }
         }
     }
-    for mut node in &mut sampler_q.p3() {
+    for (mut node, mut text) in &mut sampler_q.p3() {
         set!(node.display = display_if(use_single));
-    }
-    if let Some(only) = samplers.first() {
-        for mut text in &mut sampler_q.p4() {
-            if text.0 != only.label {
-                text.0 = only.label.clone();
-            }
+        if let Some(only) = samplers.first() {
+            crate::set_text_if_neq(&mut text, only.label.as_str());
         }
     }
-    for mut node in &mut sampler_q.p5() {
+    for mut node in &mut sampler_q.p4() {
         set!(node.display = display_if(use_unavail));
     }
-    for (mut node, mut key) in &mut sampler_q.p6() {
+    for (mut node, mut key) in &mut sampler_q.p5() {
         set!(node.display = display_if(use_combo));
         set!(key.disabled = !interactive);
     }
     let combo_label = panel.target.sampler_label(&active_sampler);
-    for mut text in &mut sampler_q.p7() {
+    for mut text in &mut sampler_q.p6() {
         if text.0 != combo_label {
             text.0 = combo_label.clone();
         }
@@ -3183,9 +3077,7 @@ pub(crate) fn sync_poles(
             Option<&mut BorderColor>,
             Option<&mut TextColor>,
         )>,
-        Query<(&TargetPoleWell, &mut FocusRing)>,
         Query<(&TargetPoleText, &mut Text, &mut MenuText)>,
-        Query<(&TargetPolePlaceholder, &mut Node)>,
         Query<(&TargetPoleDraftLamp, &mut Node)>,
         Query<(&TargetPoleClearButton, &mut Node)>,
         Query<(&TargetPoleSwapButton, &mut HudKey)>,
@@ -3208,10 +3100,7 @@ pub(crate) fn sync_poles(
             set!(tc.0 = axis_col);
         }
     }
-    for (well, mut ring) in &mut pole_q.p1() {
-        set!(ring.active = text_entry.editing() == Some(TextEntryTarget::TargetPole(well.0)));
-    }
-    for (pole, mut text, mut style) in &mut pole_q.p2() {
+    for (pole, mut text, mut style) in &mut pole_q.p1() {
         let idx = pole.0 as usize;
         let editing = text_entry.editing() == Some(TextEntryTarget::TargetPole(pole.0));
         let shown = if editing {
@@ -3236,19 +3125,14 @@ pub(crate) fn sync_poles(
             })
         );
     }
-    for (ph, mut node) in &mut pole_q.p3() {
-        let cur = current_pole_text(&panel.target, &text_entry, ph.0);
-        let editing = text_entry.editing() == Some(TextEntryTarget::TargetPole(ph.0));
-        set!(node.display = display_if(cur.is_empty() && !editing));
-    }
-    for (lamp, mut node) in &mut pole_q.p4() {
+    for (lamp, mut node) in &mut pole_q.p2() {
         set!(node.display = display_if(panel.target.pole_drafts[lamp.0 as usize].is_pending()));
     }
-    for (clr, mut node) in &mut pole_q.p5() {
+    for (clr, mut node) in &mut pole_q.p3() {
         let cur = current_pole_text(&panel.target, &text_entry, clr.0);
         set!(node.display = display_if(!cur.is_empty() && interactive));
     }
-    for (_swap, mut key) in &mut pole_q.p6() {
+    for (_swap, mut key) in &mut pole_q.p4() {
         set!(key.disabled = !interactive);
     }
 }
@@ -3431,7 +3315,7 @@ pub(crate) fn sync_mix_a(
     if panel.target.scroll_mix_into_view {
         panel.target.scroll_mix_into_view = false;
         for (body, mut scroll, computed) in &mut scroll_bodies {
-            if body.0 == PauseScreen::Discover && computed.size().y > 0.0 {
+            if *body == MenuScrollBody::Discover && computed.size().y > 0.0 {
                 scroll.y += 140.0;
             }
         }

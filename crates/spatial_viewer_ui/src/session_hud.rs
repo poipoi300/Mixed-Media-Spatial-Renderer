@@ -16,13 +16,12 @@ use spatial_api::{
     ResourceSummary, TaskControlAction, TaskEntry, TaskProgressDetail, TaskState, TaskSummary,
 };
 
-use crate::control_panel::PanelFill;
 use crate::hud_chrome::HudInk;
 use crate::hud_frame::{hud_safe_frame, HUD_DOCK_HEIGHT, HUD_GAP, HUD_INSET, WHEEL_LINE_PIXELS};
 use crate::hud_style::{
-    floating_drop_shadow, Chassis, EngravedLabel, HudKey, HudKeyLabel, HudKeyPip, LabelInk,
-    TextRole,
+    floating_drop_shadow, Chassis, HudKey, HudKeyLabel, HudKeyPip, LabelInk, TextRole,
 };
+use crate::kit::{section_label, spawn_progress_bar, FitText, KeySize, PROGRESS_HEIGHT};
 use crate::{display_if, set_field, HudVisibility, PauseMenuState, ViewerUiPanel};
 
 /// Task rows the popover holds inside its scrollable list; matches the host's
@@ -32,21 +31,18 @@ pub const MAX_POPOVER_ROWS: usize = 16;
 pub const MAX_DETAIL_ROWS: usize = 6;
 /// Height of the bar along the pill's bottom edge.
 const BAR_HEIGHT: f32 = 3.0;
-/// Height of a task row's bar.
-const ROW_BAR_HEIGHT: f32 = 2.0;
 /// Width of the popover, when the frame has room for it.
 const POPOVER_WIDTH: f32 = 400.0;
 /// Minimum width of the bottom status pill so brief task changes don't jitter it.
 const PILL_MIN_WIDTH: f32 = 220.0;
+const PILL_PADDING: f32 = 12.0;
 /// Width of the sliding segment of a bar with no known total.
 const PULSE_WIDTH_PERCENT: f32 = 30.0;
 /// Seconds the sliding segment takes to cross and come back.
 const PULSE_PERIOD_SECS: f32 = 1.6;
 /// Above the HUD's pills, below the comboboxes.
 const POPOVER_Z_INDEX: i32 = 10;
-/// Height of a task row's keys.
-const TASK_KEY_HEIGHT: f32 = 20.0;
-/// Longest task label shown whole.
+/// Longest task label shown whole beside the counts.
 const TASK_LABEL_CHARS: usize = 40;
 /// Longest reason shown whole.
 const TASK_REASON_CHARS: usize = 60;
@@ -387,6 +383,34 @@ pub fn detail_is_complete(detail: &TaskProgressDetail) -> bool {
             && detail.done_bytes >= detail.total_bytes)
 }
 
+/// A finished detail line steps back behind those still running.
+fn detail_ink(detail: &TaskProgressDetail) -> HudInk {
+    let ink = if detail_is_complete(detail) {
+        LabelInk::Secondary
+    } else {
+        LabelInk::Primary
+    };
+    HudInk::new(TextRole::Label, ink)
+}
+
+/// Why a task failed is an error; why it waits is not.
+fn reason_ink(task: &TaskEntry) -> HudInk {
+    if task.state == TaskState::Failed {
+        HudInk::error(TextRole::Body)
+    } else {
+        HudInk::new(TextRole::Body, LabelInk::Secondary)
+    }
+}
+
+/// "Failed" in place of a count is as red as the reason.
+fn count_ink(task: &TaskEntry) -> HudInk {
+    if task.state == TaskState::Failed && task.total == 0 {
+        HudInk::error(TextRole::Mono)
+    } else {
+        HudInk::new(TextRole::Mono, LabelInk::Secondary)
+    }
+}
+
 /// Formats a per-category detail line's right-hand stats (`size · speed · count`).
 pub fn format_detail_stats(detail: &TaskProgressDetail) -> String {
     let mut parts = Vec::with_capacity(3);
@@ -415,7 +439,11 @@ pub fn task_count_text(entry: &TaskEntry) -> String {
         }
     }
     if entry.total > 0 {
-        format!("{} / {}", entry.done.min(entry.total), entry.total)
+        format!(
+            "{} / {}",
+            format_count(entry.done.min(entry.total)),
+            format_count(entry.total)
+        )
     } else {
         state_label(entry.state).to_owned()
     }
@@ -625,7 +653,7 @@ fn spawn_pill(anchor: &mut ChildSpawnerCommands) {
                 max_width: Val::Percent(100.0),
                 max_height: Val::Percent(100.0),
                 justify_content: JustifyContent::Center,
-                padding: UiRect::axes(Val::Px(12.0), Val::Px(5.0)),
+                padding: UiRect::axes(Val::Px(PILL_PADDING), Val::Px(5.0)),
                 overflow: Overflow::clip(),
                 ..default()
             },
@@ -638,10 +666,12 @@ fn spawn_pill(anchor: &mut ChildSpawnerCommands) {
         .with_children(|pill| {
             pill.spawn((
                 SessionPillText,
+                FitText::to_ancestor(TextRole::Body, 3, 2.0 * PILL_PADDING),
                 TextLayout::new_with_no_wrap(),
                 hud_text(TextRole::Body, LabelInk::Secondary),
             ));
-            pill.spawn((
+            spawn_progress_bar(
+                pill,
                 Node {
                     display: Display::None,
                     position_type: PositionType::Absolute,
@@ -649,28 +679,12 @@ fn spawn_pill(anchor: &mut ChildSpawnerCommands) {
                     right: Val::Px(10.0),
                     bottom: Val::Px(1.0),
                     height: Val::Px(BAR_HEIGHT),
-                    overflow: Overflow::clip(),
                     border_radius: BorderRadius::all(Val::Px(BAR_HEIGHT * 0.5)),
                     ..default()
                 },
-                BackgroundColor(Color::NONE),
-                PanelFill::Track,
                 SessionPart::Bar,
-            ))
-            .with_child((
-                Node {
-                    position_type: PositionType::Absolute,
-                    top: Val::Px(0.0),
-                    bottom: Val::Px(0.0),
-                    left: Val::Percent(0.0),
-                    width: Val::Percent(0.0),
-                    border_radius: BorderRadius::all(Val::Px(BAR_HEIGHT * 0.5)),
-                    ..default()
-                },
-                BackgroundColor(Color::NONE),
-                PanelFill::Progress,
                 SessionPart::BarFill,
-            ));
+            );
         });
 }
 
@@ -698,7 +712,7 @@ fn spawn_popover(anchor: &mut ChildSpawnerCommands) {
         ))
         .with_children(|popover| {
             popover.spawn((
-                EngravedLabel::new("Tasks").with_ink(LabelInk::Header),
+                section_label("Tasks"),
                 Node {
                     flex_shrink: 0.0,
                     ..default()
@@ -727,29 +741,17 @@ fn spawn_popover(anchor: &mut ChildSpawnerCommands) {
                         },
                         SessionText::ResourceHeader,
                     ));
-                    strip
-                        .spawn((
-                            Node {
-                                display: Display::None,
-                                width: Val::Percent(100.0),
-                                height: Val::Px(ROW_BAR_HEIGHT),
-                                overflow: Overflow::clip(),
-                                ..default()
-                            },
-                            BackgroundColor(Color::NONE),
-                            PanelFill::Track,
-                            SessionPart::ResourceBar,
-                        ))
-                        .with_child((
-                            Node {
-                                width: Val::Percent(0.0),
-                                height: Val::Percent(100.0),
-                                ..default()
-                            },
-                            BackgroundColor(Color::NONE),
-                            PanelFill::Progress,
-                            SessionPart::ResourceBarFill,
-                        ));
+                    spawn_progress_bar(
+                        strip,
+                        Node {
+                            display: Display::None,
+                            width: Val::Percent(100.0),
+                            height: Val::Px(PROGRESS_HEIGHT),
+                            ..default()
+                        },
+                        SessionPart::ResourceBar,
+                        SessionPart::ResourceBarFill,
+                    );
                 });
             popover
                 .spawn((
@@ -771,7 +773,7 @@ fn spawn_popover(anchor: &mut ChildSpawnerCommands) {
                         spawn_task_row(list, row);
                     }
                     list.spawn((
-                        hud_text(TextRole::Label, LabelInk::Muted),
+                        hud_text(TextRole::Label, LabelInk::Secondary),
                         Node {
                             display: Display::None,
                             flex_shrink: 0.0,
@@ -792,7 +794,11 @@ fn spawn_popover(anchor: &mut ChildSpawnerCommands) {
                 })
                 .with_children(|footer| {
                     footer
-                        .spawn((task_key_node(), HudKey::flat(), SessionHudButton::LendGpu))
+                        .spawn((
+                            KeySize::Row.node(),
+                            HudKey::flat(),
+                            SessionHudButton::LendGpu,
+                        ))
                         .with_children(|key| {
                             key.spawn((
                                 Node {
@@ -806,22 +812,14 @@ fn spawn_popover(anchor: &mut ChildSpawnerCommands) {
                             key.spawn((Text::new("Lend GPU to plugins"), HudKeyLabel));
                         });
                     footer
-                        .spawn((task_key_node(), HudKey::raised(), SessionHudButton::Close))
+                        .spawn((
+                            KeySize::Row.node(),
+                            HudKey::raised(),
+                            SessionHudButton::Close,
+                        ))
                         .with_child((Text::new("\u{00d7}"), HudKeyLabel));
                 });
         });
-}
-
-fn task_key_node() -> Node {
-    Node {
-        height: Val::Px(TASK_KEY_HEIGHT),
-        padding: UiRect::horizontal(Val::Px(8.0)),
-        column_gap: Val::Px(6.0),
-        justify_content: JustifyContent::Center,
-        align_items: AlignItems::Center,
-        flex_shrink: 0.0,
-        ..default()
-    }
 }
 
 /// One pooled task row: label, lane and count; the reason it waits; its bar
@@ -860,6 +858,7 @@ fn spawn_task_row(popover: &mut ChildSpawnerCommands, row: usize) {
                         overflow: Overflow::clip(),
                         ..default()
                     },
+                    FitText::to_node(TextRole::Body),
                     SessionText::Label(row),
                 ));
                 line.spawn((
@@ -873,7 +872,7 @@ fn spawn_task_row(popover: &mut ChildSpawnerCommands, row: usize) {
                     SessionPart::Badge(row),
                 ))
                 .with_child((
-                    hud_text(TextRole::Mono, LabelInk::Muted),
+                    hud_text(TextRole::Mono, LabelInk::Secondary),
                     SessionText::Badge(row),
                 ));
                 line.spawn((
@@ -902,7 +901,7 @@ fn spawn_task_row(popover: &mut ChildSpawnerCommands, row: usize) {
                 ));
             });
             task.spawn((
-                hud_text(TextRole::Body, LabelInk::Muted),
+                hud_text(TextRole::Body, LabelInk::Secondary),
                 Node {
                     display: Display::None,
                     width: Val::Percent(100.0),
@@ -920,32 +919,21 @@ fn spawn_task_row(popover: &mut ChildSpawnerCommands, row: usize) {
                 ..default()
             })
             .with_children(|line| {
-                line.spawn((
+                spawn_progress_bar(
+                    line,
                     Node {
                         flex_grow: 1.0,
-                        height: Val::Px(ROW_BAR_HEIGHT),
-                        overflow: Overflow::clip(),
+                        height: Val::Px(PROGRESS_HEIGHT),
                         ..default()
                     },
-                    BackgroundColor(Color::NONE),
-                    PanelFill::Track,
                     SessionPart::RowBar(row),
-                ))
-                .with_child((
-                    Node {
-                        width: Val::Percent(0.0),
-                        height: Val::Percent(100.0),
-                        ..default()
-                    },
-                    BackgroundColor(Color::NONE),
-                    PanelFill::Progress,
                     SessionPart::RowBarFill(row),
-                ));
+                );
                 for key in TASK_KEYS {
                     line.spawn((
                         Node {
                             display: Display::None,
-                            ..task_key_node()
+                            ..KeySize::Row.node()
                         },
                         HudKey::raised(),
                         SessionHudButton::Task { row, key },
@@ -1236,7 +1224,7 @@ pub fn update_session_hud(
         }
     }
     for (kind, mut text, ink) in &mut texts {
-        let mut detail_ink = None;
+        let mut next_ink = None;
         let value = match *kind {
             SessionText::ResourceHeader => state
                 .tasks
@@ -1246,11 +1234,16 @@ pub fn update_session_hud(
                 .unwrap_or_default(),
             SessionText::Label(row) => tasks
                 .get(row)
-                .map(|task| crate::truncate_ui_label(&task.label, TASK_LABEL_CHARS))
+                .map(|task| task.label.clone())
                 .unwrap_or_default(),
-            SessionText::Count(row) => tasks.get(row).map(task_count_text).unwrap_or_default(),
+            SessionText::Count(row) => tasks
+                .get(row)
+                .inspect(|task| next_ink = Some(count_ink(task)))
+                .map(task_count_text)
+                .unwrap_or_default(),
             SessionText::Reason(row) => tasks
                 .get(row)
+                .inspect(|task| next_ink = Some(reason_ink(task)))
                 .and_then(|task| task_reason_text(task, state.tasks.as_ref()))
                 .map(|reason| crate::truncate_ui_label(&reason, TASK_REASON_CHARS))
                 .unwrap_or_default(),
@@ -1270,11 +1263,7 @@ pub fn update_session_hud(
                 .get(row)
                 .and_then(|task| task.details.get(idx))
                 .map(|detail| {
-                    detail_ink = Some(if detail_is_complete(detail) {
-                        LabelInk::Muted
-                    } else {
-                        LabelInk::Secondary
-                    });
+                    next_ink = Some(detail_ink(detail));
                     detail.label.clone()
                 })
                 .unwrap_or_default(),
@@ -1282,11 +1271,7 @@ pub fn update_session_hud(
                 .get(row)
                 .and_then(|task| task.details.get(idx))
                 .map(|detail| {
-                    detail_ink = Some(if detail_is_complete(detail) {
-                        LabelInk::Muted
-                    } else {
-                        LabelInk::Secondary
-                    });
+                    next_ink = Some(detail_ink(detail));
                     format_detail_stats(detail)
                 })
                 .unwrap_or_default(),
@@ -1300,8 +1285,8 @@ pub fn update_session_hud(
         if text.0 != value {
             text.0 = value;
         }
-        if let (Some(target_ink), Some(mut hud_ink)) = (detail_ink, ink) {
-            hud_ink.set_if_neq(HudInk::new(TextRole::Label, target_ink));
+        if let (Some(next_ink), Some(mut ink)) = (next_ink, ink) {
+            ink.set_if_neq(next_ink);
         }
     }
     for (button, mut key, rendered) in &mut keys {
@@ -1954,6 +1939,54 @@ mod tests {
     }
 
     #[test]
+    fn failed_in_place_of_a_count_is_in_the_error_color() {
+        let mut app = hud_app();
+        let failed = entry("scan", TaskState::Failed, 0, 0, "gpu");
+        open_with_tasks(&mut app, vec![failed]);
+        let count = |app: &mut App| {
+            let world = app.world_mut();
+            let mut texts = world.query::<(&SessionText, &Text, &HudInk)>();
+            texts
+                .iter(world)
+                .find(|(text, ..)| **text == SessionText::Count(0))
+                .map(|(_, text, ink)| (text.0.clone(), *ink))
+        };
+        let red = HudInk::error(TextRole::Mono);
+        assert_eq!(count(&mut app), Some(("Failed".to_owned(), red)));
+        // The row's next task.
+        let runs = entry("scan-2", TaskState::Running, 1, 4, "gpu");
+        app.world_mut().resource_mut::<SessionHudState>().tasks = Some(summary(2, vec![runs]));
+        app.update();
+        let plain = HudInk::new(TextRole::Mono, LabelInk::Secondary);
+        assert_eq!(count(&mut app), Some(("1 / 4".to_owned(), plain)));
+    }
+
+    #[test]
+    fn only_a_failed_tasks_reason_is_in_the_error_color() {
+        let mut app = hud_app();
+        let because = |id: &str, state| TaskEntry {
+            reason: Some("The host is gone".to_owned()),
+            ..entry(id, state, 1, 4, "gpu")
+        };
+        let tasks = vec![
+            because("failed", TaskState::Failed),
+            because("waits", TaskState::Waiting),
+        ];
+        open_with_tasks(&mut app, tasks);
+        let world = app.world_mut();
+        let mut texts = world.query::<(&SessionText, &HudInk)>();
+        for (row, ink) in [
+            (0, HudInk::error(TextRole::Body)),
+            (1, HudInk::new(TextRole::Body, LabelInk::Secondary)),
+        ] {
+            let shown = texts
+                .iter(world)
+                .find(|(text, _)| **text == SessionText::Reason(row));
+            assert_eq!(shown.map(|(_, ink)| *ink), Some(ink), "row {row}");
+        }
+    }
+
+    #[test]
     fn a_menu_closes_the_task_list_and_keeps_it_shut() {
         let mut app = hud_app();
         app.init_resource::<PauseMenuState>();
@@ -2257,7 +2290,7 @@ mod tests {
             eta_seconds: Some(120),
             ..entry("embed", TaskState::Paused, 9064, 9121, "gpu")
         };
-        assert_eq!(task_count_text(&paused), "9064 / 9121");
+        assert_eq!(task_count_text(&paused), "9,064 / 9,121");
 
         let mut app = hud_app();
         open_with_tasks(&mut app, vec![running]);
@@ -2288,19 +2321,19 @@ mod tests {
         };
         assert_eq!(
             ink_of(&mut app, SessionText::DetailLabel(0, 0)),
-            HudInk::new(TextRole::Label, LabelInk::Muted)
+            HudInk::new(TextRole::Label, LabelInk::Secondary)
         );
         assert_eq!(
             ink_of(&mut app, SessionText::DetailStats(0, 0)),
-            HudInk::new(TextRole::Label, LabelInk::Muted)
+            HudInk::new(TextRole::Label, LabelInk::Secondary)
         );
         assert_eq!(
             ink_of(&mut app, SessionText::DetailLabel(0, 1)),
-            HudInk::new(TextRole::Label, LabelInk::Secondary)
+            HudInk::new(TextRole::Label, LabelInk::Primary)
         );
         assert_eq!(
             ink_of(&mut app, SessionText::DetailStats(0, 1)),
-            HudInk::new(TextRole::Label, LabelInk::Secondary)
+            HudInk::new(TextRole::Label, LabelInk::Primary)
         );
     }
 

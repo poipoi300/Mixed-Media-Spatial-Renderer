@@ -5,9 +5,17 @@
 //! then writes `<id>.png`, a composite `sheet.png`, an interactive `index.html`,
 //! and `stamp.json` (keyed by [`spatial_viewer_ui::gallery_stamp::compute_ui_stamp`]).
 //!
+//! Each page is captured twice: with a small sample, and `loaded-`, over a
+//! viewer in full use. Every one is checked for text that is cut off or drawn
+//! over other text, controls outside their panel and targets too small to hit;
+//! `audit.txt` lists what was found, and anything not in [`KNOWN_FAULTS`]
+//! fails the run.
+//!
 //! Every [`PauseScreen`] and [`DiscoveryWorkspace`] variant is exhaustively
 //! matched here so adding a new UI screen without registering a gallery fixture
 //! fails to compile.
+
+mod loaded;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -38,8 +46,9 @@ use spatial_viewer_ui::discovery_panel::{
 use spatial_viewer_ui::gallery_stamp::{GalleryPageEntry, GalleryStamp};
 use spatial_viewer_ui::scenery::{Preset, ScenerySettings};
 use spatial_viewer_ui::{
-    BillboardControls, ComponentAction, ComponentRow, ComponentsPage, ControlPanelState, MenuInk,
-    PauseMenuState, PauseScreen, PluginsPanel, ScoreHudState, ViewerNotices,
+    BillboardControls, ComponentAction, ComponentRow, ComponentsPage, ControlPanelState,
+    LayoutAudit, LayoutFault, LayoutFaultKind, MenuInk, PauseMenuState, PauseScreen, PluginsPanel,
+    ScoreHudState, ViewerNotices,
 };
 
 use crate::image_loading::{BillboardSurfaceAssets, MediaBillboard};
@@ -67,29 +76,72 @@ pub enum GalleryPage {
     Pause(PauseScreen),
     DiscoverWorkspace(DiscoveryWorkspace),
     DiscoverPreview,
+    /// The catalog's controls and the search open.
+    CatalogPanel,
+    /// The settings page with a control reached by Tab.
+    KeyboardFocus,
+    /// The plugins page asking to approve an install.
+    PluginPlan,
+}
+
+/// A page and what fills it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Shot {
+    page: GalleryPage,
+    is_loaded: bool,
+}
+
+impl Shot {
+    /// Every page with the sample, then every page loaded: nothing unloads.
+    fn all() -> Vec<Self> {
+        let shots = |is_loaded| {
+            GalleryPage::all()
+                .into_iter()
+                .map(move |page| Self { page, is_loaded })
+        };
+        shots(false)
+            .chain(shots(true))
+            .chain([Self {
+                page: GalleryPage::PluginPlan,
+                is_loaded: true,
+            }])
+            .collect()
+    }
+
+    fn id(self) -> String {
+        let prefix = if self.is_loaded { "loaded-" } else { "" };
+        format!("{prefix}{}", self.page.id())
+    }
+
+    fn title(self) -> String {
+        let suffix = if self.is_loaded { " · loaded" } else { "" };
+        format!("{}{suffix}", self.page.title())
+    }
 }
 
 impl GalleryPage {
     /// Exhaustive page list generated directly from [`PauseScreen::ALL`] and
-    /// [`DiscoveryWorkspace::ALL`], with `PauseScreen::Discover` expanded into
-    /// each workspace tab plus the preview lightbox.
+    /// [`DiscoveryWorkspace::ALL`], plus the preview lightbox.
     ///
     /// Adding a variant to `PauseScreen` or `DiscoveryWorkspace` automatically
     /// fails to compile in the exhaustive matches below and includes the new
     /// screen in the gallery once registered.
     pub fn all() -> Vec<Self> {
-        let mut pages = vec![Self::HudLive, Self::Billboards, Self::BillboardMatches];
-        for &screen in PauseScreen::ALL {
-            match screen {
-                PauseScreen::Discover => {
-                    for &ws in DiscoveryWorkspace::ALL {
-                        pages.push(Self::DiscoverWorkspace(ws));
-                    }
-                    pages.push(Self::DiscoverPreview);
-                }
-                other => pages.push(Self::Pause(other)),
-            }
-        }
+        let mut pages = vec![
+            Self::HudLive,
+            Self::CatalogPanel,
+            Self::Billboards,
+            Self::BillboardMatches,
+            Self::KeyboardFocus,
+        ];
+        pages.extend(PauseScreen::ALL.iter().copied().map(Self::Pause));
+        pages.extend(
+            DiscoveryWorkspace::ALL
+                .iter()
+                .copied()
+                .map(Self::DiscoverWorkspace),
+        );
+        pages.push(Self::DiscoverPreview);
         pages
     }
 
@@ -101,6 +153,9 @@ impl GalleryPage {
             Self::Pause(screen) => pause_screen_id(screen),
             Self::DiscoverWorkspace(ws) => discover_workspace_id(ws),
             Self::DiscoverPreview => "discover-preview",
+            Self::CatalogPanel => "catalog-panel",
+            Self::KeyboardFocus => "keyboard-focus",
+            Self::PluginPlan => "plugin-plan",
         }
     }
 
@@ -109,13 +164,11 @@ impl GalleryPage {
             Self::HudLive => "Live HUD & Controls",
             Self::Billboards => "Billboards",
             Self::BillboardMatches => "Billboards · Match highlighting",
-            Self::Pause(PauseScreen::Main) => "Pause · Main",
-            Self::Pause(PauseScreen::Settings) => "Pause · Settings",
-            Self::Pause(PauseScreen::CatalogOptions) => "Pause · Catalog Sources",
-            Self::Pause(PauseScreen::Discover) => "Discover",
+            Self::Pause(PauseScreen::Settings) => "Pause · General",
+            Self::Pause(PauseScreen::CatalogOptions) => "Pause · Sources",
             Self::Pause(PauseScreen::Controls) => "Pause · Controls",
             Self::Pause(PauseScreen::Animations) => "Pause · Animations",
-            Self::Pause(PauseScreen::Windows) => "Pause · Live Windows",
+            Self::Pause(PauseScreen::Windows) => "Pause · Windows",
             Self::Pause(PauseScreen::Plugins) => "Pause · Plugins",
             Self::Pause(PauseScreen::Experimental) => "Pause · Experimental",
             Self::Pause(PauseScreen::Scenery) => "Pause · Scenery",
@@ -124,13 +177,16 @@ impl GalleryPage {
             Self::DiscoverWorkspace(DiscoveryWorkspace::Pools) => "Discover · Pools & Search",
             Self::DiscoverWorkspace(DiscoveryWorkspace::Review) => "Discover · Review Grid",
             Self::DiscoverPreview => "Discover · Preview Lightbox",
+            Self::CatalogPanel => "Catalog Panel & Search",
+            Self::KeyboardFocus => "Pause · General from the keyboard",
+            Self::PluginPlan => "Pause · Plugin Install",
         }
     }
 
     pub const fn group(self) -> &'static str {
         match self {
-            Self::HudLive | Self::Billboards | Self::BillboardMatches => "HUD",
-            Self::Pause(_) => "Pause",
+            Self::HudLive | Self::CatalogPanel | Self::Billboards | Self::BillboardMatches => "HUD",
+            Self::Pause(_) | Self::KeyboardFocus | Self::PluginPlan => "Pause",
             Self::DiscoverWorkspace(_) | Self::DiscoverPreview => "Discover",
         }
     }
@@ -147,10 +203,8 @@ impl GalleryPage {
 /// Adding a new variant forces registering it in [`GalleryPage::all`].
 const fn pause_screen_id(screen: PauseScreen) -> &'static str {
     match screen {
-        PauseScreen::Main => "pause-main",
-        PauseScreen::Settings => "settings",
-        PauseScreen::CatalogOptions => "catalog-options",
-        PauseScreen::Discover => "discover",
+        PauseScreen::Settings => "general",
+        PauseScreen::CatalogOptions => "sources",
         PauseScreen::Controls => "controls",
         PauseScreen::Animations => "animations",
         PauseScreen::Windows => "windows",
@@ -184,7 +238,10 @@ enum Phase {
 #[derive(Resource)]
 pub struct UiGalleryRun {
     out_dir: PathBuf,
-    pages: Vec<GalleryPage>,
+    pages: Vec<Shot>,
+    /// What the audit found on each page so far.
+    faults: Vec<(String, LayoutFault)>,
+    is_loaded: bool,
     frame: u32,
     page_index: usize,
     phase: Phase,
@@ -200,7 +257,9 @@ impl UiGalleryRun {
     pub fn new(out_dir: PathBuf) -> Self {
         Self {
             out_dir,
-            pages: GalleryPage::all(),
+            pages: Shot::all(),
+            faults: Vec::new(),
+            is_loaded: false,
             frame: 0,
             page_index: 0,
             phase: Phase::Warmup,
@@ -242,6 +301,8 @@ pub fn drive(
     mut notices: ResMut<ViewerNotices>,
     mut images: ResMut<Assets<Image>>,
     mut scenery: Option<ResMut<ScenerySettings>>,
+    mut loaded: loaded::Loaded,
+    audit: LayoutAudit,
     mut exit: MessageWriter<AppExit>,
 ) {
     run.frame += 1;
@@ -290,7 +351,12 @@ pub fn drive(
                 finish_gallery(&mut run, &mut exit);
                 return;
             }
-            let page = run.pages[run.page_index];
+            let Shot { page, is_loaded } = run.pages[run.page_index];
+            if is_loaded && !run.is_loaded {
+                loaded.fill(&mut controls, &mut plugins_panel, &mut notices);
+                run.is_loaded = true;
+            }
+            loaded.open(page, &mut controls, &mut plugins_panel);
             billboards.billboards_pill_expanded = matches!(
                 page,
                 GalleryPage::Billboards | GalleryPage::BillboardMatches
@@ -309,10 +375,19 @@ pub fn drive(
             run.phase = Phase::Settling;
         }
         Phase::Settling => {
-            let page = run.pages[run.page_index];
+            let shot = run.pages[run.page_index];
             run.settle_frames += 1;
-            if run.settle_frames >= page.settle_frames() {
-                let path = run.out_dir.join(format!("{}.png", page.id()));
+            // Once the page is laid out: enough to reach its second section.
+            if shot.page == GalleryPage::KeyboardFocus && run.settle_frames == 3 {
+                for _ in 0..4 {
+                    loaded.press_tab();
+                }
+            }
+            if run.settle_frames >= shot.page.settle_frames() {
+                let faults = audit.faults();
+                run.faults
+                    .extend(faults.into_iter().map(|fault| (shot.id(), fault)));
+                let path = run.out_dir.join(format!("{}.png", shot.id()));
                 let index = run.page_index;
                 let done = Arc::clone(&run.capture_done);
                 let tiles = Arc::clone(&run.captured_tiles);
@@ -384,13 +459,20 @@ pub fn drive(
 
 fn apply_page(page: GalleryPage, pause: &mut PauseMenuState, panel: &mut Panel) {
     match page {
-        GalleryPage::HudLive | GalleryPage::Billboards | GalleryPage::BillboardMatches => {
+        GalleryPage::HudLive
+        | GalleryPage::CatalogPanel
+        | GalleryPage::Billboards
+        | GalleryPage::BillboardMatches => {
             pause.resume();
         }
         GalleryPage::Pause(screen) => {
-            pause.close_discovery();
-            pause.paused = true;
-            pause.screen = screen;
+            pause.open_page(screen);
+        }
+        GalleryPage::KeyboardFocus => {
+            pause.open_page(PauseScreen::Settings);
+        }
+        GalleryPage::PluginPlan => {
+            pause.open_page(PauseScreen::Plugins);
         }
         GalleryPage::DiscoverWorkspace(ws) => {
             pause.open_discovery();
@@ -432,15 +514,21 @@ fn finish_gallery(run: &mut UiGalleryRun, exit: &mut MessageWriter<AppExit>) {
         .pages
         .iter()
         .map(|page| GalleryPageEntry {
-            id: page.id().to_owned(),
-            title: page.title().to_owned(),
-            group: page.group().to_owned(),
+            id: page.id(),
+            title: page.title(),
+            group: page.page.group().to_owned(),
             file: format!("{}.png", page.id()),
         })
         .collect();
 
     if let Err(err) = write_index_html(&run.out_dir.join("index.html"), &entries) {
         eprintln!("ui-gallery: failed writing index.html: {err}");
+        exit.write(AppExit::from_code(1));
+        return;
+    }
+
+    if let Err(err) = write_audit(&run.out_dir.join("audit.txt"), &run.faults) {
+        eprintln!("ui-gallery: {err}");
         exit.write(AppExit::from_code(1));
         return;
     }
@@ -461,6 +549,65 @@ fn finish_gallery(run: &mut UiGalleryRun, exit: &mut MessageWriter<AppExit>) {
         run.out_dir.display()
     );
     exit.write(AppExit::Success);
+}
+
+/// Page, kind, and control or text of the faults that are known and not fixed
+/// yet.
+const KNOWN_FAULTS: &[(&str, LayoutFaultKind, &str)] = &[
+    // The drawer shrinks to fit under a long notice in a small window, and its
+    // switches shrink with it.
+    (
+        "loaded-billboards",
+        LayoutFaultKind::SmallTarget,
+        "Grow on hover",
+    ),
+    (
+        "loaded-billboards",
+        LayoutFaultKind::SmallTarget,
+        "Show coordinates",
+    ),
+    (
+        "loaded-billboards",
+        LayoutFaultKind::SmallTarget,
+        "Snap drag to grid",
+    ),
+    (
+        "loaded-billboard-matches",
+        LayoutFaultKind::SmallTarget,
+        "Grow on hover",
+    ),
+    (
+        "loaded-billboard-matches",
+        LayoutFaultKind::SmallTarget,
+        "Show coordinates",
+    ),
+    (
+        "loaded-billboard-matches",
+        LayoutFaultKind::SmallTarget,
+        "Snap drag to grid",
+    ),
+];
+
+/// Writes down every fault, and fails on those nobody knows about.
+fn write_audit(path: &Path, faults: &[(String, LayoutFault)]) -> Result<(), String> {
+    let mut report = String::new();
+    let mut unknown = String::new();
+    for (page, fault) in faults {
+        let is_known = KNOWN_FAULTS.iter().any(|&(known_page, kind, what)| {
+            known_page == page && kind == fault.kind && what == fault.what
+        });
+        let mark = if is_known { "known" } else { "new" };
+        report.push_str(&format!("{mark}  {page}  {fault}\n"));
+        if !is_known {
+            unknown.push_str(&format!("\n  {page}: {fault}"));
+        }
+    }
+    fs::write(path, report).map_err(|err| format!("failed writing audit.txt: {err}"))?;
+    if unknown.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("the layout audit found:{unknown}"))
+    }
 }
 
 fn write_contact_sheet(path: &Path, tiles: &[(usize, RgbImage)]) -> image::ImageResult<()> {
@@ -554,6 +701,122 @@ fn spawn_billboard(
     });
 }
 
+/// Eleven plugins, as a viewer in daily use has, in every state one can be in.
+fn sample_plugins() -> Vec<PluginSummary> {
+    use PluginRole::{Action, Enricher, Layout, Source, Viewer};
+    use PluginStatus::{Building, Disabled, Error, Running};
+
+    let plugin =
+        |alias: &str, name: &str, version: &str, roles: &[PluginRole], status| PluginSummary {
+            id: format!("builtin:{alias}"),
+            alias: alias.into(),
+            name: name.into(),
+            version: version.into(),
+            description: String::new(),
+            runtime: PluginRuntimeKind::Rust,
+            roles: roles.to_vec(),
+            enabled: status != Disabled,
+            builtin: true,
+            status,
+            status_message: None,
+            not_responding: false,
+            dependencies: vec![],
+            dependents: vec![],
+            permissions: vec!["catalog:read".into()],
+            os_trusted: true,
+            config_panel: None,
+            can_rollback: false,
+            updatable: false,
+            bundled_override: false,
+            viewer_modules: vec![],
+        };
+    vec![
+        PluginSummary {
+            description: "PCA, UMAP, t-SNE & PaCMAP semantic layouts (日本語 / UTF-8)".into(),
+            status_message: Some("Ready · 4 samplers".into()),
+            ..plugin(
+                "embeddings",
+                "Embeddings",
+                "1.4.0",
+                &[Enricher, Layout],
+                Running,
+            )
+        },
+        PluginSummary {
+            description: "Paginated web galleries & pooled media fetches".into(),
+            status_message: Some(
+                "Not responding: missed 3 health checks in a row, last at 14:03:12 UTC".into(),
+            ),
+            not_responding: true,
+            permissions: vec!["network".into()],
+            ..plugin(
+                "url-catalog",
+                "URL Catalog",
+                "1.2.0",
+                &[Source, Action],
+                Running,
+            )
+        },
+        plugin("local-files", "Local files", "1.3.1", &[Source], Running),
+        plugin("shapes", "Shapes", "1.0.2", &[Layout], Running),
+        plugin(
+            "dimensions",
+            "Dimensions",
+            "1.1.0",
+            &[Enricher, Layout],
+            Running,
+        ),
+        plugin("folder-tree", "Folder tree", "0.9.4", &[Layout], Disabled),
+        PluginSummary {
+            id: "github.com/example/caption-search".into(),
+            builtin: false,
+            updatable: true,
+            status_message: Some("Compiling 212 of 340 crates".into()),
+            ..plugin(
+                "caption-search",
+                "Caption search",
+                "2.0.1",
+                &[Enricher],
+                Building,
+            )
+        },
+        PluginSummary {
+            id: "github.com/example/color-wheel".into(),
+            builtin: false,
+            updatable: true,
+            status_message: Some(
+                "The build failed: linker `cc` not found while building color-wheel 0.4.0".into(),
+            ),
+            ..plugin("color-wheel", "Color wheel", "0.4.0", &[Layout], Error)
+        },
+        plugin(
+            "duplicates",
+            "Duplicate finder",
+            "1.0.0",
+            &[Enricher, Action],
+            Running,
+        ),
+        PluginSummary {
+            runtime: PluginRuntimeKind::Wasm,
+            os_trusted: false,
+            permissions: vec!["viewer:ui".into()],
+            ..plugin(
+                "scenery-presets",
+                "Scenery presets",
+                "0.3.0",
+                &[Viewer],
+                Running,
+            )
+        },
+        PluginSummary {
+            id: "path:/home/user/src/timeline".into(),
+            builtin: false,
+            runtime: PluginRuntimeKind::Python,
+            ..plugin("timeline", "Timeline", "0.1.0", &[Layout], Disabled)
+        },
+    ]
+}
+
 fn seed_fixtures(
     commands: &mut Commands,
     panel: &mut Panel,
@@ -628,56 +891,7 @@ fn seed_fixtures(
     plugins_panel.set_supported(true);
     plugins_panel.set_connected(true);
     plugins_panel.show_list(PluginsListResponse {
-        plugins: vec![
-            PluginSummary {
-                id: "builtin:embeddings".into(),
-                alias: "embeddings".into(),
-                name: "Embeddings".into(),
-                version: "1.4.0".into(),
-                description: "PCA, UMAP, t-SNE & PaCMAP semantic layouts (日本語 / UTF-8)".into(),
-                runtime: PluginRuntimeKind::Rust,
-                roles: vec![PluginRole::Enricher, PluginRole::Layout],
-                enabled: true,
-                builtin: true,
-                status: PluginStatus::Running,
-                status_message: Some("Ready · 4 samplers".into()),
-                not_responding: false,
-                dependencies: vec![],
-                dependents: vec![],
-                permissions: vec!["catalog:read".into()],
-                os_trusted: true,
-                config_panel: None,
-                can_rollback: false,
-                updatable: false,
-                bundled_override: false,
-                viewer_modules: vec![],
-            },
-            PluginSummary {
-                id: "builtin:url-catalog".into(),
-                alias: "url-catalog".into(),
-                name: "URL Catalog".into(),
-                version: "1.2.0".into(),
-                description: "Paginated web galleries & pooled media fetches".into(),
-                runtime: PluginRuntimeKind::Rust,
-                roles: vec![PluginRole::Source, PluginRole::Action],
-                enabled: true,
-                builtin: true,
-                status: PluginStatus::Running,
-                status_message: Some(
-                    "Not responding: missed 3 health checks in a row, last at 14:03:12 UTC".into(),
-                ),
-                not_responding: true,
-                dependencies: vec![],
-                dependents: vec![],
-                permissions: vec!["network".into()],
-                os_trusted: true,
-                config_panel: None,
-                can_rollback: false,
-                updatable: false,
-                bundled_override: false,
-                viewer_modules: vec![],
-            },
-        ],
+        plugins: sample_plugins(),
         rollback_available: false,
     });
 
@@ -1000,7 +1214,7 @@ mod tests {
 
     #[test]
     fn gallery_landscape_keeps_the_viewers_default_raster_shadows() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins(crate::graphics::GraphicsPlugin)
             .insert_resource(UiGalleryRun::new(PathBuf::new()))
             .insert_resource(page_scenery(GalleryPage::Pause(PauseScreen::Scenery)))
@@ -1048,21 +1262,18 @@ mod tests {
         }
 
         for &screen in PauseScreen::ALL {
-            if screen == PauseScreen::Discover {
-                for &ws in DiscoveryWorkspace::ALL {
-                    assert!(
-                        pages.contains(&GalleryPage::DiscoverWorkspace(ws)),
-                        "missing DiscoveryWorkspace::{ws:?} in GalleryPage::all()"
-                    );
-                }
-                assert!(pages.contains(&GalleryPage::DiscoverPreview));
-            } else {
-                assert!(
-                    pages.contains(&GalleryPage::Pause(screen)),
-                    "missing PauseScreen::{screen:?} in GalleryPage::all()"
-                );
-            }
+            assert!(
+                pages.contains(&GalleryPage::Pause(screen)),
+                "missing PauseScreen::{screen:?} in GalleryPage::all()"
+            );
         }
+        for &ws in DiscoveryWorkspace::ALL {
+            assert!(
+                pages.contains(&GalleryPage::DiscoverWorkspace(ws)),
+                "missing DiscoveryWorkspace::{ws:?} in GalleryPage::all()"
+            );
+        }
+        assert!(pages.contains(&GalleryPage::DiscoverPreview));
     }
 
     #[test]

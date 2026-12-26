@@ -20,13 +20,13 @@ use bevy::ui::{FocusPolicy, UiSystems};
 use bevy::window::PrimaryWindow;
 
 use crate::hud_style::{
-    floating_drop_shadow, Chassis, EngravedLabel, GrilleSlot, HudKey, HudKeyLabel, HudToggle,
-    LabelInk, TextRole,
+    floating_drop_shadow, Chassis, GrilleSlot, HudKey, HudKeyLabel, HudToggle, LabelInk, TextRole,
 };
+use crate::kit::{section_label, switch, SwitchSize};
 use crate::menu_style::{key_node, MenuInk, MenuText, SMALL_KEY_HEIGHT};
 use crate::{
     update_ui_input_capture, Action, ControlBindings, ControlInput, ControlInputState, TypingFocus,
-    UiInputCapture,
+    UiInputCapture, UiInputCaptureSystems, UiPointerInput,
 };
 
 const MENU_WIDTH: f32 = 300.0;
@@ -46,8 +46,6 @@ const TEXT_INK: MenuInk = MenuInk::PRIMARY;
 const VALUE_INK: MenuInk = MenuInk::Readout;
 const INFO_LABEL_INK: MenuInk = MenuInk::SECONDARY;
 const DISABLED_INK: MenuInk = MenuInk::Label(LabelInk::Disabled);
-/// A toggle item's switch, smaller than a menu's.
-const ITEM_TOGGLE_SIZE: Vec2 = Vec2::new(30.0, 16.0);
 
 /// What a menu shows.
 #[derive(Clone, Debug, PartialEq)]
@@ -271,7 +269,9 @@ impl<C: Clone + PartialEq + Send + Sync + 'static> Plugin for ContextMenuPlugin<
             )
             .add_systems(
                 PreUpdate,
-                capture_pointer_for_context_menu::<C>.after(update_ui_input_capture),
+                capture_pointer_for_context_menu::<C>
+                    .in_set(UiInputCaptureSystems)
+                    .after(update_ui_input_capture),
             )
             .add_systems(
                 Update,
@@ -363,7 +363,7 @@ fn handle_context_menu_input<C: Clone + PartialEq + Send + Sync + 'static>(
     mut menu: ResMut<ContextMenu<C>>,
     input: ControlInput,
     ui_capture: Option<Res<UiInputCapture>>,
-    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    pointer: UiPointerInput,
     mut right_clicks: MessageReader<crate::WorldRightClick>,
     rows: RowQuery<C>,
     buttons: ButtonQuery<C>,
@@ -405,12 +405,9 @@ fn handle_context_menu_input<C: Clone + PartialEq + Send + Sync + 'static>(
         .as_deref()
         .is_some_and(|capture| capture.menu_open);
     let outside_click = if modal_open {
-        mouse_buttons.get_just_pressed().next().is_some()
+        pointer.any_just_pressed()
     } else {
-        mouse_buttons
-            .get_just_pressed()
-            .any(|button| *button != MouseButton::Right)
-            || has_right_click
+        pointer.any_just_pressed() && !pointer.secondary_just_pressed() || has_right_click
     };
     if outside_click
         && menu.is_open()
@@ -638,7 +635,7 @@ fn spawn_menu_widget<C: Clone + PartialEq + Send + Sync + 'static>(
         for (section_index, section) in open.model.sections.iter().enumerate() {
             if let Some(heading) = &section.heading {
                 panel.spawn((
-                    EngravedLabel::new(heading.as_str()).with_ink(LabelInk::Header),
+                    section_label(heading.as_str()),
                     Node {
                         padding: UiRect::new(
                             Val::Px(8.0),
@@ -737,18 +734,13 @@ fn spawn_item<C: Clone + PartialEq + Send + Sync + 'static>(
                 .with_children(|row| {
                     spawn_label(row, label, TEXT_INK);
                     // Shows the setting; the row takes the press.
-                    row.spawn((
-                        Node {
-                            width: Val::Px(ITEM_TOGGLE_SIZE.x),
-                            height: Val::Px(ITEM_TOGGLE_SIZE.y),
-                            flex_shrink: 0.0,
-                            ..default()
-                        },
+                    row.spawn((switch(
+                        SwitchSize::Drawer,
                         HudToggle {
                             on: *on,
                             ..default()
                         },
-                    ));
+                    ),));
                 });
         }
         ContextMenuItem::Choice {

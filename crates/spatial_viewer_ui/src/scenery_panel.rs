@@ -8,29 +8,28 @@
 //! from those each frame.
 
 use bevy::prelude::*;
-use bevy::ui::RelativeCursorPosition;
 use spatial_theme::Rgba;
 
 use crate::ellipsize::{ellipsize_for_fonts, EllipsisMode};
 use crate::hover_tip::HoverTip;
 use crate::hud_style::{ui_color, HudFonts, HudKey, HudKeyLabel, HudSegmented, HudTheme, TextRole};
+use crate::kit::{segment_node, track_node, KeySize};
 use crate::menu_style::{
-    key_node, menu_chassis, spawn_key, spawn_key_row, spawn_menu_body, spawn_menu_head,
-    spawn_menu_key, spawn_menu_text, spawn_slider_with_head, spawn_small_key_content,
-    spawn_toggle_row, spawn_tray, well_row, KeyRow, MenuInk, MenuText, MENU_KEY_HEIGHT,
+    key_node, spawn_key, spawn_key_row, spawn_menu_body, spawn_menu_text, spawn_slider_with_head,
+    spawn_small_key_content, spawn_toggle_row, spawn_tray, well_row, ActiveMenuSlider, KeyRow,
+    MenuInk, MenuScrollBody, MenuText,
 };
+use crate::pause_window::spawn_page;
 use crate::scenery::{
     Background, Preset, SceneryRequest, ScenerySettings, SceneryStatus, SceneryTool, SceneryView,
     PRESETS,
 };
 use crate::{
-    cursor_fraction, display_if, set_button_color, set_disabled_switch, set_field,
-    ButtonInteractionQuery, PauseScreen, UiButtonColorQuery, UiPanelQuery, UiTextQuery,
-    ViewerUiButton, ViewerUiPanel, ViewerUiText,
+    display_if, dragged_sliders, set_button_color, set_disabled_switch, set_field,
+    ButtonInteractionQuery, MenuSliderQuery, PauseScreen, UiButtonColorQuery, UiPanelQuery,
+    UiPointerInput, UiTextQuery, ViewerUiButton, ViewerUiPanel, ViewerUiText,
 };
 
-/// Width of the Scenery screen's panel.
-const PANEL_WIDTH: f32 = 520.0;
 /// Opacity of labels and swatches whose control has no effect right now.
 const DIMMED_ALPHA: f32 = 0.35;
 /// How close, as a share of its range, a slider must come to a detent to
@@ -509,19 +508,15 @@ fn press(
     }
 }
 
-pub(crate) fn spawn_scenery_screen(overlay: &mut ChildSpawnerCommands) {
-    overlay
-        .spawn(menu_chassis(ViewerUiPanel::PauseScenery, PANEL_WIDTH))
-        .with_children(|screen| {
-            spawn_menu_head(screen, "Scenery", &[]);
-            spawn_menu_body(screen, PauseScreen::Scenery, |body| {
-                spawn_scene_tray(body);
-                spawn_light_tray(body);
-                spawn_world_tray(body);
-                spawn_simulation_tray(body);
-            });
-            spawn_menu_key(screen, ViewerUiButton::PauseBack, "Back");
+pub(crate) fn spawn_scenery_page(pages: &mut ChildSpawnerCommands) {
+    spawn_page(pages, PauseScreen::Scenery, |page| {
+        spawn_menu_body(page, MenuScrollBody::Page(PauseScreen::Scenery), |body| {
+            spawn_scene_tray(body);
+            spawn_light_tray(body);
+            spawn_world_tray(body);
+            spawn_simulation_tray(body);
         });
+    });
 }
 
 fn button(control: SceneryControl) -> ViewerUiButton {
@@ -591,11 +586,8 @@ fn spawn_light_tray(body: &mut ChildSpawnerCommands) {
             SceneryDim(SceneryControl::Slider(Dial::Red)),
         ));
         spawn_dials(tray, &[Dial::Red, Dial::Green, Dial::Blue], THIRD_CELL);
-        spawn_dials(
-            tray,
-            &[Dial::Azimuth, Dial::Elevation, Dial::Sunlight, Dial::Clouds],
-            HALF_CELL,
-        );
+        spawn_dials(tray, &[Dial::Azimuth, Dial::Elevation], HALF_CELL);
+        spawn_dials(tray, &[Dial::Sunlight, Dial::Clouds], HALF_CELL);
         spawn_switch(tray, Switch::BloodMoon);
     });
 }
@@ -707,26 +699,17 @@ fn spawn_dials(parent: &mut ChildSpawnerCommands, dials: &[Dial], cell: f32) {
 fn spawn_swatch_row(parent: &mut ChildSpawnerCommands) {
     parent
         .spawn((
-            Node {
+            track_node(Node {
                 width: Val::Percent(100.0),
-                flex_shrink: 0.0,
-                padding: UiRect::all(Val::Px(3.0)),
-                column_gap: Val::Px(2.0),
                 ..default()
-            },
+            }),
             HudSegmented::default(),
         ))
         .with_children(|row| {
             for swatch in Swatch::ALL {
                 row.spawn((
                     Button,
-                    Node {
-                        flex_grow: 1.0,
-                        flex_basis: Val::Px(0.0),
-                        height: Val::Px(MENU_KEY_HEIGHT - 6.0),
-                        padding: UiRect::horizontal(Val::Px(8.0)),
-                        ..key_node()
-                    },
+                    segment_node(KeySize::Page, true),
                     HudKey::flat(),
                     button(SceneryControl::Swatch(swatch)),
                 ))
@@ -761,9 +744,10 @@ fn handle_scenery_input(
     status: Res<SceneryStatus>,
     mut ui: ResMut<SceneryUi>,
     mut requests: MessageWriter<SceneryRequest>,
-    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    pointer: UiPointerInput,
+    active_slider: Option<Res<ActiveMenuSlider>>,
     presses: ButtonInteractionQuery,
-    sliders: Query<(&Interaction, &ViewerUiButton, &RelativeCursorPosition), With<Button>>,
+    sliders: MenuSliderQuery,
 ) {
     for (interaction, pressed) in &presses {
         let (Interaction::Pressed, ViewerUiButton::Scenery(control)) = (interaction, *pressed)
@@ -783,22 +767,18 @@ fn handle_scenery_input(
         }
         scene.set_if_neq(next);
     }
-    if !mouse_buttons.pressed(MouseButton::Left) {
-        return;
-    }
-    for (interaction, held, cursor) in &sliders {
-        let (Interaction::Pressed, ViewerUiButton::Scenery(SceneryControl::Slider(dial))) =
-            (interaction, *held)
-        else {
+    for (button, fraction) in dragged_sliders(
+        &sliders,
+        pointer.primary_pressed(),
+        active_slider.as_deref(),
+    ) {
+        let ViewerUiButton::Scenery(SceneryControl::Slider(dial)) = button else {
             continue;
         };
         if !control_enabled(SceneryControl::Slider(dial), &scene, &status) {
             continue;
         }
-        let Some(position) = cursor_fraction(cursor) else {
-            continue;
-        };
-        let value = dial.value_at(position.x);
+        let value = dial.value_at(fraction);
         if dial.get(&scene, ui.swatch) != value {
             dial.set(&mut scene, ui.swatch, value);
         }
@@ -986,6 +966,7 @@ mod tests {
     use crate::hud_style::HudToggle;
     use crate::menu_style::MenuSlider;
     use bevy::ecs::system::RunSystemOnce;
+    use bevy::ui::RelativeCursorPosition;
     use std::path::PathBuf;
 
     fn sky() -> ScenerySettings {
@@ -1249,6 +1230,7 @@ mod tests {
             Button,
             Interaction::Pressed,
             ViewerUiButton::Scenery(SceneryControl::Slider(Dial::Red)),
+            MenuSlider::default(),
             RelativeCursorPosition {
                 cursor_over: true,
                 normalized: Some(Vec2::new(0.5, 0.0)),
