@@ -2941,6 +2941,12 @@ fn toggle_pause_menu(
     stop_camera(&mut query);
 }
 
+/// Trilinear filtering blends in the next smaller mip, which leaves a picture
+/// about a fifth softer than a clean downscale to its size on screen. Half a
+/// mip more detail undoes that and flickers no more in motion; a whole mip
+/// shimmers.
+const NATIVE_MIP_BIAS: f32 = -0.5;
+
 /// Spatial scaling already changes the texture derivatives. Only a temporal
 /// reconstruction can resolve detail above the rendered pixel grid.
 fn billboard_mip_bias(config: &splat::dlss::DlssConfig, state: &splat::dlss::DlssState) -> f32 {
@@ -2952,9 +2958,9 @@ fn billboard_mip_bias(config: &splat::dlss::DlssConfig, state: &splat::dlss::Dls
     };
     // A moving 2:1 upscale resolves more fine strokes with one further
     // mip of detail. Native frames shimmer with that extra bias. Taper it
-    // out at smaller upscales and leave DLAA and layer-only DLSS alone.
+    // out at smaller upscales, down to what a native frame gets.
     let bias = ratio.min(1.0).log2();
-    bias + bias.max(-1.0)
+    (bias + bias.max(-1.0)).min(NATIVE_MIP_BIAS)
 }
 
 fn sync_billboard_mip_bias(
@@ -4743,13 +4749,16 @@ mod tests {
                 upscaled: size,
                 feature: spatial_viewer_ui::DlssFeature::SuperResolution,
             });
-            assert_eq!(billboard_mip_bias(&config, &DlssState::OFF), 0.0);
+            assert_eq!(
+                billboard_mip_bias(&config, &DlssState::OFF),
+                NATIVE_MIP_BIAS
+            );
             assert_eq!(billboard_mip_bias(&config, &active), -2.0);
             config.view_upscaling = false;
-            assert_eq!(billboard_mip_bias(&config, &active), 0.0);
+            assert_eq!(billboard_mip_bias(&config, &active), NATIVE_MIP_BIAS);
             config.view_upscaling = true;
             config.output_size = size * 2;
-            assert_eq!(billboard_mip_bias(&config, &active), 0.0);
+            assert_eq!(billboard_mip_bias(&config, &active), NATIVE_MIP_BIAS);
         }
     }
 
