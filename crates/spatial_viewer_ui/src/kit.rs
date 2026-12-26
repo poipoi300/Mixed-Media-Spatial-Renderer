@@ -8,6 +8,7 @@
 //! [`choice_control`](crate::choice_control).
 
 use bevy::prelude::*;
+use bevy::text::TextLayoutInfo;
 
 use crate::ellipsize::{ellipsize_for_fonts, measure_text_width_with_fonts, EllipsisMode};
 use crate::hud_style::{
@@ -31,9 +32,9 @@ pub(crate) enum KeySize {
     Drawer,
     /// A key inside a row, beside a value or a name.
     Row,
-}
     /// A key that fills a cell of a table.
     Cell,
+}
 
 impl KeySize {
     pub(crate) const fn height(self) -> f32 {
@@ -42,16 +43,16 @@ impl KeySize {
             Self::Control => 28.0,
             Self::Drawer => 26.0,
             Self::Row => SMALL_KEY_HEIGHT,
-        }
             Self::Cell => 22.0,
+        }
     }
 
     const fn padding(self) -> f32 {
         match self {
             Self::Page | Self::Control => 12.0,
             Self::Drawer | Self::Row => 10.0,
-        }
             Self::Cell => 6.0,
+        }
     }
 
     /// The node of a key as wide as its label.
@@ -79,7 +80,6 @@ impl KeySize {
     }
 }
 
-/// The − and + keys that step a number.
 /// A key button carrying `marker`, labelled by the text bundle `label`,
 /// which takes the key's ink and font.
 pub(crate) fn spawn_key(
@@ -107,6 +107,7 @@ pub(crate) fn spawn_readout_key(
         .id()
 }
 
+/// The − and + keys that step a number.
 pub(crate) fn spawn_step_keys<M: Bundle>(
     parent: &mut ChildSpawnerCommands,
     marker: impl Fn(Step) -> M,
@@ -128,7 +129,8 @@ pub(crate) fn spawn_step_keys<M: Bundle>(
 // ---------------------------------------------------------------------------
 
 /// Widths are added up letter by letter, and a font draws some pairs closer.
-/// A text over its room by no more than this still fits.
+/// A text over its room by no more than this is drawn whole first, and cut if
+/// that shows it to be too wide.
 const KERNING_SLACK: f32 = 1.02;
 
 /// Cuts a line of text with an ellipsis where its room ends. Whoever writes
@@ -140,6 +142,10 @@ pub(crate) struct FitText {
     /// The text as written, and what is shown of it.
     whole: String,
     shown: String,
+    /// The room it was last fitted to.
+    room_px: f32,
+    /// Drawn whole, it turned out wider than its room.
+    is_too_wide: bool,
 }
 
 /// How wide a [`FitText`] may get.
@@ -160,6 +166,8 @@ impl FitText {
             room: TextRoom::Node,
             whole: String::new(),
             shown: String::new(),
+            room_px: 0.0,
+            is_too_wide: false,
         }
     }
 
@@ -178,11 +186,12 @@ pub(crate) fn fit_texts(
     fonts: Option<Res<HudFonts>>,
     nodes: Query<&ComputedNode>,
     parents: Query<&ChildOf>,
-    mut texts: Query<(Entity, &mut FitText, &mut Text)>,
+    mut texts: Query<(Entity, &mut FitText, &mut Text, &TextLayoutInfo)>,
 ) {
-    for (entity, mut fit, mut text) in &mut texts {
+    for (entity, mut fit, mut text, drawn) in &mut texts {
         if text.0 != fit.shown && text.0 != fit.whole {
             fit.whole.clone_from(&text.0);
+            fit.is_too_wide = false;
         }
         let (node, reserved) = match fit.room {
             TextRoom::Node => (Some(entity), 0.0),
@@ -199,7 +208,15 @@ pub(crate) fn fit_texts(
             continue;
         }
         let width = measure_text_width_with_fonts(&fit.whole, fit.role, &theme, fonts.as_deref());
-        let shown = if width <= room * KERNING_SLACK {
+        if fit.room_px != room {
+            fit.room_px = room;
+            fit.is_too_wide = false;
+        }
+        let was_drawn_whole = fit.shown == fit.whole && text.0 == fit.whole;
+        if width > room && was_drawn_whole && !fit.is_too_wide && drawn.size.x > room.ceil() {
+            fit.is_too_wide = true;
+        }
+        let shown = if width <= room || (width <= room * KERNING_SLACK && !fit.is_too_wide) {
             fit.whole.clone()
         } else {
             let fonts = fonts.as_deref();
@@ -361,4 +378,55 @@ pub(crate) fn empty_note(text: impl Into<String>) -> impl Bundle {
         Text::new(text),
         MenuText::new(TextRole::Body, MenuInk::MUTED),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The letters' widths may add up to a little more than a font draws, so
+    /// only the drawn text says whether one that barely misses its room fits.
+    #[test]
+    fn a_text_just_over_its_room_is_cut_only_if_it_is_drawn_too_wide() {
+        const WHOLE: &str = "A name of some length";
+        let theme = HudTheme::default();
+        let width = measure_text_width_with_fonts(WHOLE, TextRole::Body, &theme, None);
+        let room = width / (0.5 + 0.5 * KERNING_SLACK);
+        for (drawn, is_cut) in [(width, true), (room - 2.0, false)] {
+            let mut app = App::new();
+            app.insert_resource(HudTheme::default())
+                .add_systems(Update, fit_texts);
+            let text = app
+                .world_mut()
+                .spawn((
+                    Text::new(WHOLE),
+                    FitText::to_node(TextRole::Body),
+                    ComputedNode {
+                        size: Vec2::new(room, 20.0),
+                        inverse_scale_factor: 1.0,
+                        ..ComputedNode::DEFAULT
+                    },
+                ))
+                .id();
+            app.update();
+            let shown = |app: &App| app.world().get::<Text>(text).unwrap().0.clone();
+            assert_eq!(shown(&app), WHOLE, "it may fit");
+            app.world_mut()
+                .get_mut::<TextLayoutInfo>(text)
+                .unwrap()
+                .size = Vec2::new(drawn, 20.0);
+            for _ in 0..3 {
+                app.update();
+                assert_eq!(shown(&app) != WHOLE, is_cut, "drawn {drawn} in {room}");
+                // Cut, it is drawn narrower, and must not go back.
+                if is_cut {
+                    app.world_mut()
+                        .get_mut::<TextLayoutInfo>(text)
+                        .unwrap()
+                        .size
+                        .x = room - 5.0;
+                }
+            }
+        }
+    }
 }
