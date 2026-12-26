@@ -34,7 +34,7 @@ use crate::hud_style::{
     HudInteraction, HudKey, HudKeyLabel, HudSegmented, HudTheme, HudToggle, TextRole,
 };
 use crate::input_bindings::{PluginKeyboardFocus, UiPointerInput};
-use crate::kit::{segment_node, switch, track_node, KeySize, SwitchSize};
+use crate::kit::{fixed_choice, segment_node, switch, track_node, KeySize, SwitchSize};
 use crate::text_entry::{
     ActivePluginTextInput, PluginTextEntryBox, TextEntry, TextEntryBox, TextEntryTarget,
     MAX_PLUGIN_SURFACE_CHARS,
@@ -3197,7 +3197,10 @@ fn spawn_widget_node(
                             TextColor(ui_color(label_ink)),
                         ))
                         .id();
-                    if options_capped.len() <= 3 {
+                    if let [only] = options_capped {
+                        let label = Text::new(sanitize_single_line(only, MAX_LABEL_CHARS));
+                        option_labels.push(col.spawn(fixed_choice(())).insert(label).id());
+                    } else if options_capped.len() <= 3 {
                         col.spawn((
                             track_node(Node {
                                 width: Val::Percent(100.0),
@@ -4614,6 +4617,50 @@ mod tests {
         let events = world.resource_mut::<PluginUiEvents>().drain();
         assert!(events.is_empty(), "drag restarted after pause: {events:?}");
         assert_eq!(world.resource::<PluginKeyboardFocus>().holder, None);
+    }
+
+    #[test]
+    fn a_select_with_one_option_is_text_with_nothing_to_press() {
+        let mut app = test_app();
+        // Named anew, then given a second option and only one again.
+        for options in [&["Radar"][..], &["Sonar"], &["Radar", "Sonar"], &["Radar"]] {
+            app.world_mut()
+                .resource_mut::<PluginUiSurfaces>()
+                .upsert_panel(PluginUiPanelSpec {
+                    module_key: "mod::one".to_owned(),
+                    plugin_alias: "one".to_owned(),
+                    title: "One".to_owned(),
+                    anchor: PluginPanelAnchor::LeftStack,
+                    max_size: Vec2::new(300.0, 300.0),
+                    collapsible: true,
+                    expanded: true,
+                    visible: true,
+                    root: PluginUiNode::new(
+                        "select",
+                        PluginUiWidget::Select {
+                            label: "Mode".to_owned(),
+                            options: options.iter().map(|&option| option.to_owned()).collect(),
+                            selected: 0,
+                            enabled: true,
+                        },
+                    ),
+                });
+            app.update();
+            app.update();
+            let world = app.world_mut();
+            let controls = world.query::<&PluginSelectControl>().iter(world).count();
+            assert_eq!(
+                controls,
+                if options.len() == 1 { 0 } else { 2 },
+                "{options:?}"
+            );
+            let texts: Vec<_> = world
+                .query::<&Text>()
+                .iter(world)
+                .map(|text| text.0.clone())
+                .collect();
+            assert!(texts.iter().any(|text| text == options[0]), "{texts:?}");
+        }
     }
 
     #[test]

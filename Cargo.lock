@@ -7445,6 +7445,7 @@ dependencies = [
  "spatial_api",
  "spatial_theme",
  "tempfile",
+ "unicode-segmentation",
 ]
 
 [[package]]

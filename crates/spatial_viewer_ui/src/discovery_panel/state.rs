@@ -1157,6 +1157,8 @@ pub struct ReviewUiState {
     pub selected: BTreeSet<String>,
     pub selection_anchor: Option<String>,
     pub focused_digest: Option<String>,
+    /// An arrow moved it, and its row is still to be scrolled into view.
+    pub(crate) reveals_focused: bool,
     pub destination_id: Option<String>,
     pub remembered_destinations: BTreeMap<String, String>,
     pub current_catalog_key: String,
@@ -1202,6 +1204,7 @@ impl Default for ReviewUiState {
             selected: BTreeSet::new(),
             selection_anchor: None,
             focused_digest: None,
+            reveals_focused: false,
             destination_id: None,
             remembered_destinations: BTreeMap::new(),
             current_catalog_key: String::new(),

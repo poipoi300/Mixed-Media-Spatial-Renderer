@@ -287,7 +287,8 @@ pub struct ControlPanelState {
     pending_initial_values: ControlValues,
     /// Revision the spawned widget entities were built for; `None` until the
     /// first build. Drives the despawn/respawn in [`rebuild_control_widgets`].
-    rendered_revision: Option<u64>,
+    /// What the widgets were last built from; see [`WidgetShape`].
+    rendered_shape: Option<WidgetShape>,
     pub pill_expanded: bool,
     pub projected_points: usize,
     pub projected_total: usize,
@@ -340,7 +341,7 @@ impl ControlPanelState {
             collapsed_groups: HashSet::new(),
             component_request: None,
             pending_initial_values: initial_values,
-            rendered_revision: None,
+            rendered_shape: None,
             pill_expanded: false,
             projected_points: 0,
             projected_total: 0,
@@ -503,7 +504,7 @@ impl ControlPanelState {
     pub fn apply_panel(&mut self, panel: ControlPanel, points: usize, total: usize) {
         self.committed = panel.values();
         for (control_id, value) in std::mem::take(&mut self.pending_initial_values) {
-            if panel.find(&control_id).is_some() {
+            if panel.find(&control_id).is_some() || panel.withheld.contains_key(&control_id) {
                 self.committed.insert(control_id, value);
             } else {
                 self.pending_initial_values.insert(control_id, value);
@@ -2279,8 +2280,34 @@ pub fn handle_control_dropdown_scroll(
     }
 }
 
-/// Despawns and respawns the widget subtree when the server's panel revision
-/// changes.
+/// What the widget subtree has to be rebuilt for: the server's revision, which
+/// says when widgets came or went, and how many options each choice has, up to
+/// the three that make a list, since that decides what it is drawn as.
+#[derive(Debug, PartialEq, Eq)]
+struct WidgetShape {
+    revision: u64,
+    options: Vec<usize>,
+}
+
+impl WidgetShape {
+    fn of(panel: &ControlPanel) -> Self {
+        let options = panel
+            .walk()
+            .into_iter()
+            .filter_map(|(widget, _)| match widget {
+                ControlWidget::Select { options, .. }
+                | ControlWidget::Segmented { options, .. } => Some(options.len().min(3)),
+                _ => None,
+            })
+            .collect();
+        Self {
+            revision: panel.revision,
+            options,
+        }
+    }
+}
+
+/// Despawns and respawns the widget subtree when its [`WidgetShape`] changes.
 ///
 /// Ordered inside the button-handling chain and before the update systems, so
 /// a click is fully applied to [`ControlPanelState`] before the entities it
@@ -2292,13 +2319,18 @@ pub fn rebuild_control_widgets(
     mut state: ResMut<ControlPanelState>,
     root_query: Query<Entity, With<ControlWidgetRoot>>,
 ) {
-    if state.rendered_revision == Some(state.panel.revision) {
+    // Reading the panel on every frame would cost more than drawing it.
+    if state.rendered_shape.is_some() && !state.is_changed() {
+        return;
+    }
+    let shape = Some(WidgetShape::of(&state.panel));
+    if state.rendered_shape == shape {
         return;
     }
     let Ok(root) = root_query.single() else {
         return;
     };
-    state.rendered_revision = Some(state.panel.revision);
+    state.rendered_shape = shape;
     let widgets = state.panel.widgets.clone();
     commands.entity(root).despawn_related::<Children>();
     commands.entity(root).with_children(|parent| {
@@ -3397,7 +3429,7 @@ mod tests {
             "collapsing is display state and must never hit the server"
         );
         assert_eq!(
-            state.rendered_revision, None,
+            state.rendered_shape, None,
             "nor may it trigger a widget rebuild"
         );
     }
@@ -3439,6 +3471,26 @@ mod tests {
             state.take_unknown_initial_controls().is_empty(),
             "a streaming load delivers many snapshots; the warning is reported once"
         );
+    }
+
+    #[test]
+    fn a_value_outlives_the_time_its_control_is_not_offered() {
+        let id = "__unmapped".to_owned();
+        let hide = ControlValue::Text("hide".to_owned());
+        let mut state = ControlPanelState::new(ControlValues::from([(id.clone(), hide.clone())]));
+        let withholding = || ControlPanel {
+            withheld: ControlValues::from([(id.clone(), hide.clone())]),
+            ..sample_panel(1)
+        };
+        for load in ["the first", "a reload", "a new session"] {
+            state.apply_panel(withholding(), 10, 10);
+            assert!(state.take_unknown_initial_controls().is_empty(), "{load}");
+            assert_eq!(state.submitted_values().get(&id), Some(&hide), "{load}");
+            if load == "a reload" {
+                state = ControlPanelState::new(state.submitted_values());
+            }
+        }
+        assert_eq!(state.panel().values().get(&id), Some(&hide));
     }
 
     #[test]
@@ -5866,6 +5918,7 @@ mod tests {
             },
         ];
         let panel = ControlPanel {
+            withheld: ControlValues::new(),
             revision: 1,
             title: "Dimensions".to_owned(),
             summary: "Dims 0/1/2".to_owned(),
@@ -5977,6 +6030,7 @@ mod tests {
             children: vec![],
         };
         let panel = ControlPanel {
+            withheld: ControlValues::new(),
             revision: 1,
             title: "Dimensions".to_owned(),
             summary: "Dims 0/1/2".to_owned(),
@@ -6088,6 +6142,7 @@ mod tests {
 
     fn shape_panel(options: Vec<ControlOption>) -> ControlPanel {
         ControlPanel {
+            withheld: ControlValues::new(),
             revision: 1,
             title: "Shapes".to_owned(),
             summary: String::new(),
@@ -6434,6 +6489,43 @@ mod tests {
             })
             .map(|(_, text)| text.0.clone());
         assert_eq!(shown.as_deref(), Some("Only"));
+    }
+
+    #[test]
+    fn a_choice_changes_form_with_its_number_of_options() {
+        let panel = |count: usize| ControlPanel {
+            revision: 1,
+            widgets: vec![serde_json::from_value(serde_json::json!({
+                "kind": "select", "id": "layout", "label": "Layout", "value": "v0",
+                "options": (0..count)
+                    .map(|index| serde_json::json!({"value": format!("v{index}"), "label": "One"}))
+                    .collect::<Vec<_>>(),
+            }))
+            .unwrap()],
+            ..ControlPanel::default()
+        };
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<ControlPanelState>()
+            .add_systems(Update, rebuild_control_widgets);
+        app.world_mut().spawn(ControlWidgetRoot);
+        let mut last = Vec::new();
+        for (count, buttons) in [(1, 0), (2, 2), (1, 0), (3, 1), (4, 1), (2, 2)] {
+            app.world_mut()
+                .resource_mut::<ControlPanelState>()
+                .apply_panel(panel(count), 0, 0);
+            app.update();
+            let world = app.world_mut();
+            let found: Vec<Entity> = world
+                .query_filtered::<Entity, With<ControlWidgetButton>>()
+                .iter(world)
+                .collect();
+            assert_eq!(found.len(), buttons, "{count} options");
+            if count == 4 {
+                assert_eq!(found, last, "a longer list is the same list");
+            }
+            last = found;
+        }
     }
 
     #[test]

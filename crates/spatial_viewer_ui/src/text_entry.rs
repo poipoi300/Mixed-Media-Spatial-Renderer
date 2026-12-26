@@ -282,31 +282,32 @@ impl TextEntry {
         }
     }
 
-    /// Ends the edit because Tab goes on to the next control. What a form
-    /// takes on Enter is handed over; a box whose Enter starts something, such
-    /// as a search, keeps what was typed without starting it. False when the
-    /// box has its own use for Tab or is not on a menu.
-    pub(crate) fn leave_with_tab(&mut self) -> bool {
+    /// Whether Tab leaves the box for the next control: not one that has its
+    /// own use for Tab or is not on a menu.
+    pub(crate) fn is_left_with_tab(&self) -> bool {
+        self.editing.is_some_and(|target| match target {
+            TextEntryTarget::SourceField
+            | TextEntryTarget::PluginField
+            | TextEntryTarget::PluginSpec
+            | TextEntryTarget::ControlsFilter
+            | TextEntryTarget::SessionCommand
+            | TextEntryTarget::DiscoveryQuery => true,
+            TextEntryTarget::FolderName
+            | TextEntryTarget::Search
+            | TextEntryTarget::PluginSurface
+            | TextEntryTarget::TargetPole(_) => false,
+        })
+    }
+
+    /// Ends the edit because Tab goes on to the next control, and keeps what
+    /// was typed without starting what Enter would. A box whose text applies
+    /// as it is typed has handed it over already.
+    pub(crate) fn leave_with_tab(&mut self) {
         match self.editing {
-            Some(
-                TextEntryTarget::SourceField
-                | TextEntryTarget::PluginField
-                | TextEntryTarget::PluginSpec,
-            ) => self.submit(),
-            Some(
-                TextEntryTarget::ControlsFilter
-                | TextEntryTarget::SessionCommand
-                | TextEntryTarget::DiscoveryQuery,
-            ) => self.cancel(),
-            Some(
-                TextEntryTarget::FolderName
-                | TextEntryTarget::Search
-                | TextEntryTarget::PluginSurface
-                | TextEntryTarget::TargetPole(_),
-            )
-            | None => return false,
+            Some(TextEntryTarget::PluginField | TextEntryTarget::PluginSpec) => self.submit(),
+            _ if self.is_left_with_tab() => self.cancel(),
+            _ => {}
         }
-        true
     }
 
     /// Advances the idle timer for a focused [`TextEntryTarget::TargetPole`].
