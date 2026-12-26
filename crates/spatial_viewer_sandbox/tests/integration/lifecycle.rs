@@ -2,7 +2,7 @@
 //! mailbox, deterministic `step_sync()`, and theme-resolution tests for
 //! `spatial_viewer_sandbox`.
 
-mod common;
+use super::common;
 
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};

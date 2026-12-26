@@ -1,7 +1,7 @@
 //! Adversarial security, compile-time DoS, resource-limiter, capability-gate,
 //! and ABI validation tests for `spatial_viewer_sandbox`.
 
-mod common;
+use super::common;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

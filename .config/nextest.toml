@@ -5,5 +5,5 @@
 # wall-clock timeout ceilings. Run both exclusively so concurrent CPU-heavy
 # tests (such as software-GPU compute shaders) cannot starve the watchdog.
 [[profile.default.overrides]]
-filter = 'package(spatial_viewer_sandbox) & (binary(loaded_watchdog) | binary(adversarial))'
+filter = 'package(spatial_viewer_sandbox) & (binary(loaded_watchdog) | (binary(integration) & test(/^adversarial::/)))'
 threads-required = "num-cpus"

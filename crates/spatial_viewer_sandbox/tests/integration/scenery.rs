@@ -1,5 +1,5 @@
 //! The shipped component, on the real event and command path.
-mod common;
+use super::common;
 
 use spatial_api::ViewerModuleLimits;
 use spatial_viewer_sandbox::{
@@ -14,7 +14,7 @@ fn bundled_scenery_uses_clicks_and_needs_no_access_to_the_catalog() {
     let spec = common::make_test_spec(
         "scenery",
         "scenery",
-        include_bytes!("../../../plugins/scenery/viewer/scenery.wasm").to_vec(),
+        include_bytes!("../../../../plugins/scenery/viewer/scenery.wasm").to_vec(),
         ModulePermissions {
             viewer_ui: true,
             viewer_input: true,

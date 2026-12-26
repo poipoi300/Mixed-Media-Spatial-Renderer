@@ -4,8 +4,7 @@
 //!
 //! The passthrough tests move the real pointer and click with it, so they
 //! only run when asked, with nobody using the desktop:
-//! `cargo test -p desktop_windows --test win32_fixture_window -- --ignored`.
-#![cfg(windows)]
+//! `cargo test -p desktop_windows --test integration -- --ignored`.
 
 use std::ffi::c_void;
 use std::num::NonZeroIsize;

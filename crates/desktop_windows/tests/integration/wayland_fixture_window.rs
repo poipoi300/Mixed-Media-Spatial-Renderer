@@ -1,20 +1,18 @@
 //! Ignored fixture tests for outer Wayland windows. Each needs its own private
 //! headless compositor and must never run against a desktop session. Run each
-//! by exact name with `--ignored --exact`, with `DESKTOP_WINDOWS_ISOLATED_TEST=1`,
-//! a private `XDG_RUNTIME_DIR` holding the compositor socket in
-//! `WAYLAND_DISPLAY`, and no inherited `WAYLAND_SOCKET`:
+//! by exact name with `--test integration -- --ignored --exact`, with
+//! `DESKTOP_WINDOWS_ISOLATED_TEST=1`, a private `XDG_RUNTIME_DIR` holding the
+//! compositor socket in `WAYLAND_DISPLAY`, and no inherited `WAYLAND_SOCKET`:
 //!
-//! - `captures_and_focuses_niri_windows`: a nested niri with its `NIRI_SOCKET`
+//! - `wayland_fixture_window::captures_and_focuses_niri_windows`: a nested niri with its `NIRI_SOCKET`
 //!   in the private runtime dir, plus a private D-Bus session, PipeWire and
 //!   xdg-desktop-portal for its ScreenCast.
-//! - `captures_portable_wayland_toplevels`: headless Sway 1.12 or newer
+//! - `wayland_fixture_window::captures_portable_wayland_toplevels`: headless Sway 1.12 or newer
 //!   (`WLR_BACKENDS=headless`), without `NIRI_SOCKET`.
-//! - `declines_capture_without_portable_toplevel_source`: the same Sway with
+//! - `wayland_fixture_window::declines_capture_without_portable_toplevel_source`: the same Sway with
 //!   the `ext_foreign_toplevel_image_capture_source_manager_v1` global removed,
 //!   for example by an `LD_PRELOAD` shim around `wl_global_create` that calls
 //!   `wl_global_remove` on that interface.
-
-#![cfg(target_os = "linux")]
 
 use std::fs::File;
 use std::io::Write;
