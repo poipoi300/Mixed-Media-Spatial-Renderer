@@ -8254,7 +8254,11 @@ mod tests {
 
     #[test]
     fn replacement_decode_does_not_evict_before_it_is_ready() {
-        let mut state = ImageLoadingState::new(Vec::new(), 1, 2, 1024);
+        let one = billboard_surface_bytes(
+            UVec2::splat(BILLBOARD_UNKNOWN_SOURCE_SIDE),
+            BillboardTextureFormat::default(),
+        );
+        let mut state = ImageLoadingState::new(Vec::new(), one, 2, 1024);
         let resident = test_point(1, Vec3::Z * 100.0);
         state.loaded.insert(
             resident.image_id,
@@ -8274,21 +8278,23 @@ mod tests {
                 point: test_point(2, Vec3::Z * 5.0),
                 texture_limit: 64,
                 cancel: CancelToken::new(),
-                reserved_victims: Vec::new(),
+                reserved_victims: vec![1],
             },
         );
 
         assert_eq!(state.loaded.len(), 1);
         assert!(!state.cache_over_limit());
-        // The in-flight replacement is charged against the budget before it
-        // lands, so a burst of scheduling cannot overshoot on arrival.
-        assert_eq!(
-            state.committed_texture_bytes(),
-            2 * billboard_surface_bytes(
-                UVec2::splat(BILLBOARD_UNKNOWN_SOURCE_SIDE),
-                BillboardTextureFormat::default(),
-            )
-        );
+        assert_eq!(state.committed_texture_bytes(), one);
+        // Without the reservation this is a second image, so both must
+        // be charged even before the decode finishes.
+        state
+            .in_flight
+            .get_mut(&2)
+            .unwrap()
+            .reserved_victims
+            .clear();
+        assert_eq!(state.committed_texture_bytes(), 2 * one);
+        assert!(state.cache_over_limit());
     }
 
     /// Runs one `schedule_image_loads` pass with a `budget_mib` texture

@@ -1026,7 +1026,13 @@ fn build_app(
         .init_resource::<benchmark::BenchmarkRun>()
         .add_systems(
             Startup,
-            (setup_scene, disable_camera_msaa, setup_audio_playback).chain(),
+            (
+                resolve_texture_budget,
+                setup_scene,
+                disable_camera_msaa,
+                setup_audio_playback,
+            )
+                .chain(),
         )
         .add_systems(PostUpdate, (disable_camera_msaa, sync_billboard_mip_bias))
         // Between the menu reading this frame's presses and redrawing, so a
@@ -1491,6 +1497,19 @@ fn detect_billboard_texture_encoding(device: Option<&RenderDevice>) -> Billboard
     }
 }
 
+// Resolve once, before scene setup reads video positions from the same
+// settings resource and creates the initial atlas and session budgets.
+fn resolve_texture_budget(
+    mut scene: ResMut<ExplorerScene>,
+    mut settings: ResMut<MediaSettings>,
+    device: Option<Res<RenderDevice>>,
+) {
+    scene.texture_budget_mib = settings.launch_texture_budget(
+        (scene.texture_budget_mib != 0).then_some(scene.texture_budget_mib),
+        || graphics::memory::default_budget_mib(device.as_deref()),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn setup_scene(
     mut commands: Commands,
@@ -1505,7 +1524,7 @@ fn setup_scene(
     mut wall_materials: ResMut<Assets<FolderWallMaterial>>,
     mut color_materials: ResMut<Assets<ColorMaterial>>,
     mut images: ResMut<Assets<Image>>,
-    mut media_settings: ResMut<MediaSettings>,
+    media_settings: Res<MediaSettings>,
     windows: Query<&Window, With<PrimaryWindow>>,
     session: Option<Res<SessionStreamTask>>,
     mut base_setup: BaseAtlasSetup,
@@ -1586,10 +1605,7 @@ fn setup_scene(
     ));
     commands.insert_resource(billboard_axis_labels(&scene.projection.axis_labels));
     commands.insert_resource(scene_render_target);
-    let texture_budget_mib = media_settings.launch_texture_budget(
-        (scene.texture_budget_mib != 0).then_some(scene.texture_budget_mib),
-        || graphics::memory::default_budget_mib(render_device.as_deref()),
-    );
+    let texture_budget_mib = scene.texture_budget_mib;
     let slider_budget = texture_budget_mib as usize * 1024 * 1024;
     let mut loading = ImageLoadingState::new(
         scene.image_points.clone(),
