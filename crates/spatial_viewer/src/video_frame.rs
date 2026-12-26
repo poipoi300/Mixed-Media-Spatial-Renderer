@@ -471,7 +471,7 @@ mod tests {
             poster_filter(None),
             format!("scale=iw:ih:flags={CHROMA_FILTER},format=rgba")
         );
-        let layout = Layout::new(Planes::default(), 1, UVec2::ONE, 16);
+        let layout = Layout::new(Planes::default(), 1, UVec2::ONE, 8);
         let frame = layout.frame(UVec2::new(2, 1), vec![0, 0, 0, 255, 255, 255, 255, 255]);
         assert_eq!(frame.bytes, [188, 188, 188, 255]);
         assert_eq!(frame.displayed, UVec2::new(2, 1));
