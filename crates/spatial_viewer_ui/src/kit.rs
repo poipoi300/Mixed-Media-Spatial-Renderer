@@ -32,6 +32,8 @@ pub(crate) enum KeySize {
     /// A key inside a row, beside a value or a name.
     Row,
 }
+    /// A key that fills a cell of a table.
+    Cell,
 
 impl KeySize {
     pub(crate) const fn height(self) -> f32 {
@@ -41,6 +43,7 @@ impl KeySize {
             Self::Drawer => 26.0,
             Self::Row => SMALL_KEY_HEIGHT,
         }
+            Self::Cell => 22.0,
     }
 
     const fn padding(self) -> f32 {
@@ -48,6 +51,7 @@ impl KeySize {
             Self::Page | Self::Control => 12.0,
             Self::Drawer | Self::Row => 10.0,
         }
+            Self::Cell => 6.0,
     }
 
     /// The node of a key as wide as its label.
@@ -76,6 +80,33 @@ impl KeySize {
 }
 
 /// The − and + keys that step a number.
+/// A key button carrying `marker`, labelled by the text bundle `label`,
+/// which takes the key's ink and font.
+pub(crate) fn spawn_key(
+    parent: &mut ChildSpawnerCommands,
+    key: HudKey,
+    node: Node,
+    marker: impl Bundle,
+    label: impl Bundle,
+) -> Entity {
+    spawn_readout_key(parent, key, node, marker, (label, HudKeyLabel))
+}
+
+/// A key showing something its page keeps current, such as a binding, in the
+/// font and ink the page gives `readout`.
+pub(crate) fn spawn_readout_key(
+    parent: &mut ChildSpawnerCommands,
+    key: HudKey,
+    node: Node,
+    marker: impl Bundle,
+    readout: impl Bundle,
+) -> Entity {
+    parent
+        .spawn((Button, node, key, marker))
+        .with_child(readout)
+        .id()
+}
+
 pub(crate) fn spawn_step_keys<M: Bundle>(
     parent: &mut ChildSpawnerCommands,
     marker: impl Fn(Step) -> M,

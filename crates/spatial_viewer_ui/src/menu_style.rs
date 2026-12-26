@@ -867,20 +867,7 @@ pub(crate) fn key_node() -> Node {
     KeySize::Page.node()
 }
 
-/// A key button carrying `marker`, labelled by the text bundle `label`,
-/// which takes the key's ink and font.
-pub(crate) fn spawn_key(
-    parent: &mut ChildSpawnerCommands,
-    key: HudKey,
-    node: Node,
-    marker: impl Bundle,
-    label: impl Bundle,
-) -> Entity {
-    parent
-        .spawn((Button, node, key, marker))
-        .with_child((label, HudKeyLabel))
-        .id()
-}
+pub(crate) use crate::kit::spawn_key;
 
 /// A full-width raised menu key.
 pub(crate) fn spawn_menu_key(
