@@ -65,6 +65,17 @@ enum CaptureSource {
 }
 
 impl CaptureSession {
+    #[cfg(feature = "test-support")]
+    pub(crate) fn for_tests() -> Self {
+        Self(CaptureBackend::Worker {
+            state: Arc::new(CaptureState {
+                resizable: AtomicBool::new(true),
+                ..Default::default()
+            }),
+            worker: None,
+        })
+    }
+
     pub(crate) fn start(
         window: RawWindowId,
         options: &CaptureOptions,

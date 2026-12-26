@@ -82,6 +82,22 @@ pub struct WindowCapture {
     session: platform::CaptureSession,
 }
 
+#[cfg(all(feature = "test-support", target_os = "linux"))]
+impl WindowCapture {
+    /// A resize-capable capture whose frames are delivered by the test.
+    pub fn for_tests() -> Self {
+        Self {
+            mailbox: Arc::new(FrameMailbox::new(FramePacing::Native)),
+            session: platform::CaptureSession::for_tests(),
+        }
+    }
+
+    pub fn deliver_for_tests(&self, width: u32, height: u32) {
+        self.mailbox
+            .deliver(width, height, vec![0; width as usize * height as usize * 4]);
+    }
+}
+
 impl WindowCapture {
     pub fn start(window: WindowId, options: &CaptureOptions) -> Result<Self, Error> {
         let mailbox = Arc::new(FrameMailbox::new(options.pacing));

@@ -143,6 +143,7 @@ pub(crate) struct LiveWindow {
 
 #[derive(Clone, Copy)]
 struct PendingResize {
+    last_change: std::time::Duration,
     size: UVec2,
     // Undo supplies the final pose itself. Only a drag needs anchoring.
     edge: Option<IVec2>,
@@ -285,6 +286,7 @@ fn remove_window(
 }
 
 fn resize_live_windows(
+    clock: Res<Time<Real>>,
     mut requests: MessageReader<crate::window_frame::FrameResize>,
     mut windows: Query<(&mut LiveWindow, &mut WindowFrame)>,
 ) {
@@ -299,6 +301,7 @@ fn resize_live_windows(
         {
             Ok(size) => {
                 window.pending = Some(PendingResize {
+                    last_change: clock.elapsed(),
                     size: UVec2::from_array(size),
                     edge: Some(request.edge),
                 })
@@ -316,6 +319,7 @@ fn resize_live_windows(
 /// (the window closed). A window closing is the application's doing, not an
 /// arrangement step to undo.
 fn show_live_window_frames(
+    clock: Res<Time<Real>>,
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -341,10 +345,33 @@ fn show_live_window_frames(
         if limits != chrome.limits {
             chrome.limits = limits;
         }
-        let Some(frame) = window.capture.take_frame() else {
+        let frame = window.capture.take_frame();
+        let size = frame
+            .as_ref()
+            .map_or(window.frame_size, |f| UVec2::new(f.width, f.height));
+        let changed = size != window.frame_size;
+        // A client may snap to cells or ignore a request completely. Settle
+        // on the last image even when the client has stopped painting.
+        let edge = window.pending.and_then(|pending| pending.edge);
+        if let Some(pending) = &mut window.pending {
+            if changed {
+                pending.last_change = clock.elapsed();
+            }
+            let answered = frame.as_ref().is_some_and(|f| {
+                size == pending.size || f.configured_size == Some(pending.size.to_array())
+            });
+            if !chrome.resizing
+                && (answered
+                    || clock.elapsed() - pending.last_change
+                        >= std::time::Duration::from_millis(500))
+            {
+                window.pending = None;
+                arrangement.adopt_this_frame();
+            }
+        }
+        let Some(frame) = frame else {
             continue;
         };
-        let size = UVec2::new(frame.width, frame.height);
         // A fresh image per frame, as video frames do: the GPU copy of the
         // last one is dropped when this one is extracted.
         let image = images.add(Image::new(
@@ -362,10 +389,9 @@ fn show_live_window_frames(
             material.base_color = Color::WHITE;
             material.base_color_texture = Some(image);
         }
-        let changed = size != window.frame_size;
         if changed {
             let next = window_geometry(size);
-            if let Some(edge) = window.pending.and_then(|p| p.edge) {
+            if let Some(edge) = edge {
                 *pose = chrome.geometry.resized_pose(&next, edge, *pose);
                 for mut screen in &mut screens {
                     if screen.members.contains(&entity) {
@@ -379,22 +405,6 @@ fn show_live_window_frames(
             window.frame_size = size;
             chrome.geometry = next;
             *placeable = chrome.geometry.placeable();
-        }
-        if let Some(requested) = window.pending.map(|p| p.size) {
-            // niri may round a logical dimension by one physical pixel.
-            // A width-only reply must not unanchor a still-pending height.
-            let rounded = !window.id.is_embedded()
-                && size.x.abs_diff(requested.x) <= 1
-                && size.y.abs_diff(requested.y) <= 1;
-            if !chrome.resizing
-                && (size == requested
-                    || frame.configured_size == Some(requested.to_array())
-                    || rounded)
-            {
-                // Even a same-size commit can complete a rounded request.
-                window.pending = None;
-                arrangement.adopt_this_frame();
-            }
         }
     }
 }
@@ -478,11 +488,13 @@ mod tests {
         let pose = Transform::from_xyz(1.0, 2.0, 3.0);
         let restore = PendingResize {
             size: before,
+            last_change: default(),
             edge: None,
         };
         assert_eq!(restore.pose(after, pose), pose);
         let drag = PendingResize {
             size: before,
+            last_change: default(),
             edge: Some(IVec2::X),
         };
         assert_ne!(drag.pose(after, pose), pose);

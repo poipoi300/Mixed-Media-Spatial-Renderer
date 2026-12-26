@@ -240,6 +240,7 @@ impl GalleryRestore<'_, '_> {
 /// world, and anchors each where the record says. A window that cannot be
 /// started again is left out, and the user told why.
 pub(super) fn restore_window_arrangement(
+    clock: Res<Time<Real>>,
     mut commands: Commands,
     mut arrangement: ResMut<WindowArrangement>,
     mut notices: ResMut<ViewerNotices>,
@@ -329,6 +330,7 @@ pub(super) fn restore_window_arrangement(
                     // it against the request in flight, not the stale image.
                     Ok(size) => {
                         window.pending = Some(super::PendingResize {
+                            last_change: clock.elapsed(),
                             size: UVec2::from_array(size),
                             edge: None,
                         })
@@ -429,31 +431,6 @@ mod tests {
     }
 
     #[test]
-    fn resizing_a_docked_window_is_one_undo_step() {
-        use crate::arrangement_history::ArrangementHistory;
-        use crate::folders::ManualArrangement;
-        let mut windows = WindowArrangement::default();
-        let mut catalog = ManualArrangement::default();
-        let mut history = ArrangementHistory::default();
-        let mut layout = snapshot(["a", "b"], WindowAnchor::Pinned(Transform::IDENTITY));
-        windows.record(layout.clone());
-        history.record(&catalog, &windows);
-        layout.windows[1].size = UVec2::new(933, 623);
-        windows.record(layout.clone());
-        history.record(&catalog, &windows);
-        layout.windows[1].size = UVec2::new(928, 620);
-        windows.adopt_this_frame();
-        windows.record(layout);
-        history.record(&catalog, &windows);
-        assert!(history.undo(&mut catalog, &mut windows));
-        assert_eq!(
-            windows.restore.as_ref().unwrap().windows[1].size,
-            UVec2::new(640, 480)
-        );
-        assert!(!history.can_undo());
-    }
-
-    #[test]
     fn a_retitled_window_has_not_moved() {
         let pinned = WindowAnchor::Pinned(Transform::from_xyz(1.0, 2.0, 3.0));
         assert_eq!(
@@ -533,3 +510,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod resize_tests;
