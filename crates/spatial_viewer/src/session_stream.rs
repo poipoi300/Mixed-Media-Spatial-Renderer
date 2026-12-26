@@ -44,6 +44,7 @@ use crate::{
     background_work::CancelToken,
     base_atlas::{BaseAtlasRenderBridge, BaseBillboardAtlas},
     base_tile_loader::BaseTileLoader,
+    camera_look::angle_between,
     catalog_load::{
         apply_projection_to_scene, delta_preserves_layout, place_player,
         report_unknown_initial_controls, stabilize_streamed_projection_positions, CatalogLoadTask,
@@ -2412,6 +2413,9 @@ struct ReportedState {
     lend_gpu: bool,
 }
 
+/// The least turn from one frame to the next that counts as moving.
+const MOVING_RADIANS: f32 = 1e-3;
+
 impl ViewportCadence {
     fn update_motion(
         &mut self,
@@ -2424,7 +2428,7 @@ impl ViewportCadence {
             && (camera_input
                 || self.pose.is_some_and(|previous| {
                     previous.translation.distance_squared(pose.translation) > 0.000001
-                        || previous.rotation.dot(pose.rotation).abs() < 1.0 - f32::EPSILON
+                        || angle_between(previous.rotation, pose.rotation) > MOVING_RADIANS
                 }));
         self.pose = Some(*pose);
         if moving || !active {

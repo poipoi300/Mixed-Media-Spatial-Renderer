@@ -237,6 +237,19 @@ fn startup_snapshot(panel: ControlPanel, settled: bool) -> CatalogStreamEvent {
 }
 
 #[test]
+fn a_view_that_holds_still_does_not_move_whatever_the_length_of_its_rotation() {
+    let mut cadence = ViewportCadence::default();
+    // What rounding leaves of a rotation turned many times over.
+    let pose =
+        Transform::from_rotation(crate::camera_look::fly_camera_rotation(0.7, -0.3) * 0.999_99);
+    let at = Duration::from_millis;
+    cadence.update_motion(at(0), &pose, true, false);
+    assert!(!cadence.update_motion(at(16), &pose, true, false));
+    let turned = pose.with_rotation(Quat::from_rotation_y(0.01) * pose.rotation);
+    assert!(cadence.update_motion(at(32), &turned, true, false));
+}
+
+#[test]
 fn startup_controls_wait_for_the_plugin_panel() {
     let (mut app, sender) = startup_control_app(&[("shapes::radius", 40.0), ("shapes::nope", 1.0)]);
     let none = serde_json::json!([]);

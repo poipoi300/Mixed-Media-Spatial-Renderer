@@ -471,6 +471,7 @@ impl ScreenshotSweep {
         match self.motion {
             SweepMotion::Yaw(radians) => {
                 transform.rotate_y(radians);
+                transform.rotation = transform.rotation.normalize();
             }
             SweepMotion::Strafe(units) => {
                 let right = transform.rotation * Vec3::X;
@@ -1985,6 +1986,17 @@ mod tests {
         assert_eq!(summary["peak"], json!(30.0));
         assert_eq!(summary["median"], json!(20.0));
         assert_eq!(summary["samples"], json!(3));
+    }
+
+    #[test]
+    fn a_long_sweep_leaves_a_unit_rotation() {
+        let sweep = ScreenshotSweep::parse("yaw:0.5", 6000).unwrap();
+        let mut pose =
+            Transform::from_rotation(crate::camera_look::fly_camera_rotation(0.7, -0.3) * 1.000_01);
+        for _ in 0..sweep.frames {
+            sweep.step(&mut pose);
+            assert!((pose.rotation.length() - 1.0).abs() < 3e-7);
+        }
     }
 
     #[test]
