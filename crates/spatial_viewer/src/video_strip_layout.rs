@@ -1,7 +1,7 @@
 //! Geometry for video control strips.
 //!
-//! A strip is sized and positioned in screen space: a constant height in
-//! pixels, as wide as the part of its video's picture inside the window but
+//! A strip is sized and positioned in screen space: a constant height in the
+//! desktop's pixels, whatever the size of the interface, as wide as the part of its video's picture inside the window but
 //! never too narrow to use, along the bottom of that part and centered on it.
 //! It lies over a picture large enough for it and hangs under a smaller one,
 //! so it never hides one. It lives in the world: it is placed on a
@@ -159,8 +159,9 @@ pub(crate) fn place_morph_strip(
     camera_transform: &Transform,
     near: f32,
     window_size: Vec2,
+    ui_scale: f32,
 ) -> Option<StripPlacement> {
-    let strip = morph_strip(window_size)?;
+    let strip = morph_strip(window_size, ui_scale)?;
     place_on_plane(
         camera,
         camera_transform,
@@ -171,12 +172,15 @@ pub(crate) fn place_morph_strip(
 }
 
 /// Use the space between the dock and gizmo. On narrow windows move
-/// above both so the controls remain readable and accept the pointer.
-fn morph_strip(window: Vec2) -> Option<Rect> {
+/// above both so the controls remain readable and accept the pointer. The
+/// interface is `ui_scale` times the size of the window's pixels.
+fn morph_strip(window: Vec2, ui_scale: f32) -> Option<Rect> {
     use spatial_viewer_ui::{hud_dock_rect, hud_gizmo_rect, hud_safe_frame, HUD_INSET};
-    let mut area = hud_safe_frame(window).inflate(-HUD_INSET);
-    let dock = hud_dock_rect(window);
-    let gizmo = hud_gizmo_rect(window);
+    let interface = window / ui_scale;
+    let scaled = |rect: Rect| Rect::from_corners(rect.min * ui_scale, rect.max * ui_scale);
+    let mut area = scaled(hud_safe_frame(interface).inflate(-HUD_INSET));
+    let dock = scaled(hud_dock_rect(interface));
+    let gizmo = hud_gizmo_rect(interface).map(scaled);
     let left = dock.max.x + STRIP_WINDOW_MARGIN;
     let right = gizmo.map_or(area.max.x, |g| g.min.x - STRIP_WINDOW_MARGIN);
     if right - left >= MORPH_ROW_MIN_WIDTH {
@@ -599,14 +603,19 @@ mod tests {
             Vec2::new(800.0, 600.0),
             Vec2::new(420.0, 750.0),
         ] {
-            let strip = morph_strip(window).unwrap();
-            assert_inside(strip, Rect::from_corners(Vec2::ZERO, window));
-            assert!(strip
-                .intersect(spatial_viewer_ui::hud_dock_rect(window))
-                .is_empty());
-            assert!(strip
-                .intersect(spatial_viewer_ui::hud_gizmo_rect(window).unwrap())
-                .is_empty());
+            for ui_scale in [0.75, 1.0, 2.0] {
+                // The same interface, so a window that much larger.
+                let strip = morph_strip(window * ui_scale, ui_scale).unwrap();
+                assert_eq!(strip.height(), STRIP_HEIGHT);
+                let strip = Rect::from_corners(strip.min / ui_scale, strip.max / ui_scale);
+                assert_inside(strip, Rect::from_corners(Vec2::ZERO, window));
+                assert!(strip
+                    .intersect(spatial_viewer_ui::hud_dock_rect(window))
+                    .is_empty());
+                assert!(strip
+                    .intersect(spatial_viewer_ui::hud_gizmo_rect(window).unwrap())
+                    .is_empty());
+            }
         }
     }
 

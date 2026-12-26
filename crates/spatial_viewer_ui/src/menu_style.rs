@@ -62,7 +62,8 @@ pub struct ActiveMenuSlider {
     /// The held slider was hidden or disabled: nothing drags until the button
     /// is released.
     let_go: bool,
-    /// The captured track's left edge and width, in window pixels.
+    /// The captured track's left edge and width, in rendered pixels: dragging
+    /// the UI size changes the window's others.
     track: Option<(f32, f32)>,
     /// Where the pointer last was across that track, unclamped.
     fraction: Option<f32>,
@@ -1284,7 +1285,10 @@ fn sync_active_menu_slider(
     sliders: CapturableSliderQuery,
     ends: Query<(&Interaction, &ChildOf), With<SliderEnd>>,
 ) {
-    let cursor = windows.single().ok().and_then(Window::cursor_position);
+    let cursor = windows
+        .single()
+        .ok()
+        .and_then(Window::physical_cursor_position);
     let left_held = mouse_buttons
         .as_deref()
         .is_some_and(|buttons| buttons.pressed(MouseButton::Left));
@@ -1344,7 +1348,10 @@ fn sync_active_menu_slider(
     for (entity, interaction, _, node, transform, _) in &sliders {
         if (*interaction == Interaction::Pressed || pressed_end == Some(entity)) && usable(entity) {
             let rect = drawn_rect(node, transform);
-            let track = (rect.width() > 0.0).then(|| (rect.min.x, rect.width()));
+            let track = (rect.width() > 0.0).then(|| {
+                let scale = node.inverse_scale_factor();
+                (rect.min.x / scale, rect.width() / scale)
+            });
             *active = ActiveMenuSlider {
                 entity: Some(entity),
                 track,
@@ -1844,6 +1851,26 @@ mod tests {
             .clear();
         *app.world_mut().get_mut::<Interaction>(slider).unwrap() = Interaction::None;
         assert_eq!(value(&mut app), None);
+    }
+
+    /// Dragging the UI size changes the window's scale under the pointer. The
+    /// value still goes only where the pointer does.
+    #[test]
+    fn a_held_slider_keeps_its_value_when_the_interface_scales() {
+        let (mut app, _) = held_slider();
+        for scale in [2.0, 0.75, 1.35] {
+            let world = app.world_mut();
+            let mut windows = world.query_filtered::<&mut Window, With<PrimaryWindow>>();
+            let mut window = windows.single_mut(world).unwrap();
+            window.resolution.set_scale_factor(scale);
+            for _ in 0..3 {
+                close(value(&mut app), 0.25);
+            }
+            // 200 rendered pixels in, half along the track as it was pressed.
+            point_at(&mut app, 200.0 / scale);
+            close(value(&mut app), 0.5);
+            point_at(&mut app, 150.0 / scale);
+        }
     }
 
     /// A needle at rest at either end is drawn half past the slider's

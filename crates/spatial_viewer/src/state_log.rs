@@ -25,8 +25,8 @@ use serde_json::{json, Value};
 use spatial_viewer_ui::discovery_panel::review::{ReviewTileSlot, ReviewTileThumbImage};
 use spatial_viewer_ui::discovery_panel::{OriginalLoadStatus, PreviewTextureBank};
 use spatial_viewer_ui::{
-    BillboardFacingAxis, BillboardFacingSettings, BillboardStats, DiscoverInWorld, PauseMenuState,
-    SearchControls, TextEntry, TextEntryTarget, UiInputCapture, ViewerUiButton,
+    BillboardFacingAxis, BillboardFacingSettings, BillboardStats, DiscoverInWorld, InterfaceScale,
+    PauseMenuState, SearchControls, TextEntry, TextEntryTarget, UiInputCapture, ViewerUiButton,
     WindowKeyboardFocus,
 };
 
@@ -164,10 +164,14 @@ fn placed_rect(pose: &GlobalTransform, rect: Rect) -> [Vec3; 4] {
     .map(|(x, y)| pose.transform_point(Vec3::new(x, y, 0.0)))
 }
 
-/// Projects world points to logical window pixels.
+/// Projects world points to the desktop's pixels in the window, which are what
+/// a script points with, whatever the size of the interface.
 #[derive(Clone, Copy)]
 struct Lens<'a> {
-    window: &'a Window,
+    /// The window's size.
+    size: Vec2,
+    /// How many of those pixels an interface pixel is.
+    ui: f32,
     camera: &'a Camera,
     pose: &'a GlobalTransform,
 }
@@ -177,7 +181,7 @@ impl Lens<'_> {
     fn pixel(&self, point: Vec3) -> Option<Vec2> {
         let viewport = self.camera.logical_viewport_size()?;
         let pixel = self.camera.world_to_viewport(self.pose, point).ok()?;
-        Some(pixel / viewport * self.window.resolution.size())
+        Some(pixel / viewport * self.size)
     }
 
     /// The corners on screen: a quad's own, or the box around several sides.
@@ -204,7 +208,6 @@ impl Lens<'_> {
 
     /// Whether any part of the window may show it.
     fn shows(&self, outline: &[Vec2; 4]) -> bool {
-        let size = self.window.resolution.size();
         let low = outline
             .iter()
             .copied()
@@ -215,7 +218,7 @@ impl Lens<'_> {
             .copied()
             .reduce(Vec2::max)
             .unwrap_or_default();
-        high.cmpgt(Vec2::ZERO).all() && low.cmplt(size).all()
+        high.cmpgt(Vec2::ZERO).all() && low.cmplt(self.size).all()
     }
 }
 
@@ -654,7 +657,7 @@ impl Interface<'_, '_> {
         .map(|corner| corner * node.inverse_scale_factor());
         let discover = self.discover_camera.single().ok();
         if discover.is_none() || target.and_then(ComputedUiTargetCamera::get) != discover {
-            return Some((corners, false));
+            return Some((corners.map(|corner| corner * lens.ui), false));
         }
         let (gallery, size) = (gallery?, self.discover_world.as_deref()?.size.as_vec2());
         let [Some(a), Some(b), Some(c), Some(d)] = corners.map(|corner| {
@@ -834,6 +837,7 @@ pub(crate) fn write_state_log(
     frame: Res<FrameCount>,
     time: Res<Time<Real>>,
     window: Query<&Window, With<PrimaryWindow>>,
+    interface_scale: Res<InterfaceScale>,
     camera: Query<(&Camera, &GlobalTransform), With<FlyCamera>>,
     pointer: Res<ScenePointer>,
     buttons: Res<ButtonInput<MouseButton>>,
@@ -845,7 +849,8 @@ pub(crate) fn write_state_log(
         return;
     };
     let lens = Lens {
-        window,
+        size: interface_scale.desktop_size(window),
+        ui: interface_scale.ui(),
         camera,
         pose,
     };
@@ -881,7 +886,7 @@ pub(crate) fn write_state_log(
         (
             "window",
             json!({
-                "size": pixel(window.resolution.size()),
+                "size": pixel(lens.size),
                 "focused": window.focused,
             }),
         ),
@@ -899,7 +904,7 @@ pub(crate) fn write_state_log(
         (
             "pointer",
             json!({
-                "at": pointer.cursor().map(pixel),
+                "at": pointer.cursor().map(|cursor| pixel(cursor * lens.ui)),
                 "owner": owner,
                 "name": name,
                 "under": under,

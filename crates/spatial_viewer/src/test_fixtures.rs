@@ -345,6 +345,7 @@ pub(crate) fn scene_app_with(scene: ExplorerScene) -> App {
         .init_resource::<UiInputCapture>()
         .init_resource::<PauseMenuState>()
         .init_resource::<HudVisibility>()
+        .init_resource::<spatial_viewer_ui::InterfaceScale>()
         .init_resource::<ControlPanelState>()
         .init_resource::<RenderResolutionSettings>()
         .init_resource::<BillboardFacingSettings>()

@@ -59,6 +59,9 @@ pub enum TextEntryTarget {
     /// A command to launch inside the built-in Wayland session on the Windows
     /// pause screen. Enter submits and launches it.
     SessionCommand,
+    /// The UI size on the General page. Enter, Tab and an outside click hand it
+    /// over and end the edit.
+    UiSize,
     /// One of the six semantic target axis pole fields (`0..6`: X−, X+, Y−, Y+,
     /// Z−, Z+) on the Discover screen. Enter commits while keeping focus, an
     /// outside click commits on blur, Tab / Shift+Tab cycles through `0..6`
@@ -138,6 +141,7 @@ impl TextEntryTarget {
             | Self::PluginSpec
             | Self::PluginSurface
             | Self::SessionCommand
+            | Self::UiSize
             | Self::DiscoveryQuery => true,
             Self::Search | Self::TargetPole(_) => false,
         }
@@ -153,6 +157,7 @@ impl TextEntryTarget {
             | Self::PluginSpec
             | Self::PluginSurface
             | Self::SessionCommand
+            | Self::UiSize
             | Self::TargetPole(_)
             | Self::DiscoveryQuery => true,
             Self::ControlsFilter => false,
@@ -162,7 +167,7 @@ impl TextEntryTarget {
     /// Whether a pointer press outside this field's box commits its draft
     /// instead of cancelling it (Escape remains the cancel path).
     fn commits_on_blur(self) -> bool {
-        matches!(self, Self::TargetPole(_))
+        matches!(self, Self::TargetPole(_) | Self::UiSize)
     }
 
     fn max_chars(self) -> usize {
@@ -171,7 +176,7 @@ impl TextEntryTarget {
             Self::PluginField | Self::SourceField => MAX_PLUGIN_CHARS,
             Self::PluginSurface => MAX_PLUGIN_SURFACE_CHARS,
             Self::TargetPole(_) => MAX_TARGET_POLE_CHARS,
-            Self::FolderName | Self::Search | Self::ControlsFilter => MAX_CHARS,
+            Self::FolderName | Self::Search | Self::ControlsFilter | Self::UiSize => MAX_CHARS,
         }
     }
 }
@@ -291,6 +296,7 @@ impl TextEntry {
             | TextEntryTarget::PluginSpec
             | TextEntryTarget::ControlsFilter
             | TextEntryTarget::SessionCommand
+            | TextEntryTarget::UiSize
             | TextEntryTarget::DiscoveryQuery => true,
             TextEntryTarget::FolderName
             | TextEntryTarget::Search
@@ -304,7 +310,11 @@ impl TextEntry {
     /// as it is typed has handed it over already.
     pub(crate) fn leave_with_tab(&mut self) {
         match self.editing {
-            Some(TextEntryTarget::PluginField | TextEntryTarget::PluginSpec) => self.submit(),
+            Some(
+                TextEntryTarget::PluginField
+                | TextEntryTarget::PluginSpec
+                | TextEntryTarget::UiSize,
+            ) => self.submit(),
             _ if self.is_left_with_tab() => self.cancel(),
             _ => {}
         }

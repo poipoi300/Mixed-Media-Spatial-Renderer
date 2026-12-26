@@ -56,13 +56,13 @@ use spatial_viewer_ui::{
     BillboardFacingSettings, BillboardStats, BindingEditor, CameraMode, ContextMenuPlugin,
     ContextMenuSystems, ControlInput, ControlInputState, ControlPanelState, ControlsSheetState,
     DebugSettings, DownloadSettings, EditControls, ExperimentalSettings, ExperimentalStatus,
-    ExperimentalTonemapping, FolderControls, FontSettings, HudVisibility, LookCrosshair,
-    MenuCombobox, MenuFocus, NavigationRequest, NavigationSettings, NavigationTargets,
-    PauseMenuState, PauseScreen, PerformanceMetrics, PlaybackSettings, PluginKeyboardFocus,
-    PluginUiEvent, PluginUiEvents, PluginsPanel, RenderResolutionSettings, ScoreHudState,
-    SearchControls, SelectionBox, SessionHudState, SourcesForm, StartMenuState, TextEntry,
-    TextEntryTarget, TypingFocus, UiInputCapture, ViewSettings, ViewerNotices,
-    DEFAULT_SPLAT_FILL_RADIUS, DEFAULT_SPLAT_GAUSSIANS_PER_PIXEL,
+    ExperimentalTonemapping, FolderControls, FontSettings, HudVisibility, InterfaceScale,
+    LookCrosshair, MenuCombobox, MenuFocus, NavigationRequest, NavigationSettings,
+    NavigationTargets, PauseMenuState, PauseScreen, PerformanceMetrics, PlaybackSettings,
+    PluginKeyboardFocus, PluginUiEvent, PluginUiEvents, PluginsPanel, RenderResolutionSettings,
+    ScoreHudState, SearchControls, SelectionBox, SessionHudState, SourcesForm, StartMenuState,
+    TextEntry, TextEntryTarget, TypingFocus, UiInputCapture, UiSize, ViewSettings, ViewerNotices,
+    DEFAULT_SPLAT_FILL_RADIUS, DEFAULT_SPLAT_GAUSSIANS_PER_PIXEL, MIN_INTERFACE_SIZE,
 };
 
 #[cfg(test)]
@@ -385,8 +385,6 @@ const TELEPORT_MIN_ADVANCE_FACTOR: f32 = 0.25;
 /// previous arrow-key teleport is considered stale; anything the fly camera,
 /// gizmo, or focus buttons do moves the camera far more than this.
 const TELEPORT_ANCHOR_POSITION_EPSILON_SQUARED: f32 = 0.0001;
-const MIN_WINDOW_WIDTH: f32 = 960.0;
-const MIN_WINDOW_HEIGHT: f32 = 540.0;
 /// Threads left for everything that is not a media decode: rendering,
 /// systems, and Bevy's own parallel work. The async-compute pool is sized
 /// from the decode budget but never at the expense of this many cores.
@@ -437,8 +435,8 @@ fn viewer_default_plugins(decode_budget: usize, render_plugin: RenderPlugin) -> 
                 title: "Mixed Media Spatial Renderer".to_owned(),
                 resolution: (1600u32, 1000u32).into(),
                 resize_constraints: WindowResizeConstraints {
-                    min_width: MIN_WINDOW_WIDTH,
-                    min_height: MIN_WINDOW_HEIGHT,
+                    min_width: MIN_INTERFACE_SIZE.x,
+                    min_height: MIN_INTERFACE_SIZE.y,
                     ..default()
                 },
                 ..default()
@@ -758,6 +756,7 @@ fn build_app(
             view: ViewSettings::default(),
             downloads: DownloadSettings::default(),
             font: FontSettings::default(),
+            ui_size: UiSize::default(),
         }
     } else {
         MediaSettings::load()
@@ -881,6 +880,8 @@ fn build_app(
         .insert_resource(settings.view)
         .insert_resource(settings.downloads)
         .insert_resource(settings.font)
+        .insert_resource(settings.ui_size)
+        .init_resource::<InterfaceScale>()
         .insert_resource(settings.media.graphics().with_launch_solari(args.solari))
         .insert_resource(args.scenery(settings.media.scenery()))
         .init_resource::<HudVisibility>()
@@ -1104,6 +1105,10 @@ fn build_app(
         // Before anything reads input as actions, so double-taps and the
         // actions that toggle are current for the whole frame.
         .add_systems(PreUpdate, read_controls())
+        .add_systems(
+            First,
+            spatial_viewer_ui::apply_ui_size.after(bevy::ecs::message::MessageUpdateSystems),
+        )
         .init_resource::<performance::FrameStageProbe>()
         // Clears the previous frame's stamps before recording this one, so
         // the probe measures a single frame whether or not anything is
@@ -1159,6 +1164,7 @@ fn build_app(
                         spatial_viewer_ui::handle_graphics_buttons,
                         handle_font_settings_buttons,
                         handle_audio_buttons,
+                        spatial_viewer_ui::handle_ui_size_controls,
                     ),
                     (handle_animation_buttons, handle_experimental_buttons).chain(),
                     // Typing reaches the URL draft before the buttons read it.
@@ -1393,7 +1399,11 @@ fn build_app(
                 update_performance_text,
                 update_resolution_text,
                 spatial_viewer_ui::update_graphics_ui,
-                update_font_settings_ui,
+                (
+                    update_font_settings_ui,
+                    spatial_viewer_ui::update_ui_size_text,
+                )
+                    .chain(),
                 update_audio_text,
                 update_animation_text,
                 update_experimental_text,
@@ -2787,12 +2797,13 @@ fn enforce_min_window_size(mut windows: Query<&mut Window, With<PrimaryWindow>>)
     };
     let width = window.resolution.width();
     let height = window.resolution.height();
-    if width >= MIN_WINDOW_WIDTH && height >= MIN_WINDOW_HEIGHT {
+    if width >= MIN_INTERFACE_SIZE.x && height >= MIN_INTERFACE_SIZE.y {
         return;
     }
-    window
-        .resolution
-        .set(width.max(MIN_WINDOW_WIDTH), height.max(MIN_WINDOW_HEIGHT));
+    window.resolution.set(
+        width.max(MIN_INTERFACE_SIZE.x),
+        height.max(MIN_INTERFACE_SIZE.y),
+    );
 }
 
 /// The pause key steps back one thing at a time: an open right-click menu
@@ -4646,6 +4657,7 @@ mod tests {
             .init_resource::<TextEntry>()
             .init_resource::<SelectionState>()
             .init_resource::<RenderResolutionSettings>()
+            .init_resource::<UiSize>()
             .init_resource::<AudioSettings>()
             .init_resource::<PlaybackSettings>()
             .init_resource::<ViewSettings>()

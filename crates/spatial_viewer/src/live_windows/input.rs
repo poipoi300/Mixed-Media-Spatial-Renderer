@@ -27,7 +27,8 @@ use desktop_windows::{
     ScanCode, WindowId,
 };
 use spatial_viewer_ui::{
-    Action, ContextMenu, ControlInput, PauseMenuState, TextEntry, UiInputCapture, ViewerNotices,
+    Action, ContextMenu, ControlInput, InterfaceScale, PauseMenuState, TextEntry, UiInputCapture,
+    ViewerNotices,
 };
 
 use super::menu::{window_menu_model, LiveWindowMenuCommand, LiveWindowMenuTarget};
@@ -136,6 +137,7 @@ pub(super) fn follow_scene_pointer(
     passthrough: Res<LivePassthrough>,
     right_drag: Res<RightDragCursorState>,
     host: Query<(&Window, &CursorOptions), With<PrimaryWindow>>,
+    interface_scale: Res<InterfaceScale>,
     pointer: Res<ScenePointer>,
     windows: Query<&LiveWindow>,
     mut capture: ResMut<UiInputCapture>,
@@ -163,7 +165,7 @@ pub(super) fn follow_scene_pointer(
         session.notify_host_pointer(
             physical_pos,
             [size.x, size.y],
-            f64::from(window.scale_factor()),
+            f64::from(interface_scale.desktop()),
         );
     }
     let over_window = window_holds_pointer || window_content(&pointer, &windows).is_some();

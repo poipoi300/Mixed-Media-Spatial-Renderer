@@ -480,6 +480,16 @@ advance table (bundled or dynamically loaded system font) and reserves wide
 (~1 em), emoji (~1.25 em), and zero-width combining advances for fallback
 characters.
 
+**General > Display > UI size** (75% to 200%, saved as `ui_size_percent` in
+`media_settings.json`) multiplies the desktop's own scale. `ui_size.rs` makes
+the product the window's scale factor, so a logical pixel of the window *is* an
+interface pixel for layout, pointer and placement alike. What is drawn in the
+scene works in rendered pixels and keeps its size; the few parts that need the
+desktop's pixels (video strips, input for live windows, the state log) take
+them from `InterfaceScale`. A size is only shown as far as the window still
+holds the 960 by 540 pixels the interface is made for, so no choice can put
+the setting itself out of reach, and a larger window shows more of it.
+
 Menus are used from the keyboard through one focus (`focus.rs` in
 `spatial_viewer_ui`). A list, page or dialog takes part by carrying a
 `FocusRegion`, whose order says when Tab gets to it. Any button, switch, text

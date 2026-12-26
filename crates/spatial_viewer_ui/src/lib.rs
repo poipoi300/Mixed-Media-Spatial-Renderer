@@ -49,6 +49,10 @@ mod input_bindings;
 mod kit;
 mod layout_audit;
 pub use layout_audit::{LayoutAudit, LayoutFault, LayoutFaultKind};
+pub use ui_size::{
+    apply_ui_size, handle_ui_size_controls, update_ui_size_text, InterfaceScale, UiSize,
+    MIN_INTERFACE_SIZE,
+};
 mod look_crosshair;
 #[cfg(test)]
 mod menu_layout_tests;
@@ -91,6 +95,7 @@ pub use tile_grid::{
 };
 #[cfg(test)]
 mod ui_audit;
+mod ui_size;
 mod windows_page;
 
 pub use animations_panel::{
@@ -1114,6 +1119,9 @@ pub enum ViewerUiButton {
     /// Opens the camera mode combobox on the controls sheet.
     CameraModeOpen,
     SetAudioVolumeFromSlider,
+    SetUiSizeFromSlider,
+    UiSizeEdit,
+    ResetUiSize,
     ToggleRememberPlaybackPosition,
     ToggleRememberCamera,
     SaveDownloadsToDownloadsFolder,
@@ -1238,6 +1246,9 @@ pub enum ViewerUiText {
     CameraModeValue,
     CameraModeDescription,
     AudioVolumeSummary,
+    UiSizeValue,
+    /// What is shown of a UI size too large for the window.
+    UiSizeNote,
     RememberPlaybackPositionMark,
     RememberCameraMark,
     DownloadDestinationSummary,
@@ -1356,6 +1367,7 @@ pub enum ViewerUiPanel {
     Components(ComponentsPart),
     ResolutionScaleFill,
     AudioVolumeFill,
+    UiSizeFill,
     AnimationScaleFill,
     SourceRow(usize),
     /// A part of the source type picker.
@@ -3460,12 +3472,14 @@ pub fn update_settings_sliders(
     pause_menu: Res<PauseMenuState>,
     render_resolution: Res<RenderResolutionSettings>,
     audio_settings: Res<AudioSettings>,
+    ui_size: Res<UiSize>,
     added: Query<(), Added<ViewerUiPanel>>,
     mut panel_query: UiPanelQuery,
 ) {
     let changed = pause_menu.is_changed()
         || render_resolution.is_changed()
         || audio_settings.is_changed()
+        || ui_size.is_changed()
         || !added.is_empty();
     if !changed || !pause_menu.shows(PauseScreen::Settings) {
         return;
@@ -3474,6 +3488,7 @@ pub fn update_settings_sliders(
         let percent = match panel {
             ViewerUiPanel::ResolutionScaleFill => render_resolution.slider_percent(),
             ViewerUiPanel::AudioVolumeFill => audio_settings.slider_percent(),
+            ViewerUiPanel::UiSizeFill => ui_size.slider_percent(),
             _ => continue,
         };
         set_field(&mut node, |node| &mut node.width, Val::Percent(percent));
@@ -3988,6 +4003,7 @@ fn spawn_settings_trays(settings: &mut ChildSpawnerCommands) {
     graphics_panel::spawn_graphics_tray(settings);
     spawn_tray(settings, Some("Display")).with_children(|tray| {
         spawn_settings_font_row(tray);
+        ui_size::spawn_ui_size_row(tray);
     });
     spawn_tray(settings, Some("Sound")).with_children(|tray| {
         spawn_settings_slider(
@@ -5079,6 +5095,7 @@ mod tests {
         app.init_resource::<DownloadSettings>();
         app.insert_resource(RenderResolutionSettings::default());
         app.insert_resource(AudioSettings::default());
+        app.init_resource::<UiSize>();
         app.insert_resource(PlaybackSettings::default());
         app.insert_resource(StartMenuState::default());
         app.init_resource::<TextEntry>();
@@ -5475,6 +5492,8 @@ mod tests {
         let mut app = App::new();
         app.init_resource::<PlaybackSettings>()
             .init_resource::<AudioSettings>()
+            .init_resource::<UiSize>()
+            .init_resource::<InterfaceScale>()
             .init_resource::<ViewSettings>()
             .init_resource::<DownloadSettings>()
             .init_resource::<ControlPanelState>()
@@ -5976,6 +5995,8 @@ mod tests {
         .init_resource::<PauseMenuState>()
         .init_resource::<RenderResolutionSettings>()
         .init_resource::<AudioSettings>()
+        .init_resource::<UiSize>()
+        .init_resource::<InterfaceScale>()
         .init_resource::<PlaybackSettings>()
         .init_resource::<ViewSettings>()
         .init_resource::<DownloadSettings>()
@@ -6017,6 +6038,7 @@ mod tests {
                 update_performance_text,
                 update_resolution_text,
                 update_audio_text,
+                update_ui_size_text,
                 update_animation_text,
                 update_experimental_text,
                 update_start_text,
@@ -6651,6 +6673,8 @@ mod tests {
         .init_resource::<PauseMenuState>()
         .init_resource::<RenderResolutionSettings>()
         .init_resource::<AudioSettings>()
+        .init_resource::<UiSize>()
+        .init_resource::<InterfaceScale>()
         .add_systems(Startup, |mut commands: Commands| {
             spawn_viewer_ui(&mut commands);
         })
