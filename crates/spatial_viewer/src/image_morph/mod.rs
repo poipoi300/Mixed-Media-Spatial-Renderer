@@ -216,7 +216,7 @@ impl ImageMorph {
                     distance,
                 })
             })
-            .min_by(|left, right| left.distance.total_cmp(&right.distance))
+            .min_by(BillboardHit::order)
     }
 
     fn activity(&self) -> MorphActivity {

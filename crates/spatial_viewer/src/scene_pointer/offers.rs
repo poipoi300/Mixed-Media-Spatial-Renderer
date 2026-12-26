@@ -1,6 +1,8 @@
 //! What the scene itself offers the pointer: every [`PointerSurface`], and
 //! the catalog's pictures and folders.
 
+use std::cmp::Ordering;
+
 use bevy::prelude::*;
 
 use super::{PointerHit, PointerLayer, PointerOffers, PointerSurface, PointerTarget, Region};
@@ -131,6 +133,15 @@ pub(crate) struct BillboardHit {
     pub(crate) distance: f32,
 }
 
+impl BillboardHit {
+    /// Nearest first, and at the same distance in the order of
+    /// [`PointerTarget`].
+    pub(crate) fn order(&self, other: &Self) -> Ordering {
+        let by_distance = self.distance.total_cmp(&other.distance);
+        by_distance.then(self.image_id.cmp(&other.image_id))
+    }
+}
+
 /// Nearest visible billboard (image or video) whose picture is under the
 /// ray. The see-through letterbox padding around a picture is not part of
 /// it, so it neither takes the pointer nor shields what lies behind.
@@ -151,10 +162,7 @@ fn nearest_billboard_hit(
                 distance,
             })
         })
-        .min_by(|left, right| {
-            let by_id = || left.image_id.cmp(&right.image_id);
-            left.distance.total_cmp(&right.distance).then_with(by_id)
-        })
+        .min_by(BillboardHit::order)
 }
 
 /// As [`nearest_billboard_hit`], but among all items while a morph shows them,
@@ -172,5 +180,5 @@ pub(crate) fn nearest_picture_hit(
     [loaded, morphed]
         .into_iter()
         .flatten()
-        .min_by(|left, right| left.distance.total_cmp(&right.distance))
+        .min_by(BillboardHit::order)
 }

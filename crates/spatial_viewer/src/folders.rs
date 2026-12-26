@@ -909,7 +909,13 @@ impl FolderScene {
             ) else {
                 continue;
             };
-            if nearest.is_none_or(|(distance, _)| enter < distance) {
+            // At the same distance in the order of `PointerTarget`: before a
+            // picture, and folders by their keys.
+            let is_first = |(distance, other): (f32, Option<usize>)| {
+                let before = other.is_none_or(|other| folder.key < self.folders[other].key);
+                enter < distance || enter == distance && before
+            };
+            if nearest.is_none_or(is_first) {
                 nearest = Some((enter, Some(index)));
             }
         }
@@ -3436,6 +3442,28 @@ mod tests {
             None
         );
         assert_eq!(pressed_folder(&open.folders, origin, toward, None), None);
+    }
+
+    #[test]
+    fn of_folders_and_a_picture_at_the_same_distance_the_same_one_is_pressed() {
+        let cubes = ["a", "b"].map(|name| {
+            let key = FolderKey::group(name);
+            FolderScene::closed_cube(key, Vec3::NEG_Z * 10.0, 2.0)
+        });
+        for order in [[0, 1], [1, 0]] {
+            let folders = order.map(|cube| cubes[cube].folders[0].clone());
+            let scene = FolderScene {
+                folders: folders.into(),
+                ..default()
+            };
+            for picture_hit in [None, Some((9, 9.0))] {
+                assert_eq!(
+                    pressed_folder(&scene, Vec3::ZERO, Vec3::NEG_Z, picture_hit),
+                    Some(FolderKey::group("a")),
+                    "in the order {order:?}, with a picture at {picture_hit:?}"
+                );
+            }
+        }
     }
 
     #[test]
