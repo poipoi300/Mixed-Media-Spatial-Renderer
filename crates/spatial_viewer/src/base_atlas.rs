@@ -99,9 +99,25 @@ pub const MIN_MID_TILES_TO_ENABLE: usize = 256;
 /// Live `Texture VRAM` slider settle delay before resizing GPU `Texture2DArray`
 /// layers (bypassed immediately for GPU yield `budget == 0` or Mid disable).
 pub const BUDGET_SLIDER_DEBOUNCE_SECS: f64 = 0.45;
-/// Limit unused Mid capacity to less than two layers (43 MiB) while
-/// amortizing the GPU copy for larger working sets.
-const MID_GROWTH_LAYERS: u32 = 2;
+/// Grow by half the current array, starting with two layers. A copy keeps
+/// the old array live, so only spend the measured headroom left after it.
+fn next_mid_layers(
+    current: u32,
+    cap: u32,
+    bytes_per_layer: usize,
+    room: Option<usize>,
+) -> Result<u32, usize> {
+    let target = (current + current.div_ceil(2).max(2)).min(cap);
+    if let Some(bytes) = room {
+        let available = (bytes / bytes_per_layer).saturating_sub(current as usize);
+        if available <= current as usize {
+            return Err((current + target) as usize * bytes_per_layer);
+        }
+        return Ok(available.min(target as usize) as u32);
+    }
+    Ok(target)
+}
+
 /// Maximum Tier-0 tile uploads flushed to the GPU in one frame (~2.7 MiB/frame
 /// at 10.7 KiB/tile — hydrates 9k cached tiles in ~0.6s at 60Hz / ~0.15s at
 /// 240Hz without spiking frame staging bandwidth).
@@ -3055,22 +3071,12 @@ impl BaseBillboardAtlas {
         if !self.active || self.mid_allocated_layers >= self.mid_max_layers_cap {
             return Ok(false);
         }
-        let next_step = self.mid_allocated_layers + MID_GROWTH_LAYERS;
-        let target_layers = next_step.min(self.mid_max_layers_cap);
-        if target_layers <= self.mid_allocated_layers {
-            return Ok(false);
-        }
-        let old_vram = self.mid_allocated_layers as usize * self.mid_bytes_per_layer();
-        let next_vram = target_layers as usize * self.mid_bytes_per_layer();
-        // RenderApp allocates `target_layers` while `old_layers` still exists
-        // for the GPU-to-GPU layer copy, so transient peak VRAM during growth
-        // is `old_vram + next_vram` (when `old_layers == 0`, `old_vram == 0`).
-        let transient_peak_vram = old_vram.saturating_add(next_vram);
-        if let Some(limit) = max_mid_total_vram_bytes {
-            if transient_peak_vram > limit {
-                return Err(transient_peak_vram);
-            }
-        }
+        let target_layers = next_mid_layers(
+            self.mid_allocated_layers,
+            self.mid_max_layers_cap,
+            self.mid_bytes_per_layer(),
+            max_mid_total_vram_bytes,
+        )?;
         let old_layers = self.mid_allocated_layers;
         let per_layer = self.mid_tiles_per_layer().max(1);
         let old_slots = self.mid_tile_owner.len();
@@ -6130,6 +6136,21 @@ mod tests {
     }
 
     #[test]
+    fn mid_growth_is_proportional_and_respects_the_copy_peak() {
+        let mut layers = 0;
+        let mut copies = 0;
+        while layers < 32 {
+            layers = next_mid_layers(layers, 32, 100, Some(6400)).unwrap();
+            copies += 1;
+        }
+        assert_eq!(copies, 7);
+        assert_eq!(next_mid_layers(0, 32, 100, Some(199)), Ok(1));
+        assert_eq!(next_mid_layers(16, 32, 100, Some(3500)), Ok(19));
+        assert_eq!(next_mid_layers(16, 32, 100, Some(3299)), Err(4000));
+        assert_eq!(next_mid_layers(30, 32, 100, None), Ok(32));
+    }
+
+    #[test]
     fn mid_piggyback_never_grows_growth_respects_vram_ceiling_and_retiring_bytes_sum_per_gen() {
         let mut world = World::new();
         let mut meshes = Assets::<Mesh>::default();
@@ -6208,7 +6229,7 @@ mod tests {
             None,
             true,
             false,
-            Some(step_bytes - 1),
+            Some(step_bytes / 2 - 1),
             &mut tiers,
         );
         assert!(matches!(
