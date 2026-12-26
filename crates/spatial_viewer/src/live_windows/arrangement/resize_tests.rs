@@ -23,7 +23,6 @@ pub(super) fn scene(app: &mut App, open: fn(Client) -> Result<StartedWindow, Err
     app.add_systems(
         Update,
         (
-            crate::discover_world::resize_gallery,
             crate::live_windows::menu::delete_selected_windows,
             record_arrangement_history,
         )
@@ -170,7 +169,7 @@ fn deliver(app: &mut App, root: Entity, size: UVec2) {
 /// The request whose answer is out.
 fn request(app: &App, root: Entity) -> Option<u64> {
     let window = app.world().get::<LiveWindow>(root).unwrap();
-    window.asked.as_ref()?.out
+    window.asked.request
 }
 
 /// A frame, with the last request it answers where the system tells.
@@ -229,6 +228,18 @@ fn moved(app: &mut App, entity: Entity) {
     end_press(app);
 }
 
+fn moved_and_back(app: &mut App, entity: Entity) {
+    lift(app, &[entity]);
+    let mut pose = app.world_mut().get_mut::<Transform>(entity).unwrap();
+    pose.translation.x -= 3.;
+    end_press(app);
+}
+
+fn wished(app: &App, entity: Entity) -> UVec2 {
+    app.world().get::<LiveWindow>(entity).unwrap().wished_size()
+}
+
+/// The size asked for, if it is not on screen.
 fn pending(app: &App, entity: Entity) -> Option<UVec2> {
     let window = app.world().get::<LiveWindow>(entity).unwrap();
     window.waits().then(|| window.wished_size())
@@ -258,6 +269,10 @@ fn wider(width: u32) -> UVec2 {
 
 fn has_undo(app: &App) -> bool {
     app.world().resource::<ArrangementHistory>().can_undo()
+}
+
+fn has_redo(app: &App) -> bool {
+    app.world().resource::<ArrangementHistory>().can_redo()
 }
 
 #[test]
@@ -414,7 +429,7 @@ fn a_refused_undo_leaves_nothing_to_redo() {
     deliver(&mut app, a, wider(700));
     redo(&mut app);
     assert_eq!(pending(&app, a), None);
-    assert!(!app.world().resource::<ArrangementHistory>().can_redo());
+    assert!(!has_redo(&app));
     undo(&mut app);
     assert!(!has_undo(&app));
 }
@@ -425,7 +440,7 @@ fn undo_of_an_unanswered_resize_leaves_the_step_before_it() {
     moved(&mut app, a);
     resize(&mut app, a, wider(700));
     undo(&mut app);
-    assert_eq!(pending(&app, a), Some(START));
+    assert_eq!(wished(&app, a), START);
     assert_eq!(pose(&app, a).translation.x, 3.);
     undo(&mut app);
     assert_eq!(pose(&app, a), Transform::IDENTITY);
@@ -530,7 +545,7 @@ fn a_size_reached_during_the_drag_is_one_step() {
     show(&mut app, a, START, None);
     redo(&mut app);
     assert_eq!(pending(&app, a), Some(wider(700)));
-    assert!(!app.world().resource::<ArrangementHistory>().can_redo());
+    assert!(!has_redo(&app));
 }
 
 #[test]
@@ -606,16 +621,16 @@ fn quick_undos_and_redos_do_not_wait_for_answers() {
         }
         for expected in [wider(700), START] {
             undo(&mut app);
-            assert_eq!(pending(&app, a), Some(expected));
+            assert_eq!(wished(&app, a), expected);
         }
         for expected in [wider(700), wider(800)] {
             redo(&mut app);
-            assert_eq!(pending(&app, a), Some(expected));
+            assert_eq!(wished(&app, a), expected);
         }
         // Undone again before the redos are answered.
         for expected in [wider(700), START] {
             undo(&mut app);
-            assert_eq!(pending(&app, a), Some(expected));
+            assert_eq!(wished(&app, a), expected);
         }
         deliver(&mut app, a, START);
         assert_at(left(&app, a), edge);
@@ -645,11 +660,11 @@ fn only_the_newest_request_is_answered_by_its_answer() {
     {
         show(&mut app, a, wider(width), last);
         show(&mut app, a, wider(width), answered);
-        assert_eq!(pending(&app, a), Some(wider(700)));
+        assert_eq!(wished(&app, a), wider(700));
         last = answered;
     }
     undo(&mut app);
-    assert_eq!(pending(&app, a), Some(wider(600)));
+    assert_eq!(wished(&app, a), wider(600));
     deliver(&mut app, a, wider(600));
     assert_eq!(pending(&app, a), None);
     undo(&mut app);
@@ -734,17 +749,11 @@ fn undo_brings_back_a_row_deleted_with_its_only_window() {
 fn leaving_the_row_on_the_spot_is_a_step() {
     let (mut app, a) = fixture(true);
     let docked = order(&app);
-    lift(&mut app, &[a]);
-    app.world_mut()
-        .get_mut::<Transform>(a)
-        .unwrap()
-        .translation
-        .x -= 3.;
-    end_press(&mut app);
+    moved_and_back(&mut app, a);
     assert!(order(&app).is_empty());
     undo(&mut app);
     assert_eq!(order(&app), docked);
-    assert!(app.world().resource::<ArrangementHistory>().can_redo());
+    assert!(has_redo(&app));
 }
 
 #[test]
@@ -774,6 +783,147 @@ fn only_steps_that_can_reach_something_are_offered() {
     assert!(has_undo(&app));
     close(&mut app, b);
     assert!(!has_undo(&app));
+}
+
+#[test]
+fn late_frames_without_numbers_leave_the_last_wish_open() {
+    let (mut app, a) = fixture(false);
+    resize(&mut app, a, wider(700));
+    undo(&mut app);
+    // A repaint from before the program heard either request, then its frame
+    // for the first.
+    show(&mut app, a, START, None);
+    show(&mut app, a, wider(700), None);
+    assert_eq!(pending(&app, a), Some(START));
+    redo(&mut app);
+    show(&mut app, a, START, None);
+    assert_eq!(pending(&app, a), Some(wider(700)));
+    // The next gesture starts from the wish, whichever frame is shown.
+    resize(&mut app, a, wider(800));
+    show(&mut app, a, wider(700), None);
+    assert_eq!(pending(&app, a), Some(wider(800)));
+    show(&mut app, a, wider(800), None);
+    assert_eq!(pending(&app, a), None);
+    for expected in [wider(700), START] {
+        undo(&mut app);
+        assert_eq!(pending(&app, a), Some(expected));
+    }
+    assert!(!has_undo(&app));
+}
+
+#[test]
+fn a_late_frame_of_a_drag_is_not_where_the_next_gesture_starts() {
+    let (mut app, a) = fixture(false);
+    let held = grab(&mut app, a, IVec2::X);
+    drag(&mut app, held, wider(700), true);
+    show(&mut app, a, wider(700), Some(0));
+    drag(&mut app, held, wider(800), true);
+    drag(&mut app, held, wider(700), false);
+    let last = request(&app, a);
+    show(&mut app, a, wider(800), Some(0));
+    assert_eq!(pending(&app, a), Some(wider(700)));
+    resize(&mut app, a, wider(600));
+    show(&mut app, a, wider(700), last);
+    deliver(&mut app, a, wider(600));
+    for expected in [wider(700), START] {
+        undo(&mut app);
+        assert_eq!(pending(&app, a), Some(expected));
+        deliver(&mut app, a, expected);
+    }
+}
+
+#[test]
+fn a_window_that_comes_back_waits_for_its_own_answer() {
+    let (mut app, a) = fixture(false);
+    let kept = client(&app, a);
+    resize(&mut app, a, wider(700));
+    let first = request(&app, a);
+    // The size the reopening fixture finds.
+    resize(&mut app, a, wider(600));
+    delete(&mut app, [a]);
+    undo(&mut app);
+    let a = entity(&mut app, kept).unwrap();
+    show(&mut app, a, wider(700), first);
+    assert_eq!(pending(&app, a), Some(wider(600)));
+    deliver(&mut app, a, wider(600));
+    assert_eq!(pending(&app, a), None);
+}
+
+#[test]
+fn a_window_that_cannot_be_resized_any_more_is_wished_as_it_is() {
+    let (mut app, a) = fixture(false);
+    let held = grab(&mut app, a, IVec2::X);
+    drag(&mut app, held, wider(700), true);
+    let window = app.world().get::<LiveWindow>(a).unwrap();
+    window.capture.fix_size_for_tests();
+    drag(&mut app, held, wider(700), false);
+    assert_eq!(pending(&app, a), None);
+    assert!(!has_undo(&app));
+}
+
+#[test]
+fn undo_in_the_frame_of_the_release_undoes_the_gallerys_resize() {
+    let (mut app, _) = fixture(false);
+    let root = gallery(&mut app, Transform::IDENTITY);
+    let discover = |app: &App| app.world().resource::<ViewSettings>().discover_size;
+    let original = discover(&app);
+    moved(&mut app, root);
+    let before = pose(&app, root);
+    let held = grab(&mut app, root, IVec2::X);
+    app.world_mut().resource_mut::<ArrangementHistory>().request = Some(EditRequest::Undo);
+    drag(&mut app, held, original + UVec2::splat(200), false);
+    assert_eq!(discover(&app), original);
+    assert_eq!(pose(&app, root), before);
+    assert!(has_undo(&app) && has_redo(&app));
+}
+
+#[test]
+fn a_drag_back_to_its_start_is_no_step() {
+    let (mut app, a) = fixture(true);
+    let [b, c] = [2, 3].map(|id| window(&mut app, id));
+    let (row, panel) = (screen(&app), gallery(&mut app, Transform::IDENTITY));
+    // Both stand by an edge now, which such a drag must not forget either.
+    for window in [a, b] {
+        resize(&mut app, window, wider(700));
+    }
+    moved(&mut app, c);
+    undo(&mut app);
+    for entity in [row, panel, b] {
+        moved_and_back(&mut app, entity);
+        assert!(has_redo(&app));
+    }
+    let edges = [a, b].map(|window| left(&app, window));
+    for (window, edge) in [a, b].into_iter().zip(edges) {
+        deliver(&mut app, window, wider(700));
+        assert_at(left(&app, window), edge);
+    }
+}
+
+#[test]
+fn undo_does_not_leave_the_row_standing_by_a_closed_window() {
+    let (mut app, a) = fixture(false);
+    let b = window(&mut app, 2);
+    dock(&mut app, &[a, b]);
+    let row = screen(&app);
+    resize(&mut app, b, wider(700));
+    moved(&mut app, row);
+    close(&mut app, b);
+    undo(&mut app);
+    moved_and_back(&mut app, row);
+    assert!(has_redo(&app));
+}
+
+#[test]
+fn an_application_closing_as_its_window_is_let_go_leaves_no_step() {
+    for docked in [false, true] {
+        let (mut app, a) = fixture(docked);
+        lift(&mut app, &[a]);
+        app.world_mut()
+            .resource_mut::<SelectionState>()
+            .set_pressing(false);
+        close(&mut app, a);
+        assert!(!has_undo(&app));
+    }
 }
 
 /// Through the resolver and the selection, so that nothing on the way from

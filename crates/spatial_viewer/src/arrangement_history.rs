@@ -56,16 +56,17 @@ impl ArrangementHistory {
 
     /// The application closed this window: no step can reach it again.
     pub(crate) fn forget(&mut self, closed: Client) {
+        let prune = |edits: &mut Vec<WindowEdit>| {
+            edits.retain(
+                |edit| !matches!(edit, WindowEdit::Window { client, .. } if *client == closed),
+            );
+            let is = |edit: &WindowEdit| matches!(edit, WindowEdit::Window { .. });
+            let moved = edits.iter().any(is);
+            edits.retain(|edit| moved || !matches!(edit, WindowEdit::Row { follows: true, .. }));
+        };
+        prune(&mut self.gesture);
         for steps in [&mut self.undo, &mut self.redo] {
-            for step in steps.iter_mut() {
-                let is = |edit: &WindowEdit| matches!(edit, WindowEdit::Window { .. });
-                step.windows.retain(
-                    |edit| !matches!(edit, WindowEdit::Window { client, .. } if *client == closed),
-                );
-                let moved = step.windows.iter().any(is);
-                step.windows
-                    .retain(|edit| moved || !matches!(edit, WindowEdit::Row { follows: true, .. }));
-            }
+            steps.iter_mut().for_each(|step| prune(&mut step.windows));
             steps.retain(|step| step.pictures.is_some() || !step.windows.is_empty());
         }
     }
