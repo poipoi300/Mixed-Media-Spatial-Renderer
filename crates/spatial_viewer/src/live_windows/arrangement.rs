@@ -12,9 +12,11 @@
 
 use std::collections::HashMap;
 
+use crate::discover_world::DiscoverGalleryBillboard;
+use crate::window_frame::WindowFrame;
 use bevy::prelude::*;
 use desktop_windows::{list_windows, WindowId, WindowInfo};
-use spatial_viewer_ui::ViewerNotices;
+use spatial_viewer_ui::{DiscoverInWorld, ViewSettings, ViewerNotices};
 
 use super::keyboard::LiveWindowKeyboard;
 use super::placement::{spawn_screen, start_window};
@@ -36,6 +38,7 @@ struct PlacedWindow {
     /// For telling the user about it.
     title: String,
     anchor: WindowAnchor,
+    size: UVec2,
 }
 
 /// Every window's place, in id order.
@@ -44,6 +47,9 @@ pub(crate) struct WindowArrangementSnapshot {
     windows: Vec<PlacedWindow>,
     /// The screen's pose, while it holds windows.
     screen: Option<Transform>,
+    gallery_size: UVec2,
+    // Opening the gallery or moving the camera does not create a step.
+    gallery_pose: Option<Transform>,
 }
 
 /// The same windows in the same places. Titles are left out: applications
@@ -51,6 +57,7 @@ pub(crate) struct WindowArrangementSnapshot {
 impl PartialEq for WindowArrangementSnapshot {
     fn eq(&self, other: &Self) -> bool {
         self.screen == other.screen
+            && self.gallery_size == other.gallery_size
             && self.windows.len() == other.windows.len()
             && self
                 .windows
@@ -59,6 +66,7 @@ impl PartialEq for WindowArrangementSnapshot {
                 .all(|(own, theirs)| {
                     own.id == theirs.id
                         && own.process_id == theirs.process_id
+                        && own.size == theirs.size
                         && own.anchor == theirs.anchor
                 })
     }
@@ -125,7 +133,13 @@ pub(super) fn track_window_arrangement(
     mut arrangement: ResMut<WindowArrangement>,
     windows: Query<(Entity, &LiveWindow, &Transform)>,
     screens: Query<(&LiveScreen, &Transform)>,
+    frames: Query<&WindowFrame>,
+    gallery: Query<&Transform, With<DiscoverGalleryBillboard>>,
+    settings: Res<ViewSettings>,
 ) {
+    if frames.iter().any(|frame| frame.resizing) {
+        return;
+    }
     let screen = screens.iter().next();
     let members: &[Entity] = screen.map_or(&[], |(screen, _)| &screen.members);
     let mut placed: Vec<PlacedWindow> = windows
@@ -134,15 +148,29 @@ pub(super) fn track_window_arrangement(
             id: window.id,
             process_id: window.process_id,
             title: window.title.clone(),
+            size: window.pending.map_or(window.frame_size, |(size, _)| size),
             anchor: match members.iter().position(|member| *member == entity) {
                 Some(slot) => WindowAnchor::Docked(slot),
-                None => WindowAnchor::Pinned(*pose),
+                None => {
+                    // Keep the intended pose even when the client hasn't
+                    // committed the requested size at button-up.
+                    let pose = window.pending.map_or(*pose, |(size, edge)| {
+                        super::window_geometry(window.frame_size).resized_pose(
+                            &super::window_geometry(size),
+                            edge,
+                            *pose,
+                        )
+                    });
+                    WindowAnchor::Pinned(pose)
+                }
             },
         })
         .collect();
     placed.sort_by_key(|window| window.id);
     arrangement.record(WindowArrangementSnapshot {
         windows: placed,
+        gallery_size: settings.discover_size,
+        gallery_pose: gallery.single().ok().copied(),
         screen: screen
             .filter(|(screen, _)| !screen.members.is_empty())
             .map(|(_, pose)| *pose),
@@ -153,7 +181,7 @@ pub(super) fn track_window_arrangement(
 type WindowPoses<'w, 's> = Query<
     'w,
     's,
-    (Entity, &'static LiveWindow, &'static mut Transform),
+    (Entity, &'static mut LiveWindow, &'static mut Transform),
     (Without<LiveScreen>, Without<FlyCamera>),
 >;
 
@@ -179,11 +207,40 @@ pub(super) fn restore_window_arrangement(
     mut screens: Query<&mut LiveScreen>,
     mut screen_poses: ScreenPoses,
     mut keyboard: ResMut<LiveWindowKeyboard>,
+    mut pointer: ResMut<LiveWindowPointer>,
+    mut settings: ResMut<ViewSettings>,
+    mut in_world: ResMut<DiscoverInWorld>,
+    mut gallery: Query<
+        (
+            &mut Transform,
+            &mut WindowFrame,
+            &mut crate::manual_spacing::Placeable,
+        ),
+        (
+            With<DiscoverGalleryBillboard>,
+            Without<LiveWindow>,
+            Without<LiveScreen>,
+        ),
+    >,
 ) {
     let Some(target) = arrangement.restore.take() else {
         return;
     };
     arrangement.adopt_this_frame();
+    if target.gallery_size != settings.discover_size {
+        settings.discover_size = target.gallery_size;
+        in_world.size = target.gallery_size;
+        if let Ok((mut pose, mut frame, mut placeable)) = gallery.single_mut() {
+            if let Some(saved) = target.gallery_pose {
+                *pose = saved;
+            }
+            frame.geometry = super::FramedSurfaceGeometry::from_pixel_size(
+                target.gallery_size,
+                frame.geometry.pixel_world_size,
+            );
+            *placeable = frame.geometry.placeable();
+        }
+    }
     let mut present: HashMap<WindowId, Entity> = windows
         .iter()
         .map(|(entity, window, _)| (window.id, entity))
@@ -218,6 +275,16 @@ pub(super) fn restore_window_arrangement(
                         WindowAnchor::Pinned(pose) => pose,
                         WindowAnchor::Docked(_) => Transform::IDENTITY,
                     };
+                    if started.frame_size != placed.size
+                        && started.capture.resize_limits().is_some()
+                    {
+                        if let Err(error) = started
+                            .capture
+                            .request_resize(placed.size.to_array(), false)
+                        {
+                            notices.post(format!("Could not resize {}: {error}", placed.title));
+                        }
+                    }
                     let entity =
                         spawn_live_window(&mut commands, &assets, &mut materials, started, pose);
                     present.insert(placed.id, entity);
@@ -235,13 +302,21 @@ pub(super) fn restore_window_arrangement(
         let Some(&entity) = present.get(&placed.id) else {
             continue;
         };
-        match placed.anchor {
-            WindowAnchor::Pinned(pose) => {
-                if let Ok((_, _, mut transform)) = windows.get_mut(entity) {
-                    *transform = pose;
+        if let Ok((_, mut window, mut transform)) = windows.get_mut(entity) {
+            if window.pending.map_or(window.frame_size, |(size, _)| size) != placed.size
+                && window.capture.resize_limits().is_some()
+            {
+                if let Err(error) = window.capture.request_resize(placed.size.to_array(), false) {
+                    notices.post(format!("Could not resize {}: {error}", placed.title));
                 }
+                window.pending = None;
             }
-            WindowAnchor::Docked(slot) => docked.push((slot, entity)),
+            if let WindowAnchor::Pinned(pose) = placed.anchor {
+                *transform = pose;
+            }
+        }
+        if let WindowAnchor::Docked(slot) = placed.anchor {
+            docked.push((slot, entity));
         }
     }
     docked.sort_by_key(|(slot, _)| *slot);
@@ -282,18 +357,47 @@ mod tests {
                 PlacedWindow {
                     id: WindowId::for_tests(1),
                     process_id: 1,
+                    size: UVec2::new(640, 480),
                     title: titles[0].to_owned(),
                     anchor: first,
                 },
                 PlacedWindow {
                     id: WindowId::for_tests(2),
                     process_id: 1,
+                    size: UVec2::new(640, 480),
                     title: titles[1].to_owned(),
                     anchor: WindowAnchor::Docked(0),
                 },
             ],
             screen: Some(Transform::IDENTITY),
+            gallery_size: ViewSettings::DEFAULT_DISCOVER_SIZE,
+            gallery_pose: None,
         }
+    }
+
+    #[test]
+    fn resizing_a_docked_window_is_one_undo_step() {
+        use crate::arrangement_history::ArrangementHistory;
+        use crate::folders::ManualArrangement;
+        let mut windows = WindowArrangement::default();
+        let mut catalog = ManualArrangement::default();
+        let mut history = ArrangementHistory::default();
+        let mut layout = snapshot(["a", "b"], WindowAnchor::Pinned(Transform::IDENTITY));
+        windows.record(layout.clone());
+        history.record(&catalog, &windows);
+        layout.windows[1].size = UVec2::new(933, 623);
+        windows.record(layout.clone());
+        history.record(&catalog, &windows);
+        layout.windows[1].size = UVec2::new(928, 620);
+        windows.adopt_this_frame();
+        windows.record(layout);
+        history.record(&catalog, &windows);
+        assert!(history.undo(&mut catalog, &mut windows));
+        assert_eq!(
+            windows.restore.as_ref().unwrap().windows[1].size,
+            UVec2::new(640, 480)
+        );
+        assert!(!history.can_undo());
     }
 
     #[test]

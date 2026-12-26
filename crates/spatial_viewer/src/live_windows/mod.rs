@@ -83,6 +83,7 @@ impl Plugin for LiveWindowsPlugin {
                     placement::list_and_place_picked_windows,
                     arrangement::restore_window_arrangement,
                     show_live_window_frames,
+                    resize_live_windows,
                     input::route_live_window_right_clicks,
                     placement::follow_placeable_moves,
                     keyboard::follow_keyboard_focus,
@@ -91,7 +92,8 @@ impl Plugin for LiveWindowsPlugin {
                     style_live_window_chrome,
                     publish_keyboard_focus,
                     // Last, to see every change this frame made.
-                    arrangement::track_window_arrangement,
+                    arrangement::track_window_arrangement
+                        .after(crate::discover_world::resize_gallery),
                 )
                     .chain()
                     // Reads the keyboard as actions, so after this frame's
@@ -131,6 +133,9 @@ pub(crate) struct LiveWindow {
     /// Size of the frames shown, in pixels; the content's world size
     /// follows it.
     frame_size: UVec2,
+    /// Last request, in case the client answers after button-up. A rounded
+    /// reply still anchors to the edge that initiated it.
+    pending: Option<(UVec2, IVec2)>,
     material: Handle<StandardMaterial>,
     content: Entity,
 }
@@ -238,6 +243,7 @@ fn spawn_live_window(
                 capture: started.capture,
                 pacing: placement::STARTING_PACING,
                 frame_size: started.frame_size,
+                pending: None,
                 material,
                 content,
             },
@@ -264,6 +270,29 @@ fn remove_window(
     commands.entity(window).despawn();
 }
 
+fn resize_live_windows(
+    mut requests: MessageReader<crate::window_frame::FrameResize>,
+    mut windows: Query<(&mut LiveWindow, &mut WindowFrame)>,
+) {
+    for request in requests.read() {
+        let Ok((mut window, mut frame)) = windows.get_mut(request.root) else {
+            continue;
+        };
+        frame.resizing = request.dragging;
+        match window
+            .capture
+            .request_resize(request.size.to_array(), request.dragging)
+        {
+            Ok(()) => window.pending = Some((request.size, request.edge)),
+            Err(error) => {
+                frame.resizing = false;
+                frame.limits = None;
+                warn!("cannot resize {:?}: {error}", window.title);
+            }
+        }
+    }
+}
+
 /// Shows each window's newest frame and removes windows whose capture ended
 /// (the window closed). A window closing is the application's doing, not an
 /// arrangement step to undo.
@@ -271,12 +300,18 @@ fn show_live_window_frames(
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    mut windows: Query<(Entity, &mut LiveWindow, &mut WindowFrame, &mut Placeable)>,
+    mut windows: Query<(
+        Entity,
+        &mut LiveWindow,
+        &mut WindowFrame,
+        &mut Placeable,
+        &mut Transform,
+    )>,
     mut screens: Query<&mut LiveScreen>,
     mut keyboard: ResMut<keyboard::LiveWindowKeyboard>,
     mut arrangement: ResMut<WindowArrangement>,
 ) {
-    for (entity, mut window, mut chrome, mut placeable) in &mut windows {
+    for (entity, mut window, mut chrome, mut placeable, mut pose) in &mut windows {
         if let Some(end) = window.capture.ended() {
             info!("live window {:?} ended: {end:?}", window.title);
             remove_window(entity, &mut commands, &mut screens, &mut keyboard);
@@ -306,9 +341,25 @@ fn show_live_window_frames(
             material.base_color_texture = Some(image);
         }
         if size != window.frame_size {
+            let next = window_geometry(size);
+            if let Some((_, edge)) = window.pending {
+                *pose = chrome.geometry.resized_pose(&next, edge, *pose);
+            }
+            if !chrome.resizing {
+                arrangement.adopt_this_frame();
+            }
             window.frame_size = size;
-            chrome.geometry = window_geometry(size);
+            chrome.geometry = next;
             *placeable = chrome.geometry.placeable();
+        }
+        if let Some((requested, _)) = window.pending {
+            if !chrome.resizing
+                && (size == requested || frame.configured_size == Some(requested.to_array()))
+            {
+                // Even a same-size commit can complete a rounded request.
+                window.pending = None;
+                arrangement.adopt_this_frame();
+            }
         }
     }
 }

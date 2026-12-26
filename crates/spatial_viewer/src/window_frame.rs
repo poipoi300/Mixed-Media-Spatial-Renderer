@@ -1,10 +1,14 @@
 //! The frame shared by floating surfaces. The root is at the centre of
 //! the key. Only content scales with the application's pixel dimensions.
+// The pointer resolver arrives in a separate integration change.
+#[cfg_attr(not(test), allow(dead_code))]
+mod resize;
 use bevy::asset::RenderAssetUsages;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::transform::TransformSystems;
 use desktop_windows::ResizeLimits;
+pub(crate) use resize::FrameResize;
 use spatial_viewer_ui::hud_style::{ui_color, HudTheme};
 
 use crate::discovery_previews::discover_trilinear_sampler;
@@ -29,7 +33,7 @@ const BAR_GRIP_RADIUS: f32 = 1.4;
 pub(crate) struct WindowFramePlugin;
 impl Plugin for WindowFramePlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(
+        app.add_message::<FrameResize>().add_systems(
             PostUpdate,
             (refresh_frame_assets, draw_frames)
                 .chain()
@@ -44,6 +48,7 @@ pub(crate) struct WindowFrame {
     pub(crate) limits: Option<ResizeLimits>,
     pub(crate) hovered: bool,
     pub(crate) focused: bool,
+    pub(crate) resizing: bool,
 }
 
 #[derive(Component)]
@@ -70,6 +75,7 @@ impl WindowFrame {
                 limits,
                 hovered: false,
                 focused: false,
+                resizing: false,
             },
         ));
         let mut part = |part| {
@@ -202,6 +208,8 @@ pub(crate) fn draw_frames(
 /// below it. The root entity's origin sits at the center of the drag bar.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct FramedSurfaceGeometry {
+    pub(crate) pixels: UVec2,
+    pub(crate) pixel_world_size: f32,
     pub(crate) content: Vec2,
     pub(crate) bar: Vec2,
     /// Height of the content's center above the bar's center.
@@ -219,6 +227,8 @@ impl FramedSurfaceGeometry {
         let bar = BAR_PIXELS * FRAME_PIXEL;
         let bar_drop = content.y * 0.5 + BAR_GAP + bar.y * 0.5;
         Self {
+            pixels: pixel_size,
+            pixel_world_size,
             content,
             bar,
             bar_drop,

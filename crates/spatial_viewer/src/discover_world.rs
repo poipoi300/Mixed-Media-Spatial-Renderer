@@ -66,7 +66,11 @@ use crate::{ExplorerScene, FlyCamera, BILLBOARD_WORLD_SIZE};
 
 /// Logical size of the offscreen Discover UI layout (16:9, matching the
 /// billboard's content aspect).
-pub(crate) const DISCOVER_UI_LOGICAL_SIZE: UVec2 = UVec2::new(1600, 900);
+pub(crate) const DISCOVER_UI_LOGICAL_SIZE: UVec2 = ViewSettings::DEFAULT_DISCOVER_SIZE;
+pub(crate) const GALLERY_LIMITS: desktop_windows::ResizeLimits = desktop_windows::ResizeLimits {
+    min: [640, 400],
+    max: [5120, 2880],
+};
 /// Maximum power-of-two virtual glyph/SDF layout scale (`1x, 2x, 4x, 8x`).
 /// Geometry and Review images render directly in 3D perspective at native
 /// screen resolution; only Bevy's bitmap `FontAtlas` and UI SDF antialiasing
@@ -152,6 +156,7 @@ impl Plugin for DiscoverWorldPlugin {
             .add_systems(
                 Update,
                 (
+                    resize_gallery,
                     sync_discover_ui_surface,
                     sync_gallery_billboard,
                     cancel_minimize_on_lift,
@@ -297,7 +302,7 @@ struct DiscoverCardMinimize {
 
 pub(crate) fn gallery_geometry(size: UVec2, world_size: f32) -> FramedSurfaceGeometry {
     let width = world_size * GALLERY_SCALE;
-    let pixel_world = width / size.x.max(1) as f32;
+    let pixel_world = width / DISCOVER_UI_LOGICAL_SIZE.x as f32;
     FramedSurfaceGeometry::from_pixel_size(size, pixel_world)
 }
 
@@ -487,7 +492,9 @@ fn setup_discover_ui_surface(
     gallery: Option<Res<crate::ui_gallery::UiGalleryRun>>,
     theme: Res<HudTheme>,
 ) {
-    let size = DISCOVER_UI_LOGICAL_SIZE;
+    let size = view_settings
+        .as_deref()
+        .map_or(DISCOVER_UI_LOGICAL_SIZE, |v| v.discover_size);
     let rt_size = desired_discover_rt_size(&windows, render_resolution.as_deref());
     let rt_texture = images.add(create_discover_rt_image(rt_size));
     *surface_perspective = DiscoverSurfacePerspective::default();
@@ -568,6 +575,35 @@ fn setup_discover_ui_surface(
     in_world.root = Some(root);
     in_world.size = size;
     in_world.scale_factor = 1.0;
+}
+
+/// The gallery lays out in logical pixels. Enlarging it gives the UI more
+/// space, while each tile and glyph keeps the same size in the room.
+pub(crate) fn resize_gallery(
+    mut requests: MessageReader<crate::window_frame::FrameResize>,
+    mut gallery: Query<
+        (&mut WindowFrame, &mut Placeable, &mut Transform),
+        With<DiscoverGalleryBillboard>,
+    >,
+    mut view: ResMut<ViewSettings>,
+    mut in_world: ResMut<DiscoverInWorld>,
+) {
+    for request in requests.read() {
+        let Ok((mut frame, mut placeable, mut pose)) = gallery.get_mut(request.root) else {
+            continue;
+        };
+        let size = UVec2::from_array(GALLERY_LIMITS.clamp(request.size.to_array()));
+        let geometry =
+            FramedSurfaceGeometry::from_pixel_size(size, frame.geometry.pixel_world_size);
+        *pose = frame.geometry.resized_pose(&geometry, request.edge, *pose);
+        frame.geometry = geometry;
+        frame.resizing = request.dragging;
+        *placeable = geometry.placeable();
+        in_world.size = size;
+        if !request.dragging {
+            view.discover_size = size;
+        }
+    }
 }
 
 /// Syncs [`DiscoverInWorld::enabled`] with [`ViewSettings::discover_ui_mode`]
@@ -1305,10 +1341,7 @@ fn sync_gallery_billboard(
         root,
         quad,
         geometry,
-        Some(desktop_windows::ResizeLimits {
-            min: [640, 400],
-            max: [5120, 2880],
-        }),
+        Some(GALLERY_LIMITS),
         DiscoverGalleryBar,
     );
 }
@@ -2841,6 +2874,32 @@ mod tests {
         camera
             .world_to_viewport(pose, point)
             .expect("it is in view")
+    }
+
+    #[test]
+    fn resizing_gallery_reflows_without_scaling_its_tiles() {
+        let mut app = lifecycle_app();
+        app.init_resource::<ViewSettings>()
+            .add_systems(Update, resize_gallery);
+        app.update();
+        let root = gallery_entity(&mut app).unwrap();
+        let before = app.world().get::<WindowFrame>(root).unwrap().geometry;
+        let size = UVec2::new(2150, 970);
+        app.world_mut()
+            .write_message(crate::window_frame::FrameResize {
+                root,
+                edge: IVec2::ONE,
+                size,
+                dragging: false,
+            });
+        app.update();
+        let after = app.world().get::<WindowFrame>(root).unwrap().geometry;
+        assert_eq!(app.world().resource::<ViewSettings>().discover_size, size);
+        assert_eq!(app.world().resource::<DiscoverInWorld>().size, size);
+        assert_eq!(after.pixel_world_size, before.pixel_world_size);
+        assert_eq!(after, gallery_geometry(size, BILLBOARD_WORLD_SIZE));
+        assert!(after.content.x > before.content.x);
+        assert_eq!(after.bar, before.bar);
     }
 
     fn lifecycle_app() -> App {
@@ -4872,7 +4931,8 @@ mod tests {
             .init_resource::<DiscoverUiPointer>()
             .init_resource::<Panel>()
             .init_resource::<PreviewTextureBank>()
-            .add_plugins(DiscoverWorldPlugin);
+            .init_resource::<ViewSettings>()
+            .add_plugins((crate::window_frame::WindowFramePlugin, DiscoverWorldPlugin));
         app.update();
         app.update();
         let world = app.world();
@@ -5125,7 +5185,9 @@ mod tests {
             .init_resource::<PreviewTextureBank>()
             .init_resource::<spatial_viewer_ui::AudioSettings>()
             .init_resource::<ContextMenu<DiscoverTileCommand>>()
-            .add_plugins(DiscoverWorldPlugin)
+            .init_resource::<MenuCombobox>()
+            .init_resource::<ViewSettings>()
+            .add_plugins((crate::window_frame::WindowFramePlugin, DiscoverWorldPlugin))
             .add_systems(Update, spatial_viewer_ui::update_pause_panels);
 
         let main_camera = app.world_mut().spawn((Camera2d, Camera::default())).id();
@@ -5898,7 +5960,8 @@ mod tests {
             .init_resource::<DiscoverUiPointer>()
             .init_resource::<Panel>()
             .init_resource::<PreviewTextureBank>()
-            .add_plugins(DiscoverWorldPlugin);
+            .init_resource::<ViewSettings>()
+            .add_plugins((crate::window_frame::WindowFramePlugin, DiscoverWorldPlugin));
         crate::test_fixtures::spawn_primary_window(app.world_mut(), UVec2::new(1920, 1080), None);
         app.update();
 
