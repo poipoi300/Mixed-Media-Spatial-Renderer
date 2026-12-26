@@ -135,9 +135,24 @@ pub(crate) struct LiveWindow {
     frame_size: UVec2,
     /// Last request, in case the client answers after button-up. A rounded
     /// reply still anchors to the edge that initiated it.
-    pending: Option<(UVec2, IVec2)>,
+    pending: Option<PendingResize>,
     material: Handle<StandardMaterial>,
     content: Entity,
+}
+
+#[derive(Clone, Copy)]
+struct PendingResize {
+    size: UVec2,
+    // Undo supplies the final pose itself. Only a drag needs anchoring.
+    edge: Option<IVec2>,
+}
+
+impl PendingResize {
+    fn pose(self, current: UVec2, pose: Transform) -> Transform {
+        self.edge.map_or(pose, |edge| {
+            window_geometry(current).resized_pose(&window_geometry(self.size), edge, pose)
+        })
+    }
 }
 
 /// The quad showing a window's frames.
@@ -285,7 +300,12 @@ fn resize_live_windows(
             .capture
             .request_resize(request.size.to_array(), request.dragging)
         {
-            Ok(()) => window.pending = Some((request.size, request.edge)),
+            Ok(()) => {
+                window.pending = Some(PendingResize {
+                    size: request.size,
+                    edge: Some(request.edge),
+                })
+            }
             Err(error) => {
                 frame.resizing = false;
                 frame.limits = None;
@@ -342,9 +362,10 @@ fn show_live_window_frames(
             material.base_color = Color::WHITE;
             material.base_color_texture = Some(image);
         }
-        if size != window.frame_size {
+        let changed = size != window.frame_size;
+        if changed {
             let next = window_geometry(size);
-            if let Some((_, edge)) = window.pending {
+            if let Some(edge) = window.pending.and_then(|p| p.edge) {
                 *pose = chrome.geometry.resized_pose(&next, edge, *pose);
                 for mut screen in &mut screens {
                     if screen.members.contains(&entity) {
@@ -359,9 +380,16 @@ fn show_live_window_frames(
             chrome.geometry = next;
             *placeable = chrome.geometry.placeable();
         }
-        if let Some((requested, _)) = window.pending {
+        if let Some(requested) = window.pending.map(|p| p.size) {
+            // niri may round a logical dimension by one physical pixel.
+            // A width-only reply must not unanchor a still-pending height.
+            let rounded = !window.id.is_embedded()
+                && size.x.abs_diff(requested.x) <= 1
+                && size.y.abs_diff(requested.y) <= 1;
             if !chrome.resizing
-                && (size == requested || frame.configured_size == Some(requested.to_array()))
+                && (size == requested
+                    || frame.configured_size == Some(requested.to_array())
+                    || rounded)
             {
                 // Even a same-size commit can complete a rounded request.
                 window.pending = None;
@@ -441,6 +469,23 @@ fn publish_keyboard_focus(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_restore_reply_keeps_the_pose_supplied_by_undo() {
+        let before = UVec2::new(700, 540);
+        let after = UVec2::new(900, 620);
+        let pose = Transform::from_xyz(1.0, 2.0, 3.0);
+        let restore = PendingResize {
+            size: before,
+            edge: None,
+        };
+        assert_eq!(restore.pose(after, pose), pose);
+        let drag = PendingResize {
+            size: before,
+            edge: Some(IVec2::X),
+        };
+        assert_ne!(drag.pose(after, pose), pose);
+    }
 
     #[test]
     fn the_bar_hangs_below_the_content_and_stays_within_its_bounds() {

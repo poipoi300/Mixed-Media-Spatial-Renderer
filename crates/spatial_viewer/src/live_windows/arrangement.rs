@@ -151,19 +151,17 @@ pub(super) fn track_window_arrangement(
             id: window.id,
             process_id: window.process_id,
             title: window.title.clone(),
-            size: window.pending.map_or(window.frame_size, |(size, _)| size),
+            size: window
+                .pending
+                .map_or(window.frame_size, |pending| pending.size),
             anchor: match members.iter().position(|member| *member == entity) {
                 Some(slot) => WindowAnchor::Docked(slot),
                 None => {
                     // Keep the intended pose even when the client hasn't
                     // committed the requested size at button-up.
-                    let pose = window.pending.map_or(*pose, |(size, edge)| {
-                        super::window_geometry(window.frame_size).resized_pose(
-                            &super::window_geometry(size),
-                            edge,
-                            *pose,
-                        )
-                    });
+                    let pose = window
+                        .pending
+                        .map_or(*pose, |pending| pending.pose(window.frame_size, *pose));
                     WindowAnchor::Pinned(pose)
                 }
             },
@@ -306,13 +304,25 @@ pub(super) fn restore_window_arrangement(
             continue;
         };
         if let Ok((_, mut window, mut transform)) = windows.get_mut(entity) {
-            if window.pending.map_or(window.frame_size, |(size, _)| size) != placed.size
+            if window
+                .pending
+                .map_or(window.frame_size, |pending| pending.size)
+                != placed.size
                 && window.capture.resize_limits().is_some()
             {
-                if let Err(error) = window.capture.request_resize(placed.size.to_array(), false) {
-                    notices.post(format!("Could not resize {}: {error}", placed.title));
+                match window.capture.request_resize(placed.size.to_array(), false) {
+                    // Redo may arrive before this restore has drawn. Compare
+                    // it against the request in flight, not the stale image.
+                    Ok(()) => {
+                        window.pending = Some(super::PendingResize {
+                            size: placed.size,
+                            edge: None,
+                        })
+                    }
+                    Err(error) => {
+                        notices.post(format!("Could not resize {}: {error}", placed.title))
+                    }
                 }
-                window.pending = None;
             }
             if let WindowAnchor::Pinned(pose) = placed.anchor {
                 *transform = pose;
