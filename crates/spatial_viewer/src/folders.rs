@@ -3022,31 +3022,14 @@ mod tests {
     fn a_new_folder_stands_where_the_layout_has_its_image() {
         let points = scattered(1);
         let home = points[0].position;
-        let mut scene = crate::tests::test_scene();
-        scene.image_points.clone_from(&points);
-        let shown = BillboardPoint {
-            position: home + Vec3::splat(100.0),
-            ..points[0].clone()
-        };
-        let mut app = App::new();
-        app.add_plugins(MinimalPlugins)
-            .add_message::<FolderCommand>()
-            .init_resource::<ButtonInput<KeyCode>>()
-            .init_resource::<ButtonInput<MouseButton>>()
-            .init_resource::<spatial_viewer_ui::ControlBindings>()
-            .init_resource::<spatial_viewer_ui::ControlInputState>()
-            .init_resource::<spatial_viewer_ui::TypingFocus>()
-            .init_resource::<PauseMenuState>()
-            .init_resource::<SelectionState>()
-            .init_resource::<FolderRename>()
-            .init_resource::<TextEntry>()
-            .init_resource::<ArrangementHistory>()
+        let scene = crate::test_fixtures::scene_with_points(points.clone());
+        let shown = crate::test_fixtures::clone_point(&points[0], |point| {
+            point.position = home + Vec3::splat(100.0);
+        });
+        let mut app = crate::test_fixtures::scene_app_with(scene);
+        app.init_resource::<FolderRename>()
             .init_resource::<WindowArrangement>()
-            .insert_resource(ImagePointIndex::new(&points))
             .insert_resource(ImageLoadingState::new(vec![shown], 1 << 30, 1, 0))
-            .insert_resource(scene)
-            .init_resource::<CatalogLoadTask>()
-            .init_resource::<FolderViewState>()
             .add_systems(Update, apply_folder_commands);
         app.world_mut()
             .write_message(FolderCommand::AddToNew { image_id: 1 });

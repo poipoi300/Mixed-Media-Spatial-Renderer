@@ -72,10 +72,7 @@ mod tests {
 
     #[test]
     fn a_display_reports_the_scale_and_sizes_in_use() {
-        let mut window = Window {
-            resolution: (2000u32, 1250u32).into(),
-            ..default()
-        };
+        let mut window = crate::test_fixtures::window_with_cursor(UVec2::new(2000, 1250), None);
         window.resolution.set_scale_factor(1.25);
         assert_eq!(
             display_json(&window, Some((2.0, Some(164_917)))),

@@ -84,6 +84,8 @@ mod cli;
 mod kind_tile;
 mod label_font;
 mod mid_tile_loader;
+#[cfg(test)]
+pub(crate) mod test_fixtures;
 mod tier_classifier;
 mod tile_cache;
 use label_font::load_label_font;
@@ -3744,7 +3746,7 @@ mod tests {
 
     #[test]
     fn gpu_upload_budget_activates_after_static_startup_assets() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.init_resource::<RenderAssetBytesPerFrame>()
             .init_resource::<FrameUploadBudget>()
             .init_resource::<live_windows::LiveWindowFrameBytes>()
@@ -3942,10 +3944,7 @@ mod tests {
 
     #[test]
     fn cursor_to_render_target_position_scales_full_window() {
-        let window = Window {
-            resolution: (1600u32, 1000u32).into(),
-            ..default()
-        };
+        let window = crate::test_fixtures::window_with_cursor(UVec2::new(1600, 1000), None);
         let render_size = UVec2::new(800, 500);
 
         assert_eq!(
@@ -3983,21 +3982,11 @@ mod tests {
 
     #[test]
     fn video_controls_systems_run_without_query_conflicts() {
-        let mut app = App::new();
-        app.add_plugins(MinimalPlugins);
-        app.insert_resource(test_scene());
+        let mut app = crate::test_fixtures::scene_app();
         app.insert_resource(VideoControlsState::default());
-        app.insert_resource(SelectionState::default());
-        app.insert_resource(PauseMenuState::default());
         app.insert_resource(AudioPlaybackState::without_output());
         app.init_resource::<VideoPlaybackState>();
-        app.insert_resource(MediaSettings::in_memory());
-        app.init_resource::<MediaProbes>();
-        app.init_resource::<PlaybackSettings>();
         app.insert_resource(VideoControlsFont(None));
-        app.init_resource::<Assets<Mesh>>();
-        app.init_resource::<Assets<StandardMaterial>>();
-        app.init_resource::<Assets<Image>>();
         app.add_systems(
             Update,
             (
@@ -4012,32 +4001,14 @@ mod tests {
     }
 
     fn billboard_menu_test_app(scene: ExplorerScene, actions: item_actions::ItemActions) -> App {
-        let mut app = App::new();
-        app.add_plugins(MinimalPlugins);
+        let mut app = crate::test_fixtures::scene_app_with(scene);
         app.add_plugins(ContextMenuPlugin::<BillboardMenuCommand>::default());
-        app.insert_resource(scene);
-        app.init_resource::<RenderResolutionSettings>();
-        app.init_resource::<PauseMenuState>();
-        app.init_resource::<UiInputCapture>();
-        app.init_resource::<ButtonInput<KeyCode>>();
-        app.init_resource::<ButtonInput<MouseButton>>();
         app.init_resource::<VideoControlsState>();
         app.init_resource::<VideoPlaybackState>();
-        app.init_resource::<MediaProbes>();
-        app.init_resource::<FolderHandles>();
-        app.init_resource::<ArrangementHistory>();
-        app.init_resource::<FolderControls>();
         app.insert_resource(actions);
         app.init_resource::<DownloadSettings>();
-        app.init_resource::<StartMenuState>();
-        app.init_resource::<spatial_viewer_ui::PluginsPanel>();
-        app.init_resource::<spatial_viewer_ui::ViewerNotices>();
-        app.init_resource::<ImageMorph>();
-        app.insert_resource(MediaSettings::in_memory());
         app.init_resource::<BillboardMenuTarget>();
         app.init_non_send_resource::<ClipboardHandle>();
-        app.add_message::<WorldRightClick>();
-        app.add_message::<FolderCommand>();
         app.add_systems(
             Update,
             billboard_menu_systems()
@@ -4299,7 +4270,7 @@ mod tests {
             "normal viewer runs must still open the host audio output"
         );
 
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.insert_resource(ui_gallery::UiGalleryRun::new(std::path::PathBuf::from(
             "unused-gallery-out",
         )));
@@ -4431,7 +4402,7 @@ mod tests {
     fn the_cutaway_spares_a_morph() {
         use bevy::ecs::system::RunSystemOnce;
 
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.init_resource::<ControlPanelState>()
             .init_resource::<ButtonInput<MouseButton>>()
             .insert_resource(test_scene())
@@ -4463,16 +4434,7 @@ mod tests {
             },
             spatial_viewer_ui::ViewerUiButton::SetSliceDepthFromSlider,
         ));
-        app.world_mut().spawn((
-            FlyCamera {
-                yaw: 0.0,
-                pitch: 0.0,
-                sensitivity: 0.002,
-                velocity: Vec3::ZERO,
-                velocity_response: 6.5,
-            },
-            Transform::IDENTITY,
-        ));
+        crate::test_fixtures::camera_at(Transform::IDENTITY).spawn(app.world_mut());
         let mut point = image_morph::tests::scattered(1).remove(0);
         point.position = Vec3::NEG_Z * BILLBOARD_WORLD_SIZE;
         let points = [point.clone()];
@@ -4505,7 +4467,7 @@ mod tests {
     fn menu_cap_toggles_directly_while_escape_steps_back() {
         use spatial_viewer_ui::{ControlBindings, Input, TextEntryTarget, ViewerUiButton};
 
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.init_resource::<ControlBindings>()
             .init_resource::<ControlInputState>()
             .init_resource::<ButtonInput<KeyCode>>()
@@ -4573,7 +4535,7 @@ mod tests {
     fn pause_menu_button_and_escape_close_in_world_discover_without_pausing() {
         use spatial_viewer_ui::{ControlBindings, Input, ViewerUiButton};
 
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.init_resource::<ControlBindings>()
             .init_resource::<ControlInputState>()
             .init_resource::<ButtonInput<KeyCode>>()
@@ -4639,10 +4601,7 @@ mod tests {
         const SIZE: UVec2 = UVec2::new(1920, 1080);
 
         fn point_at(app: &mut App, position: Vec2) {
-            let world = app.world_mut();
-            let mut windows = world.query_filtered::<&mut Window, With<PrimaryWindow>>();
-            let mut window = windows.single_mut(world).unwrap();
-            window.set_cursor_position(Some(position));
+            crate::test_fixtures::set_primary_cursor(app.world_mut(), Some(position));
             app.update();
         }
         fn input(app: &App, action: Action) -> Input {
@@ -4712,7 +4671,7 @@ mod tests {
 
         // One press of Escape leaves the Settings page, two close the menu.
         for escapes in [1, 2] {
-            let mut app = App::new();
+            let mut app = crate::test_fixtures::bare_app();
             app.add_plugins((
                 MinimalPlugins,
                 AssetPlugin::default(),
@@ -4769,13 +4728,7 @@ mod tests {
                 )
                     .chain(),
             );
-            app.world_mut().spawn((
-                Window {
-                    resolution: bevy::window::WindowResolution::new(SIZE.x, SIZE.y),
-                    ..default()
-                },
-                PrimaryWindow,
-            ));
+            crate::test_fixtures::spawn_primary_window(app.world_mut(), SIZE, None);
             app.update();
             let world = app.world_mut();
             let mut cameras = world.query::<&mut Camera>();
@@ -4853,18 +4806,12 @@ mod tests {
 
     #[test]
     fn texture_sharpness_updates_only_the_scene_camera_live() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.insert_resource(BillboardControls::new(512, 0))
             .add_systems(PostUpdate, sync_billboard_mip_bias);
         let scene = app
             .world_mut()
-            .spawn(FlyCamera {
-                yaw: 0.0,
-                pitch: 0.0,
-                sensitivity: 0.0025,
-                velocity: Vec3::ZERO,
-                velocity_response: CAMERA_VELOCITY_RESPONSE_PER_SECOND,
-            })
+            .spawn(crate::test_fixtures::fly_camera())
             .id();
         let other = app.world_mut().spawn(MipBias(0.25)).id();
         app.update();
@@ -4882,7 +4829,7 @@ mod tests {
 
     #[test]
     fn camera_experimental_pipeline_syncs_hdr_prepasses_and_markers_live() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins(MinimalPlugins);
         app.insert_resource(ExperimentalSettings {
             status: ExperimentalStatus {
@@ -4897,16 +4844,7 @@ mod tests {
         });
         let camera = app
             .world_mut()
-            .spawn((
-                Camera3d::default(),
-                FlyCamera {
-                    yaw: 0.0,
-                    pitch: 0.0,
-                    sensitivity: 0.0025,
-                    velocity: Vec3::ZERO,
-                    velocity_response: CAMERA_VELOCITY_RESPONSE_PER_SECOND,
-                },
-            ))
+            .spawn((Camera3d::default(), crate::test_fixtures::fly_camera()))
             .id();
         app.add_systems(Update, sync_scene_camera_experimental_pipeline);
 
@@ -5131,40 +5069,7 @@ mod tests {
         ));
     }
 
-    pub(crate) fn test_scene() -> ExplorerScene {
-        ExplorerScene {
-            projection: spatial_api::ProjectionPage {
-                axis_labels: [None, None, None],
-                axis_pole_labels: None,
-                score_label: None,
-                cap_table: Vec::new(),
-                offset: 0,
-                limit: 0,
-                total: 0,
-                points: Vec::new(),
-            }
-            .into(),
-            bounds: Bounds3 {
-                minimum: Vec3::ZERO,
-                maximum: Vec3::ZERO,
-                center: Vec3::ZERO,
-                max_extent: 1.0,
-            },
-            image_points: Vec::new(),
-            client: SpatialApiClient::new("http://127.0.0.1:8765"),
-            projection_limit: 0,
-            folders: FolderScene::default(),
-            folder_generation: 0,
-            catalog_generation: 0,
-            texture_budget_mib: 1024,
-            image_concurrency: 1,
-            max_texture_side: 0,
-            billboard_world_size: BILLBOARD_WORLD_SIZE,
-            camera_speed: 2.0,
-            navigation_reference_distance: 6.0,
-            initial_view_distance: 15.0,
-            axis_labels: Default::default(),
-            debug_probe_billboard: false,
-        }
+    fn test_scene() -> ExplorerScene {
+        crate::test_fixtures::empty_scene()
     }
 }

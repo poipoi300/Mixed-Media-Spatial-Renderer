@@ -832,26 +832,11 @@ mod tests {
     }
 
     fn splat_point(image_id: usize, x: f32) -> BillboardPoint {
-        BillboardPoint {
-            semantic_target_eligible: false,
-            image_id,
-            point_key: None,
-            status: spatial_api::PointStatus::Ready,
-            path: "test.png".into(),
-            display_face_path: Some("test.png".into()),
-            position: Vec3::new(x, 0.0, 0.0),
-            metric_position: None,
-            scale: 1.0,
-            score: None,
-            is_query: false,
-            is_video: false,
-            duration_seconds: None,
-            source_size: Some(UVec2::new(64, 64)),
-            coordinate_labels: [None, None, None],
-            media_rev: 0,
-            primary_rev: 0,
-            tile: None,
-        }
+        crate::test_fixtures::point_with(image_id, Vec3::new(x, 0.0, 0.0), |point| {
+            point.path = "test.png".into();
+            point.display_face_path = Some("test.png".into());
+            point.source_size = Some(UVec2::new(64, 64));
+        })
     }
 
     fn loaded_splat_with_count(image_id: usize, count: u32) -> LoadedSplat {
@@ -876,13 +861,12 @@ mod tests {
 
     #[test]
     fn catalog_swap_remove_keeps_other_splats_and_invalidates_changed_media() {
-        let mut app = App::new();
-        let mut scene = crate::tests::test_scene();
-        scene.image_points = vec![
+        let mut app = crate::test_fixtures::bare_app();
+        let mut scene = crate::test_fixtures::scene_with_points(vec![
             splat_point(1, 1.0),
             splat_point(2, 2.0),
             splat_point(3, 3.0),
-        ];
+        ]);
         let mut residency = SplatResidency::new(&crate::splat::SplatSettings {
             gaussian_capacity: 1_000,
             ..Default::default()

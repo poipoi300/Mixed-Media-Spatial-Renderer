@@ -1058,10 +1058,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use spatial_viewer_ui::{
-        Action, ComponentsKey, ControlBindings, ControlInputState, Input, TypingFocus,
-        ViewerUiButton,
-    };
+    use spatial_viewer_ui::{Action, ComponentsKey, ControlBindings, Input, ViewerUiButton};
 
     use super::*;
     use crate::ffmpeg_pipe::test_support::TempDirGuard;
@@ -1191,7 +1188,7 @@ mod tests {
 
         /// Another session with the same state folder.
         fn again(folder: TempDirGuard, programs: Programs) -> Self {
-            let mut scene = crate::tests::test_scene();
+            let mut scene = crate::test_fixtures::empty_scene();
             let video = serde_json::json!({
                 "image_id": 1, "path": "/m/a.mp4", "position": [0.0, 0.0, 0.0],
                 "media_type": "video", "status": "ready", "coordinate_labels": [null, null, null]
@@ -1200,25 +1197,13 @@ mod tests {
                 vec![serde_json::from_value(video).unwrap()];
             let file = folder.path().join(DECLINED_FILE_NAME);
             let machine = machine(System::Linux, &["arch"], &programs);
-            let mut app = App::new();
-            app.add_plugins((MinimalPlugins, ComponentsPlugin))
+            let mut app = crate::test_fixtures::scene_app_with(scene);
+            app.add_plugins(ComponentsPlugin)
                 .insert_resource(Components::new(machine, Some(file)))
-                .insert_resource(scene)
                 .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
                     Duration::from_millis(100),
                 ))
-                .init_resource::<PauseMenuState>()
-                .init_resource::<ControlPanelState>()
                 .init_resource::<SessionHudState>()
-                .init_resource::<ViewerNotices>()
-                .init_resource::<BillboardStats>()
-                .init_resource::<UiInputCapture>()
-                .init_resource::<ImageMorph>()
-                .init_resource::<ControlBindings>()
-                .init_resource::<ControlInputState>()
-                .init_resource::<TypingFocus>()
-                .init_resource::<ButtonInput<KeyCode>>()
-                .init_resource::<ButtonInput<MouseButton>>()
                 .init_non_send_resource::<ClipboardHandle>();
             // The key of the row the tests press.
             let install = ComponentsKey::Row(MEDIA_INDEX, ComponentAction::Install);

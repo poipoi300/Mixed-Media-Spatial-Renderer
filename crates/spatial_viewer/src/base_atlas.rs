@@ -4613,7 +4613,6 @@ mod tests {
     use super::*;
     use crate::media_decode::encode_base_tile_from_rgba;
     use image::{Rgba, RgbaImage};
-    use spatial_api::PointStatus;
 
     #[test]
     fn atlas_submission_cannot_overlap_blas_compaction() {
@@ -4639,26 +4638,12 @@ mod tests {
     }
 
     fn test_point(id: usize, pos: Vec3, size: UVec2) -> BillboardPoint {
-        BillboardPoint {
-            image_id: id,
-            point_key: None,
-            status: PointStatus::Ready,
-            path: format!("mem://{id}.png").into(),
-            display_face_path: Some(format!("mem://{id}.png").into()),
-            position: pos,
-            metric_position: None,
-            scale: 1.0,
-            score: None,
-            is_query: false,
-            semantic_target_eligible: false,
-            is_video: false,
-            duration_seconds: None,
-            source_size: Some(size),
-            coordinate_labels: [None, None, None],
-            media_rev: 0,
-            primary_rev: 0,
-            tile: None,
-        }
+        crate::test_fixtures::point_with(id, pos, |point| {
+            let path: Arc<str> = format!("mem://{id}.png").into();
+            point.path = path.clone();
+            point.display_face_path = Some(path);
+            point.source_size = Some(size);
+        })
     }
 
     impl BaseBillboardAtlas {
@@ -5224,7 +5209,7 @@ mod tests {
 
     #[test]
     fn sync_base_atlas_frame_updates_uniforms_via_bridge_without_mutating_materials() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins(bevy::asset::AssetPlugin::default())
             .init_asset::<Mesh>()
             .init_asset::<Image>()
@@ -5280,19 +5265,9 @@ mod tests {
             world.insert_resource(buffers);
             world.insert_resource(materials);
         }
-        let cam = app
-            .world_mut()
-            .spawn((
-                Transform::from_translation(Vec3::new(0.0, 0.0, 5.0)),
-                FlyCamera {
-                    yaw: 0.0,
-                    pitch: 0.0,
-                    sensitivity: 0.002,
-                    velocity: Vec3::ZERO,
-                    velocity_response: 6.5,
-                },
-            ))
-            .id();
+        let cam =
+            crate::test_fixtures::camera_at(Transform::from_translation(Vec3::new(0.0, 0.0, 5.0)))
+                .spawn(app.world_mut());
 
         // Drain initial creation events.
         app.update();

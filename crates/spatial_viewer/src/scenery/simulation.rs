@@ -890,7 +890,7 @@ mod tests {
     use SceneryTool::*;
 
     fn floating_scene(anchor: Vec3) -> App {
-        let mut scene = crate::tests::test_scene();
+        let mut scene = crate::test_fixtures::empty_scene();
         scene.image_points = scattered(1);
         scene.image_points[0].position = anchor;
         let mut settings = ScenerySettings::default();
@@ -898,7 +898,7 @@ mod tests {
         settings.terrain = false;
         let mut clock = Time::<Real>::default();
         clock.advance_by(std::time::Duration::from_millis(50));
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.insert_resource(ImagePointIndex::new(&scene.image_points))
             .insert_resource(ImageLoadingState::new(
                 scene.image_points.clone(),
@@ -922,17 +922,7 @@ mod tests {
             .init_resource::<ImageMorph>()
             .add_message::<SceneryRequest>()
             .add_systems(Update, (super::super::prepare_surface, simulate).chain());
-        app.world_mut().spawn((
-            FlyCamera {
-                yaw: 0.,
-                pitch: 0.,
-                sensitivity: 0.002,
-                velocity: Vec3::ZERO,
-                velocity_response: 6.5,
-            },
-            Transform::from_xyz(0., 0., 24.),
-            Projection::Perspective(default()),
-        ));
+        crate::test_fixtures::camera_at(Transform::from_xyz(0., 0., 24.)).spawn(app.world_mut());
         app
     }
 
@@ -1273,7 +1263,7 @@ mod tests {
 
     #[test]
     fn douse_extinguishes_all_fires_even_when_a_non_burning_billboard_is_selected() {
-        let mut scene = crate::tests::test_scene();
+        let mut scene = crate::test_fixtures::empty_scene();
         scene.image_points = scattered(4);
         let mut sim = Simulation::default();
         let view = ToolView::new(Transform::IDENTITY, &Projection::Perspective(default()), 0.);
@@ -1307,7 +1297,7 @@ mod tests {
 
     #[test]
     fn automatic_tools_prefer_the_nearest_picture_in_view() {
-        let mut scene = crate::tests::test_scene();
+        let mut scene = crate::test_fixtures::empty_scene();
         scene.image_points = scattered(3);
         scene.image_points[0].position = Vec3::new(0., 0., -12.);
         scene.image_points[1].position = Vec3::new(0., 0., 3.);
@@ -1324,7 +1314,7 @@ mod tests {
 
     #[test]
     fn selecting_and_right_clicking_override_automatic_targets_and_dousing_is_reversible() {
-        let mut scene = crate::tests::test_scene();
+        let mut scene = crate::test_fixtures::empty_scene();
         scene.image_points = scattered(5);
         scene.image_points[4].scale = 0.2;
         let mut sim = Simulation::default();

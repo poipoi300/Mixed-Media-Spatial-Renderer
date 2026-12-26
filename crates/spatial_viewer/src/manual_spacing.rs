@@ -3029,7 +3029,7 @@ mod tests {
         let mut point = crate::image_morph::tests::scattered(1).remove(0);
         point.position = Vec3::NEG_Z * 50.0;
         let points = vec![point.clone()];
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins(MinimalPlugins)
             .add_message::<MouseMotion>()
             .add_message::<MouseWheel>()
@@ -3055,7 +3055,7 @@ mod tests {
             .init_resource::<FolderHandles>()
             .init_resource::<SelectionBox>()
             .init_resource::<SelectionState>()
-            .insert_resource(crate::tests::test_scene())
+            .insert_resource(crate::test_fixtures::empty_scene())
             .insert_resource(ImagePointIndex::new(&points))
             .insert_resource(ImageLoadingState::new(Vec::new(), 1 << 30, 1, 0))
             .init_resource::<PointCloud>()
@@ -3066,13 +3066,7 @@ mod tests {
             .init_resource::<BillboardTierStore>()
             .add_systems(Update, handle_selection_and_drag);
         app.world_mut().spawn((
-            FlyCamera {
-                yaw: 0.0,
-                pitch: 0.0,
-                sensitivity: 0.002,
-                velocity: Vec3::ZERO,
-                velocity_response: 6.5,
-            },
+            crate::test_fixtures::fly_camera(),
             Camera::default(),
             Transform::IDENTITY,
         ));
@@ -3133,7 +3127,7 @@ mod tests {
         let mut point = crate::image_morph::tests::scattered(1).remove(0);
         point.position = Vec3::new(0.0, 0.0, -20.0);
         let points = vec![point.clone()];
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins(MinimalPlugins)
             .add_message::<MouseMotion>()
             .add_message::<MouseWheel>()
@@ -3159,7 +3153,7 @@ mod tests {
             .init_resource::<FolderHandles>()
             .init_resource::<SelectionBox>()
             .init_resource::<SelectionState>()
-            .insert_resource(crate::tests::test_scene())
+            .insert_resource(crate::test_fixtures::empty_scene())
             .insert_resource(ImagePointIndex::new(&points))
             .insert_resource(ImageLoadingState::new(Vec::new(), 1 << 30, 1, 0))
             .init_resource::<PointCloud>()
@@ -3174,13 +3168,7 @@ mod tests {
                 (handle_selection_and_drag, crate::apply_fly_speed_wheel).chain(),
             );
         app.world_mut().spawn((
-            FlyCamera {
-                yaw: 0.0,
-                pitch: 0.0,
-                sensitivity: 0.002,
-                velocity: Vec3::ZERO,
-                velocity_response: 6.5,
-            },
+            crate::test_fixtures::fly_camera(),
             Camera::default(),
             Transform::IDENTITY,
         ));
@@ -3354,14 +3342,12 @@ mod tests {
         // instead of discarding the wheel tick on the grab frame.
         {
             use bevy::camera::RenderTargetInfo;
-            use bevy::window::WindowResolution;
 
-            let mut window = Window {
-                resolution: WindowResolution::new(800, 600),
-                ..default()
-            };
-            window.set_cursor_position(Some(Vec2::new(400.0, 300.0)));
-            app.world_mut().spawn((window, PrimaryWindow));
+            crate::test_fixtures::spawn_primary_window(
+                app.world_mut(),
+                UVec2::new(800, 600),
+                Some(Vec2::new(400.0, 300.0)),
+            );
             let projection = Projection::Perspective(PerspectiveProjection::default());
             let mut cam_q = app
                 .world_mut()
@@ -3689,46 +3675,14 @@ mod tests {
     #[test]
     fn image_point_index_maps_ids_to_indices() {
         let points = vec![
-            BillboardPoint {
-                semantic_target_eligible: false,
-                image_id: 42,
-                point_key: None,
-                status: spatial_api::PointStatus::Ready,
-                path: "".into(),
-                display_face_path: None,
-                position: Vec3::ZERO,
-                metric_position: None,
-                scale: 1.0,
-                score: None,
-                is_query: false,
-                is_video: false,
-                duration_seconds: None,
-                source_size: None,
-                coordinate_labels: [None, None, None],
-                media_rev: 0,
-                primary_rev: 0,
-                tile: None,
-            },
-            BillboardPoint {
-                semantic_target_eligible: false,
-                image_id: 7,
-                point_key: None,
-                status: spatial_api::PointStatus::Ready,
-                path: "".into(),
-                display_face_path: None,
-                position: Vec3::ONE,
-                metric_position: None,
-                scale: 1.0,
-                score: None,
-                is_query: false,
-                is_video: false,
-                duration_seconds: None,
-                source_size: None,
-                coordinate_labels: [None, None, None],
-                media_rev: 0,
-                primary_rev: 0,
-                tile: None,
-            },
+            crate::test_fixtures::point_with(42, Vec3::ZERO, |point| {
+                point.path = "".into();
+                point.display_face_path = None;
+            }),
+            crate::test_fixtures::point_with(7, Vec3::ONE, |point| {
+                point.path = "".into();
+                point.display_face_path = None;
+            }),
         ];
         let index = ImagePointIndex::new(&points);
         assert_eq!(index.get(42), Some(0));
@@ -3739,9 +3693,8 @@ mod tests {
     #[test]
     fn dragging_placeable_with_stationary_camera_moves_without_rotating() {
         use bevy::camera::{Projection, RenderTargetInfo, Viewport};
-        use bevy::window::WindowResolution;
 
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins(MinimalPlugins)
             .add_message::<MouseMotion>()
             .add_message::<MouseWheel>()
@@ -3763,7 +3716,7 @@ mod tests {
             .init_resource::<FolderHandles>()
             .init_resource::<SelectionBox>()
             .init_resource::<SelectionState>()
-            .insert_resource(crate::tests::test_scene())
+            .insert_resource(crate::test_fixtures::empty_scene())
             .insert_resource(ImagePointIndex::new(&[]))
             .insert_resource(ImageLoadingState::new(Vec::new(), 1 << 30, 1, 0))
             .init_resource::<PointCloud>()
@@ -3774,12 +3727,11 @@ mod tests {
             .init_resource::<BillboardTierStore>()
             .add_systems(Update, handle_selection_and_drag);
 
-        let mut window = Window {
-            resolution: WindowResolution::new(1280, 720),
-            ..default()
-        };
-        window.set_cursor_position(Some(Vec2::new(640.0, 500.0)));
-        let window_entity = app.world_mut().spawn((window, PrimaryWindow)).id();
+        let window_entity = crate::test_fixtures::spawn_primary_window(
+            app.world_mut(),
+            UVec2::new(1280, 720),
+            Some(Vec2::new(640.0, 500.0)),
+        );
 
         let mut camera = Camera {
             viewport: Some(Viewport {
@@ -3795,13 +3747,10 @@ mod tests {
         let camera_entity = app
             .world_mut()
             .spawn((
-                FlyCamera {
-                    yaw: 0.25,
-                    pitch: -0.1,
-                    sensitivity: 0.002,
-                    velocity: Vec3::ZERO,
-                    velocity_response: 6.5,
-                },
+                crate::test_fixtures::fly_camera_with(|camera| {
+                    camera.yaw = 0.25;
+                    camera.pitch = -0.1;
+                }),
                 camera,
                 Projection::Perspective(PerspectiveProjection {
                     aspect_ratio: 1280.0 / 720.0,
@@ -3941,7 +3890,7 @@ mod tests {
     fn off_center_placeable_grab_stays_glued_and_look_drag_does_not_snap() {
         use bevy::camera::CameraProjection;
 
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins(MinimalPlugins)
             .add_message::<MouseMotion>()
             .add_message::<MouseWheel>()
@@ -3964,7 +3913,7 @@ mod tests {
             .init_resource::<FolderHandles>()
             .init_resource::<SelectionBox>()
             .init_resource::<SelectionState>()
-            .insert_resource(crate::tests::test_scene())
+            .insert_resource(crate::test_fixtures::empty_scene())
             .insert_resource(ImagePointIndex::new(&[]))
             .insert_resource(ImageLoadingState::new(Vec::new(), 1 << 30, 1, 0))
             .init_resource::<PointCloud>()
@@ -3975,12 +3924,11 @@ mod tests {
             .init_resource::<BillboardTierStore>()
             .add_systems(Update, handle_selection_and_drag);
 
-        let mut window = Window {
-            resolution: bevy::window::WindowResolution::new(1280, 720),
-            ..default()
-        };
-        window.set_cursor_position(Some(Vec2::new(640.0, 360.0)));
-        let window_entity = app.world_mut().spawn((window, PrimaryWindow)).id();
+        let window_entity = crate::test_fixtures::spawn_primary_window(
+            app.world_mut(),
+            UVec2::new(1280, 720),
+            Some(Vec2::new(640.0, 360.0)),
+        );
 
         let projection = PerspectiveProjection {
             fov: std::f32::consts::FRAC_PI_4,
@@ -4002,13 +3950,7 @@ mod tests {
         let camera_entity = app
             .world_mut()
             .spawn((
-                FlyCamera {
-                    yaw: 0.0,
-                    pitch: 0.0,
-                    sensitivity: 0.002,
-                    velocity: Vec3::ZERO,
-                    velocity_response: 6.5,
-                },
+                crate::test_fixtures::fly_camera(),
                 camera_component.clone(),
                 Projection::Perspective(projection),
                 Transform::IDENTITY,
@@ -4248,8 +4190,8 @@ mod tests {
         let billboard_image_id = point.image_id;
         let points = vec![point.clone()];
 
-        let mut app = App::new();
-        let mut scene = crate::tests::test_scene();
+        let mut app = crate::test_fixtures::bare_app();
+        let mut scene = crate::test_fixtures::empty_scene();
         scene.image_points.clone_from(&points);
         let index = ImagePointIndex::new(&points);
         app.add_plugins(MinimalPlugins)
@@ -4285,12 +4227,11 @@ mod tests {
             .init_resource::<BillboardTierStore>()
             .add_systems(Update, handle_selection_and_drag);
 
-        let mut window = Window {
-            resolution: bevy::window::WindowResolution::new(1280, 720),
-            ..default()
-        };
-        window.set_cursor_position(Some(Vec2::new(640.0, 360.0)));
-        let window_entity = app.world_mut().spawn((window, PrimaryWindow)).id();
+        let window_entity = crate::test_fixtures::spawn_primary_window(
+            app.world_mut(),
+            UVec2::new(1280, 720),
+            Some(Vec2::new(640.0, 360.0)),
+        );
 
         let projection = PerspectiveProjection {
             fov: std::f32::consts::FRAC_PI_4,
@@ -4310,13 +4251,7 @@ mod tests {
         };
         let camera_pose = GlobalTransform::from(Transform::IDENTITY);
         app.world_mut().spawn((
-            FlyCamera {
-                yaw: 0.0,
-                pitch: 0.0,
-                sensitivity: 0.002,
-                velocity: Vec3::ZERO,
-                velocity_response: 6.5,
-            },
+            crate::test_fixtures::fly_camera(),
             camera_component.clone(),
             Projection::Perspective(projection),
             Transform::IDENTITY,
@@ -4463,7 +4398,7 @@ mod tests {
         use bevy::window::{CursorGrabMode, CursorOptions};
 
         for defer_restore in [false, true] {
-            let mut app = App::new();
+            let mut app = crate::test_fixtures::bare_app();
             app.add_plugins((MinimalPlugins, InputPlugin))
                 .add_message::<MouseMotion>()
                 .add_message::<MouseWheel>()
@@ -4488,7 +4423,7 @@ mod tests {
                 .init_resource::<FolderHandles>()
                 .init_resource::<SelectionBox>()
                 .init_resource::<SelectionState>()
-                .insert_resource(crate::tests::test_scene())
+                .insert_resource(crate::test_fixtures::empty_scene())
                 .insert_resource(ImagePointIndex::new(&[]))
                 .insert_resource(ImageLoadingState::new(Vec::new(), 1 << 30, 1, 0))
                 .init_resource::<PointCloud>()
@@ -4540,13 +4475,7 @@ mod tests {
             let camera_entity = app
                 .world_mut()
                 .spawn((
-                    FlyCamera {
-                        yaw: 0.0,
-                        pitch: 0.0,
-                        sensitivity: 0.01,
-                        velocity: Vec3::ZERO,
-                        velocity_response: 6.5,
-                    },
+                    crate::test_fixtures::fly_camera_with(|camera| camera.sensitivity = 0.01),
                     camera_component.clone(),
                     Projection::Perspective(projection),
                     Transform::IDENTITY,
@@ -4578,15 +4507,11 @@ mod tests {
                 ))
                 .id();
 
-            let mut window = Window {
-                resolution: bevy::window::WindowResolution::new(1280, 720),
-                ..default()
-            };
-            window.set_cursor_position(Some(start_screen));
-            let window_entity = app
-                .world_mut()
-                .spawn((window, CursorOptions::default(), PrimaryWindow))
-                .id();
+            let window_entity = crate::test_fixtures::spawn_primary_window(
+                app.world_mut(),
+                UVec2::new(1280, 720),
+                Some(start_screen),
+            );
 
             let mouse_button_for = |app: &App, action: Action| {
                 app.world()
@@ -4777,8 +4702,8 @@ mod tests {
         let billboard_image_id = point.image_id;
         let points = vec![point.clone()];
 
-        let mut app = App::new();
-        let mut scene = crate::tests::test_scene();
+        let mut app = crate::test_fixtures::bare_app();
+        let mut scene = crate::test_fixtures::empty_scene();
         scene.image_points.clone_from(&points);
         let index = ImagePointIndex::new(&points);
         app.add_plugins(MinimalPlugins)
@@ -4832,13 +4757,7 @@ mod tests {
         };
         let camera_pose = GlobalTransform::from(Transform::IDENTITY);
         app.world_mut().spawn((
-            FlyCamera {
-                yaw: 0.0,
-                pitch: 0.0,
-                sensitivity: 0.002,
-                velocity: Vec3::ZERO,
-                velocity_response: 6.5,
-            },
+            crate::test_fixtures::fly_camera(),
             camera_component.clone(),
             Projection::Perspective(projection),
             Transform::IDENTITY,
@@ -4850,12 +4769,11 @@ mod tests {
         let start_screen = camera_component
             .world_to_viewport(&camera_pose, grabbed_world_start)
             .expect("grabbed point in view");
-        let mut window = Window {
-            resolution: bevy::window::WindowResolution::new(1280, 720),
-            ..default()
-        };
-        window.set_cursor_position(Some(start_screen));
-        let window_entity = app.world_mut().spawn((window, PrimaryWindow)).id();
+        let window_entity = crate::test_fixtures::spawn_primary_window(
+            app.world_mut(),
+            UVec2::new(1280, 720),
+            Some(start_screen),
+        );
 
         let placeable = app
             .world_mut()
@@ -4963,7 +4881,7 @@ mod tests {
         use bevy::input::{mouse::MouseButtonInput, ButtonState, InputPlugin};
         use bevy::window::{CursorGrabMode, CursorOptions};
 
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins((MinimalPlugins, InputPlugin))
             .add_message::<MouseMotion>()
             .add_message::<spatial_viewer_ui::WorldRightClick>()
@@ -4988,15 +4906,11 @@ mod tests {
             .resource_mut::<crate::RightDragCursorState>()
             .set_defer_cursor_restore_for_test(true);
 
-        let mut window = Window {
-            resolution: bevy::window::WindowResolution::new(1280, 720),
-            ..default()
-        };
-        window.set_cursor_position(Some(Vec2::new(300.0, 200.0)));
-        let window_entity = app
-            .world_mut()
-            .spawn((window, CursorOptions::default(), PrimaryWindow))
-            .id();
+        let window_entity = crate::test_fixtures::spawn_primary_window(
+            app.world_mut(),
+            UVec2::new(1280, 720),
+            Some(Vec2::new(300.0, 200.0)),
+        );
 
         let look = app
             .world()
@@ -5101,8 +5015,8 @@ mod tests {
             let billboard_image_id = point.image_id;
             let points = vec![point.clone()];
 
-            let mut app = App::new();
-            let mut scene = crate::tests::test_scene();
+            let mut app = crate::test_fixtures::bare_app();
+            let mut scene = crate::test_fixtures::empty_scene();
             scene.billboard_world_size = min_distance;
             scene.image_points.clone_from(&points);
             let index = ImagePointIndex::new(&points);
@@ -5157,13 +5071,7 @@ mod tests {
             };
             let camera_pose = GlobalTransform::from(Transform::IDENTITY);
             app.world_mut().spawn((
-                FlyCamera {
-                    yaw: 0.0,
-                    pitch: 0.0,
-                    sensitivity: 0.002,
-                    velocity: Vec3::ZERO,
-                    velocity_response: 6.5,
-                },
+                crate::test_fixtures::fly_camera(),
                 camera_component.clone(),
                 Projection::Perspective(projection),
                 Transform::IDENTITY,
@@ -5176,12 +5084,11 @@ mod tests {
             let start_screen = camera_component
                 .world_to_viewport(&camera_pose, grabbed_world_start)
                 .expect("grabbed point in view");
-            let mut window = Window {
-                resolution: bevy::window::WindowResolution::new(1280, 720),
-                ..default()
-            };
-            window.set_cursor_position(Some(start_screen));
-            let window_entity = app.world_mut().spawn((window, PrimaryWindow)).id();
+            let window_entity = crate::test_fixtures::spawn_primary_window(
+                app.world_mut(),
+                UVec2::new(1280, 720),
+                Some(start_screen),
+            );
 
             let placeable = app
                 .world_mut()
@@ -5364,8 +5271,8 @@ mod tests {
         let bb_id = pt.image_id;
         let pts = vec![pt.clone()];
 
-        let mut app = App::new();
-        let mut scene = crate::tests::test_scene();
+        let mut app = crate::test_fixtures::bare_app();
+        let mut scene = crate::test_fixtures::empty_scene();
         scene.billboard_world_size = min_distance;
         scene.image_points.clone_from(&pts);
         let index = ImagePointIndex::new(&pts);
@@ -5420,13 +5327,7 @@ mod tests {
         };
         let camera_pose = GlobalTransform::from(Transform::IDENTITY);
         app.world_mut().spawn((
-            FlyCamera {
-                yaw: 0.0,
-                pitch: 0.0,
-                sensitivity: 0.002,
-                velocity: Vec3::ZERO,
-                velocity_response: 6.5,
-            },
+            crate::test_fixtures::fly_camera(),
             camera_component.clone(),
             Projection::Perspective(projection),
             Transform::IDENTITY,
@@ -5444,12 +5345,11 @@ mod tests {
             .world_to_viewport(&camera_pose, target_world_dir)
             .expect("20-deg swung bar target in view");
 
-        let mut window = Window {
-            resolution: bevy::window::WindowResolution::new(1920, 1080),
-            ..default()
-        };
-        window.set_cursor_position(Some(start_screen));
-        let window_entity = app.world_mut().spawn((window, PrimaryWindow)).id();
+        let window_entity = crate::test_fixtures::spawn_primary_window(
+            app.world_mut(),
+            UVec2::new(1920, 1080),
+            Some(start_screen),
+        );
 
         let gallery_entity = app
             .world_mut()
@@ -5553,8 +5453,8 @@ mod tests {
         pts2[1].position = bb_b_pos;
         let (bb_a_id, bb_b_id) = (pts2[0].image_id, pts2[1].image_id);
 
-        let mut app2 = App::new();
-        let mut scene2 = crate::tests::test_scene();
+        let mut app2 = crate::test_fixtures::bare_app();
+        let mut scene2 = crate::test_fixtures::empty_scene();
         scene2.billboard_world_size = min_distance;
         scene2.image_points.clone_from(&pts2);
         let index2 = ImagePointIndex::new(&pts2);
@@ -5592,13 +5492,7 @@ mod tests {
             .add_systems(Update, handle_selection_and_drag);
 
         app2.world_mut().spawn((
-            FlyCamera {
-                yaw: 0.0,
-                pitch: 0.0,
-                sensitivity: 0.002,
-                velocity: Vec3::ZERO,
-                velocity_response: 6.5,
-            },
+            crate::test_fixtures::fly_camera(),
             camera_component.clone(),
             Projection::Perspective(PerspectiveProjection {
                 fov: std::f32::consts::FRAC_PI_4,
@@ -5608,12 +5502,11 @@ mod tests {
             Transform::IDENTITY,
             camera_pose,
         ));
-        let mut window2 = Window {
-            resolution: bevy::window::WindowResolution::new(1920, 1080),
-            ..default()
-        };
-        window2.set_cursor_position(Some(start_screen));
-        let window2_entity = app2.world_mut().spawn((window2, PrimaryWindow)).id();
+        let window2_entity = crate::test_fixtures::spawn_primary_window(
+            app2.world_mut(),
+            UVec2::new(1920, 1080),
+            Some(start_screen),
+        );
         let gallery2 = app2
             .world_mut()
             .spawn((
@@ -5703,8 +5596,8 @@ mod tests {
             pt.position = swing_inv
                 * (dir_after * offset_along + Vec3::new(0.0, 0.2 * (idx as f32 - 5.5), 0.0));
         }
-        let mut app12 = App::new();
-        let mut scene12 = crate::tests::test_scene();
+        let mut app12 = crate::test_fixtures::bare_app();
+        let mut scene12 = crate::test_fixtures::empty_scene();
         scene12.billboard_world_size = min_distance;
         scene12.image_points.clone_from(&pts12);
         let index12 = ImagePointIndex::new(&pts12);
@@ -5742,13 +5635,7 @@ mod tests {
             .init_resource::<BillboardTierStore>()
             .add_systems(Update, handle_selection_and_drag);
         app12.world_mut().spawn((
-            FlyCamera {
-                yaw: 0.0,
-                pitch: 0.0,
-                sensitivity: 0.002,
-                velocity: Vec3::ZERO,
-                velocity_response: 6.5,
-            },
+            crate::test_fixtures::fly_camera(),
             camera_component.clone(),
             Projection::Perspective(PerspectiveProjection {
                 fov: std::f32::consts::FRAC_PI_4,
@@ -5758,12 +5645,11 @@ mod tests {
             Transform::IDENTITY,
             camera_pose,
         ));
-        let mut window12 = Window {
-            resolution: bevy::window::WindowResolution::new(1920, 1080),
-            ..default()
-        };
-        window12.set_cursor_position(Some(start_screen));
-        let window12_entity = app12.world_mut().spawn((window12, PrimaryWindow)).id();
+        let window12_entity = crate::test_fixtures::spawn_primary_window(
+            app12.world_mut(),
+            UVec2::new(1920, 1080),
+            Some(start_screen),
+        );
         let gallery12 = app12
             .world_mut()
             .spawn((

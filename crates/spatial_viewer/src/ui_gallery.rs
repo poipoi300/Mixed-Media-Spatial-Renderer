@@ -1000,7 +1000,7 @@ mod tests {
 
     #[test]
     fn gallery_landscape_keeps_the_viewers_default_raster_shadows() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins(crate::graphics::GraphicsPlugin)
             .insert_resource(UiGalleryRun::new(PathBuf::new()))
             .insert_resource(page_scenery(GalleryPage::Pause(PauseScreen::Scenery)))

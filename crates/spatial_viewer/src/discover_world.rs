@@ -3114,11 +3114,10 @@ mod tests {
     use bevy::input::{ButtonState, InputPlugin};
     use bevy::prelude::MouseButton as Pointer;
     use bevy::time::TimeUpdateStrategy;
-    use bevy::window::WindowResolution;
     use std::sync::Arc;
 
     fn lifecycle_app() -> App {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins(MinimalPlugins)
             .add_message::<PlaceableMoved>()
             .init_resource::<Assets<Mesh>>()
@@ -3233,13 +3232,7 @@ mod tests {
             .spawn((
                 Transform::from_xyz(0.0, 0.0, 10.0),
                 Projection::Perspective(PerspectiveProjection::default()),
-                FlyCamera {
-                    yaw: 0.0,
-                    pitch: 0.0,
-                    sensitivity: 0.0025,
-                    velocity: Vec3::ZERO,
-                    velocity_response: 6.5,
-                },
+                crate::test_fixtures::fly_camera(),
             ))
             .id();
         {
@@ -4349,7 +4342,7 @@ mod tests {
 
     #[test]
     fn pointer_ray_maps_to_ui_cursor_highlights_chrome_and_return_arrow_queues_minimize() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins((MinimalPlugins, InputPlugin))
             .init_resource::<Assets<StandardMaterial>>()
             .init_resource::<DiscoverWorldAssets>()
@@ -4410,12 +4403,11 @@ mod tests {
             assets.return_ring_material = Some(return_ring_mat.clone());
             assets.return_ring_hovered_material = Some(return_ring_hovered_mat.clone());
         }
-        let mut window = Window {
-            resolution: WindowResolution::new(800, 600),
-            ..default()
-        };
-        window.set_cursor_position(Some(Vec2::new(400.0, 300.0)));
-        app.world_mut().spawn((window, PrimaryWindow));
+        crate::test_fixtures::spawn_primary_window(
+            app.world_mut(),
+            UVec2::new(800, 600),
+            Some(Vec2::new(400.0, 300.0)),
+        );
         let camera_pose = Transform::from_xyz(0.0, 0.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y);
         let projection = Projection::Perspective(PerspectiveProjection::default());
         let mut camera_component = Camera::default();
@@ -4431,13 +4423,7 @@ mod tests {
                 projection,
                 camera_pose,
                 GlobalTransform::from(camera_pose),
-                FlyCamera {
-                    yaw: 0.0,
-                    pitch: 0.0,
-                    sensitivity: 0.0025,
-                    velocity: Vec3::ZERO,
-                    velocity_response: 6.5,
-                },
+                crate::test_fixtures::fly_camera(),
             ))
             .id();
         let geometry = gallery_geometry(DISCOVER_UI_LOGICAL_SIZE, BILLBOARD_WORLD_SIZE);
@@ -4705,7 +4691,7 @@ mod tests {
 
     #[test]
     fn discover_pointer_respects_live_window_billboard_and_gizmo_depth_order() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins((MinimalPlugins, InputPlugin))
             .init_resource::<DiscoverGalleryBarHover>()
             .init_resource::<DiscoverCardReturnHover>()
@@ -4726,12 +4712,11 @@ mod tests {
                     .chain(),
             );
 
-        let mut window = Window {
-            resolution: WindowResolution::new(800, 600),
-            ..default()
-        };
-        window.set_cursor_position(Some(Vec2::new(400.0, 300.0)));
-        app.world_mut().spawn((window, PrimaryWindow));
+        crate::test_fixtures::spawn_primary_window(
+            app.world_mut(),
+            UVec2::new(800, 600),
+            Some(Vec2::new(400.0, 300.0)),
+        );
         let camera_pose = Transform::from_xyz(0.0, 0.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y);
         let projection = Projection::Perspective(PerspectiveProjection::default());
         let mut camera_component = Camera::default();
@@ -4747,13 +4732,7 @@ mod tests {
                 projection,
                 camera_pose,
                 GlobalTransform::from(camera_pose),
-                FlyCamera {
-                    yaw: 0.0,
-                    pitch: 0.0,
-                    sensitivity: 0.0025,
-                    velocity: Vec3::ZERO,
-                    velocity_response: 6.5,
-                },
+                crate::test_fixtures::fly_camera(),
             ))
             .id();
 
@@ -4993,7 +4972,7 @@ mod tests {
 
     #[test]
     fn minimizing_card_tracks_moved_gallery_slot() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins(MinimalPlugins)
             .init_resource::<Assets<StandardMaterial>>()
             .init_resource::<Panel>()
@@ -5075,7 +5054,7 @@ mod tests {
             ui_layout_system, ComputedUiRenderTargetInfo, ComputedUiTargetCamera, UiScale,
         };
 
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins((
             MinimalPlugins,
             AssetPlugin::default(),
@@ -5207,7 +5186,7 @@ mod tests {
             UiSystems,
         };
 
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins((
             MinimalPlugins,
             HierarchyPropagatePlugin::<ComputedUiTargetCamera>::new(PostUpdate),
@@ -5566,7 +5545,7 @@ mod tests {
 
     #[test]
     fn plugin_registers_and_updates_without_query_conflicts() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins((MinimalPlugins, InputPlugin))
             .init_resource::<Assets<Mesh>>()
             .init_resource::<Assets<Image>>()
@@ -5821,7 +5800,7 @@ mod tests {
 
     #[test]
     fn switching_discover_ui_mode_toggles_3d_gallery_and_2d_overlay_cleanly() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins((MinimalPlugins, InputPlugin))
             .init_resource::<Assets<Mesh>>()
             .init_resource::<Assets<Image>>()
@@ -5871,13 +5850,7 @@ mod tests {
         app.world_mut().spawn((
             Camera3d::default(),
             Transform::IDENTITY,
-            FlyCamera {
-                yaw: 0.0,
-                pitch: 0.0,
-                sensitivity: 0.0025,
-                velocity: Vec3::ZERO,
-                velocity_response: 6.5,
-            },
+            crate::test_fixtures::fly_camera(),
         ));
 
         // Open Discover in default 3D in-world mode.
@@ -5958,13 +5931,12 @@ mod tests {
             mouse::{MouseButtonInput, MouseMotion},
             ButtonState,
         };
-        use bevy::window::WindowResolution;
         use spatial_viewer_ui::{
             Action, ControlBindings, ControlInputState, Input, NavigationSettings, TypingFocus,
             UiInputCapture, WorldRightClick,
         };
 
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins((
             MinimalPlugins,
             InputPlugin,
@@ -6025,15 +5997,11 @@ mod tests {
         let select_button = mouse_button_for(&app, Action::Select);
         let look_button = mouse_button_for(&app, Action::Look);
 
-        let mut window = Window {
-            resolution: WindowResolution::new(1280, 720),
-            ..default()
-        };
-        window.set_cursor_position(Some(Vec2::new(640.0, 360.0)));
-        let window_entity = app
-            .world_mut()
-            .spawn((window, CursorOptions::default(), PrimaryWindow))
-            .id();
+        let window_entity = crate::test_fixtures::spawn_primary_window(
+            app.world_mut(),
+            UVec2::new(1280, 720),
+            Some(Vec2::new(640.0, 360.0)),
+        );
 
         let discover_camera = app.world_mut().spawn((Camera2d, Camera::default())).id();
         let mut camera = Camera {
@@ -6050,13 +6018,7 @@ mod tests {
         let camera_entity = app
             .world_mut()
             .spawn((
-                FlyCamera {
-                    yaw: 0.0,
-                    pitch: 0.0,
-                    sensitivity: 0.01,
-                    velocity: Vec3::ZERO,
-                    velocity_response: 6.5,
-                },
+                crate::test_fixtures::fly_camera_with(|camera| camera.sensitivity = 0.01),
                 camera,
                 Projection::Perspective(PerspectiveProjection {
                     aspect_ratio: 1280.0 / 720.0,
@@ -6319,7 +6281,7 @@ mod tests {
 
     #[test]
     fn popped_out_card_return_icon_stays_clickable_after_switching_to_2d_mode() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins((MinimalPlugins, bevy::input::InputPlugin))
             .init_resource::<PauseMenuState>()
             .init_resource::<DiscoverInWorld>()
@@ -6357,13 +6319,7 @@ mod tests {
         };
         let camera_pose = GlobalTransform::from(Transform::IDENTITY);
         app.world_mut().spawn((
-            FlyCamera {
-                yaw: 0.0,
-                pitch: 0.0,
-                sensitivity: 0.002,
-                velocity: Vec3::ZERO,
-                velocity_response: 6.5,
-            },
+            crate::test_fixtures::fly_camera(),
             camera_component.clone(),
             Transform::IDENTITY,
             camera_pose,
@@ -6378,12 +6334,11 @@ mod tests {
             .world_to_viewport(&camera_pose, icon_world)
             .expect("icon in view");
 
-        let mut window = Window {
-            resolution: bevy::window::WindowResolution::new(1280, 720),
-            ..default()
-        };
-        window.set_cursor_position(Some(icon_screen));
-        let window_entity = app.world_mut().spawn((window, PrimaryWindow)).id();
+        let window_entity = crate::test_fixtures::spawn_primary_window(
+            app.world_mut(),
+            UVec2::new(1280, 720),
+            Some(icon_screen),
+        );
 
         app.world_mut().spawn((
             card_pose,
@@ -6770,7 +6725,7 @@ mod tests {
 
     #[test]
     fn setup_discover_ui_surface_creates_screen_sized_perspective_target() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins((MinimalPlugins, InputPlugin))
             .init_resource::<Assets<Mesh>>()
             .init_resource::<Assets<Image>>()
@@ -6782,13 +6737,7 @@ mod tests {
             .init_resource::<Panel>()
             .init_resource::<PreviewTextureBank>()
             .add_plugins(DiscoverWorldPlugin);
-        app.world_mut().spawn((
-            Window {
-                resolution: bevy::window::WindowResolution::new(1920, 1080),
-                ..default()
-            },
-            PrimaryWindow,
-        ));
+        crate::test_fixtures::spawn_primary_window(app.world_mut(), UVec2::new(1920, 1080), None);
         app.update();
 
         let in_world = app.world().resource::<DiscoverInWorld>();
@@ -6833,7 +6782,7 @@ mod tests {
             })
             .expect("select action bound to mouse button");
 
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins((MinimalPlugins, InputPlugin))
             .init_resource::<DiscoverGalleryBarHover>()
             .init_resource::<DiscoverCardReturnHover>()
@@ -6844,12 +6793,11 @@ mod tests {
             .init_resource::<RenderResolutionSettings>()
             .add_systems(Update, route_discover_pointer);
 
-        let mut window = Window {
-            resolution: WindowResolution::new(800, 600),
-            ..default()
-        };
-        window.set_cursor_position(Some(Vec2::new(400.0, 300.0)));
-        let win = app.world_mut().spawn((window, PrimaryWindow)).id();
+        let win = crate::test_fixtures::spawn_primary_window(
+            app.world_mut(),
+            UVec2::new(800, 600),
+            Some(Vec2::new(400.0, 300.0)),
+        );
         let camera_pose = Transform::from_xyz(0.0, 0.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y);
         let projection = Projection::Perspective(PerspectiveProjection::default());
         let mut camera_component = Camera::default();
@@ -6865,13 +6813,7 @@ mod tests {
                 projection,
                 camera_pose,
                 GlobalTransform::from(camera_pose),
-                FlyCamera {
-                    yaw: 0.0,
-                    pitch: 0.0,
-                    sensitivity: 0.0025,
-                    velocity: Vec3::ZERO,
-                    velocity_response: 6.5,
-                },
+                crate::test_fixtures::fly_camera(),
             ))
             .id();
         let geometry = gallery_geometry(DISCOVER_UI_LOGICAL_SIZE, BILLBOARD_WORLD_SIZE);
@@ -7124,7 +7066,7 @@ mod tests {
         use bevy::app::{HierarchyPropagatePlugin, PropagateSet};
         use bevy::ui::ComputedUiRenderTargetInfo;
 
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins(HierarchyPropagatePlugin::<ComputedUiRenderTargetInfo>::new(
             PostUpdate,
         ));
@@ -7190,13 +7132,7 @@ mod tests {
             fly_cam,
             proj,
             Transform::from_xyz(0.0, 0.0, spawn_d / 6.0).looking_at(Vec3::ZERO, Vec3::Y),
-            FlyCamera {
-                yaw: 0.0,
-                pitch: 0.0,
-                sensitivity: 0.0025,
-                velocity: Vec3::ZERO,
-                velocity_response: 6.5,
-            },
+            crate::test_fixtures::fly_camera(),
         ));
         let surface_tf = Transform::from_scale(Vec3::new(geom.content.x, geom.content.y, 1.0));
         app.world_mut()
@@ -7261,7 +7197,7 @@ mod tests {
             }))
             .unwrap()
         };
-        let mut scene = crate::tests::test_scene();
+        let mut scene = crate::test_fixtures::empty_scene();
         std::sync::Arc::make_mut(&mut scene.projection).points = picture
             .iter()
             .map(|_| point(1, None))
@@ -7381,7 +7317,7 @@ mod tests {
 
     #[test]
     fn the_drag_bar_follows_a_theme_change() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.init_resource::<HudTheme>()
             .init_resource::<Assets<Image>>()
             .init_resource::<Assets<StandardMaterial>>()

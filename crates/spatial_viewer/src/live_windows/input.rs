@@ -888,11 +888,10 @@ mod tests {
     fn app_with_window_and(shown: Shown, distance: f32) -> App {
         use crate::video_controls::VideoControlsOwner;
         use crate::video_strip::VideoStripPart;
-        use bevy::camera::RenderTargetInfo;
 
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.init_resource::<PauseMenuState>()
-            .insert_resource(crate::tests::test_scene())
+            .insert_resource(crate::test_fixtures::empty_scene())
             .init_resource::<RenderResolutionSettings>()
             .init_resource::<LivePassthrough>()
             .init_resource::<RightDragCursorState>()
@@ -901,32 +900,14 @@ mod tests {
             .init_resource::<UiInputCapture>()
             .init_resource::<ImageMorph>()
             .add_systems(Update, track_live_window_pointer);
-        let mut window = Window {
-            resolution: (800, 600).into(),
-            ..default()
-        };
-        window.set_cursor_position(Some(Vec2::new(400.0, 300.0)));
-        app.world_mut()
-            .spawn((window, CursorOptions::default(), PrimaryWindow));
-        let projection = Projection::from(PerspectiveProjection::default());
-        let mut camera = Camera::default();
-        camera.computed.target_info = Some(RenderTargetInfo {
-            physical_size: UVec2::new(800, 600),
-            scale_factor: 1.0,
-        });
-        camera.computed.clip_from_view = projection.get_clip_from_view();
-        app.world_mut().spawn((
-            camera,
-            Transform::IDENTITY,
-            GlobalTransform::IDENTITY,
-            FlyCamera {
-                yaw: 0.0,
-                pitch: 0.0,
-                sensitivity: 0.002,
-                velocity: Vec3::ZERO,
-                velocity_response: 6.5,
-            },
-        ));
+        crate::test_fixtures::spawn_primary_window(
+            app.world_mut(),
+            UVec2::new(800, 600),
+            Some(Vec2::new(400.0, 300.0)),
+        );
+        crate::test_fixtures::camera_at(Transform::IDENTITY)
+            .with_viewport(UVec2::new(800, 600))
+            .spawn(app.world_mut());
         let quad_at = |distance: f32| {
             let pose = Transform::from_xyz(0.0, 0.0, -distance).with_scale(Vec3::splat(4.0));
             (GlobalTransform::from(pose), InheritedVisibility::VISIBLE)

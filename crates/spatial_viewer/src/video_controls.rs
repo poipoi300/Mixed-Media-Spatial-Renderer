@@ -1457,7 +1457,7 @@ mod tests {
         controls.start_clock(VIDEO, &key, duration, 0.0);
         let mut playback = VideoPlaybackState::default();
         playback.activate(VIDEO, path, 128);
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.insert_resource(probes)
             .insert_resource(controls)
             .insert_resource(playback)
@@ -1543,8 +1543,6 @@ mod tests {
 
     #[test]
     fn display_matrix_keeps_playback_picking_and_strip_on_the_picture() {
-        use std::time::{Duration, Instant};
-
         let Some(fixtures) = rotation_fixtures() else {
             return;
         };
@@ -1571,18 +1569,17 @@ mod tests {
                         .resource_mut::<VideoControlsState>()
                         .seek_by(VIDEO, 2.2);
                 }
-                let deadline = Instant::now() + Duration::from_secs(10);
-                while app
-                    .world()
-                    .get::<VideoFrameTexture>(billboard)
-                    .is_none_or(|texture| {
-                        texture.geometry_seek_generation != Some(generation as u64)
-                    })
-                {
-                    app.update();
-                    assert!(Instant::now() < deadline, "no playback frame for {name}");
-                    std::thread::sleep(Duration::from_millis(2));
-                }
+                crate::test_fixtures::advance_frames_until(
+                    &mut app,
+                    &format!("playback frame for {name}"),
+                    |app| {
+                        app.world()
+                            .get::<VideoFrameTexture>(billboard)
+                            .is_some_and(|texture| {
+                                texture.geometry_seek_generation == Some(generation as u64)
+                            })
+                    },
+                );
                 let world = app.world();
                 let shown = world.get::<MediaBillboard>(billboard).unwrap();
                 let surface = shown.surface_assets.entity.unwrap();
@@ -1596,36 +1593,32 @@ mod tests {
     /// Plays the clip until `end_seconds`, half a frame at a time and each only
     /// once its frame is there.
     fn play_to(app: &mut App, end_seconds: f32, mut each_step: impl FnMut(&mut World, f32)) {
-        use std::time::{Duration, Instant};
-
         let settings = MediaSettings::in_memory();
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            app.update();
-            let world = app.world_mut();
-            let mut controls = world.resource_mut::<VideoControlsState>();
-            let clock = controls.clock_mut(VIDEO);
-            clock.playing = true;
-            let seconds = clock.time_seconds;
-            each_step(world, seconds);
-            world.resource_scope(|world, mut controls: Mut<VideoControlsState>| {
-                let playback = world.resource::<VideoPlaybackState>();
-                if playback.shows_frame_at(VIDEO, seconds) {
-                    if seconds >= end_seconds {
-                        controls.clock_mut(VIDEO).playing = false;
-                    } else {
-                        let shown = |_, _| true;
-                        controls.advance_clocks(0.1, &settings, |_, _| AudioClock::Free, shown);
+        crate::test_fixtures::advance_frames_until_some(
+            app,
+            &format!("playback reaching {end_seconds} s"),
+            |app| {
+                let world = app.world_mut();
+                let mut controls = world.resource_mut::<VideoControlsState>();
+                let clock = controls.clock_mut(VIDEO);
+                clock.playing = true;
+                let seconds = clock.time_seconds;
+                each_step(world, seconds);
+                world.resource_scope(|world, mut controls: Mut<VideoControlsState>| {
+                    let playback = world.resource::<VideoPlaybackState>();
+                    if playback.shows_frame_at(VIDEO, seconds) {
+                        if seconds >= end_seconds {
+                            controls.clock_mut(VIDEO).playing = false;
+                        } else {
+                            let shown = |_, _| true;
+                            controls.advance_clocks(0.1, &settings, |_, _| AudioClock::Free, shown);
+                        }
                     }
-                }
-            });
-            let clock = app.world().resource::<VideoControlsState>().clock(VIDEO);
-            if !clock.unwrap().playing {
-                return;
-            }
-            assert!(Instant::now() < deadline, "stuck at {seconds} s");
-            std::thread::sleep(Duration::from_millis(2));
-        }
+                });
+                let clock = app.world().resource::<VideoControlsState>().clock(VIDEO);
+                (!clock.unwrap().playing).then_some(())
+            },
+        );
     }
 
     #[test]
@@ -1772,28 +1765,17 @@ mod tests {
 
     #[test]
     fn poster_arrival_keeps_playing_and_primary_replacement_clears_the_clock() {
-        use crate::image_loading::{BillboardPoint, BillboardSurfaceAssets};
+        use crate::image_loading::BillboardSurfaceAssets;
 
-        let mut point = BillboardPoint {
-            semantic_target_eligible: false,
-            image_id: VIDEO,
-            path: path(),
-            display_face_path: Some(path()),
-            point_key: Some("clip".into()),
-            status: spatial_api::PointStatus::Ready,
-            position: Vec3::ZERO,
-            metric_position: None,
-            scale: 1.0,
-            score: None,
-            is_query: false,
-            is_video: true,
-            duration_seconds: Some(10.0),
-            source_size: None,
-            coordinate_labels: [None, None, None],
-            media_rev: 1,
-            primary_rev: 1,
-            tile: None,
-        };
+        let mut point = crate::test_fixtures::point_with(VIDEO, Vec3::ZERO, |point| {
+            point.path = path();
+            point.display_face_path = Some(path());
+            point.point_key = Some("clip".into());
+            point.is_video = true;
+            point.duration_seconds = Some(10.0);
+            point.media_rev = 1;
+            point.primary_rev = 1;
+        });
         let mut billboard = MediaBillboard {
             image_id: VIDEO,
             point_key: point.point_key.clone(),
@@ -1817,7 +1799,7 @@ mod tests {
                 2.0,
             )
             .playing = true;
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.insert_resource(controls)
             .init_resource::<VideoPlaybackState>()
             .insert_resource(AudioPlaybackState::without_output())
@@ -1857,8 +1839,6 @@ mod tests {
 
     #[test]
     fn a_video_with_nothing_to_play_stops_and_can_be_tried_again() {
-        use std::time::{Duration, Instant};
-
         bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
         let folder = crate::ffmpeg_pipe::test_support::TempDirGuard::new("nothing_to_play");
         let path = folder.path().join("clip.mp4");
@@ -1887,12 +1867,7 @@ mod tests {
                 let controls = app.world().resource::<VideoControlsState>();
                 controls.clock(VIDEO).is_some()
             };
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while started(&app) {
-                assert!(Instant::now() < deadline, "still said to play");
-                app.update();
-                std::thread::sleep(Duration::from_millis(2));
-            }
+            crate::test_fixtures::advance_frames_until(&mut app, "video stop", |app| !started(app));
             for _ in 0..5 {
                 app.update();
             }

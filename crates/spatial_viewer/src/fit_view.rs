@@ -492,7 +492,7 @@ mod tests {
 
         let mut clock = Time::<Real>::default();
         clock.advance_by(std::time::Duration::from_millis(70));
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.insert_resource(clock)
             .init_resource::<AnimationSettings>()
             .init_resource::<ControlBindings>()
@@ -502,19 +502,7 @@ mod tests {
             .init_resource::<ButtonInput<MouseButton>>()
             .init_resource::<CameraFlight>()
             .add_systems(Update, fly_camera_to_fit);
-        let camera = app
-            .world_mut()
-            .spawn((
-                Transform::IDENTITY,
-                FlyCamera {
-                    yaw: 0.,
-                    pitch: 0.,
-                    sensitivity: 0.002,
-                    velocity: Vec3::ZERO,
-                    velocity_response: 6.5,
-                },
-            ))
-            .id();
+        let camera = crate::test_fixtures::camera_at(Transform::IDENTITY).spawn(app.world_mut());
         fly_to_pose(
             &mut app.world_mut().resource_mut::<CameraFlight>(),
             &Transform::IDENTITY,
@@ -565,7 +553,7 @@ mod tests {
         use bevy::ecs::system::RunSystemOnce;
         use spatial_viewer_ui::{ControlBindings, ControlInputState, TypingFocus};
 
-        let mut scene = crate::tests::test_scene();
+        let mut scene = crate::test_fixtures::empty_scene();
         let points = [(0, [0.0; 3]), (1, [2.0, 0.0, 0.0]), (2, [4.0, 0.0, 0.0])];
         scene.projection = crate::catalog_load::tests::test_snapshot(&points, true)
             .projection
@@ -576,7 +564,7 @@ mod tests {
             &crate::folders::ManualArrangement::default(),
         );
         scene.image_points = crate::folders::lay_out_points(&scene.projection, &input).points;
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.insert_resource(scene)
             .init_resource::<ControlBindings>()
             .init_resource::<ControlInputState>()
@@ -589,20 +577,9 @@ mod tests {
             .init_resource::<BillboardHover>()
             .init_resource::<CameraFlight>();
         app.world_mut().resource_mut::<PauseMenuState>().resume();
-        let camera = app
-            .world_mut()
-            .spawn((
-                Transform::from_xyz(0.0, 0.0, 200.0),
-                Projection::default(),
-                FlyCamera {
-                    yaw: 0.,
-                    pitch: 0.,
-                    sensitivity: 0.002,
-                    velocity: Vec3::ZERO,
-                    velocity_response: 6.5,
-                },
-            ))
-            .id();
+        let camera = crate::test_fixtures::camera_at(Transform::from_xyz(0.0, 0.0, 200.0))
+            .with_projection(Projection::default())
+            .spawn(app.world_mut());
         let fit = ControlBindings::default().slots(Action::FitSelection)[0];
         let Some(spatial_viewer_ui::Input::Key(fit)) = fit.map(|chord| chord.input) else {
             panic!("a key fits the selection");
@@ -648,7 +625,7 @@ mod tests {
 
         let mut clock = Time::<Real>::default();
         clock.advance_by(std::time::Duration::from_millis(70));
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.insert_resource(clock)
             .init_resource::<AnimationSettings>()
             .init_resource::<ControlBindings>()
@@ -663,19 +640,7 @@ mod tests {
             })
             .init_resource::<CameraFlight>()
             .add_systems(Update, fly_camera_to_fit);
-        let camera = app
-            .world_mut()
-            .spawn((
-                Transform::IDENTITY,
-                FlyCamera {
-                    yaw: 0.,
-                    pitch: 0.,
-                    sensitivity: 0.002,
-                    velocity: Vec3::ZERO,
-                    velocity_response: 6.5,
-                },
-            ))
-            .id();
+        let camera = crate::test_fixtures::camera_at(Transform::IDENTITY).spawn(app.world_mut());
         fly_to_pose(
             &mut app.world_mut().resource_mut::<CameraFlight>(),
             &Transform::IDENTITY,

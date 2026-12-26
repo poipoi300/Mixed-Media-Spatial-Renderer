@@ -535,7 +535,7 @@ mod tests {
             scene.folder_generation += 1;
         }
 
-        let mut scene = crate::tests::test_scene();
+        let mut scene = crate::test_fixtures::empty_scene();
         let mut folders = FolderViewState::default();
         let mut grouped = point(2, Some(1.0), "image");
         grouped.group = Some(spatial_api::PointGroup {
@@ -552,7 +552,7 @@ mod tests {
         let key = FolderKey::group("landscapes");
         assert!(!folders.is_open(&key));
 
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         let mut pause = PauseMenuState::default();
         pause.resume();
         app.insert_resource(pause)
@@ -571,17 +571,13 @@ mod tests {
             .init_resource::<ImageMorph>()
             .add_systems(Update, (handle_score_buttons, navigate_scores).chain());
         let world = app.world_mut();
-        world.spawn((
-            FlyCamera {
-                yaw: 0.0,
-                pitch: 0.0,
-                sensitivity: 0.0,
-                velocity: Vec3::ZERO,
-                velocity_response: 0.0,
-            },
-            Transform::from_xyz(0.0, 0.0, 15.0),
-            Projection::default(),
-        ));
+        crate::test_fixtures::camera_at(Transform::from_xyz(0.0, 0.0, 15.0))
+            .with_projection(Projection::default())
+            .with_fly(|camera| {
+                camera.sensitivity = 0.0;
+                camera.velocity_response = 0.0;
+            })
+            .spawn(world);
         let button = world
             .spawn((
                 Button,

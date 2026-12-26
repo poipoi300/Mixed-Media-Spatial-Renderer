@@ -3039,7 +3039,7 @@ mod tests {
 
     #[test]
     fn multiple_originals_stay_resident_and_world_cards_are_pinned_against_eviction() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins(MinimalPlugins)
             .init_resource::<Assets<Image>>()
             .init_resource::<DiscoveryPreviewLoader>()
@@ -3111,7 +3111,7 @@ mod tests {
 
     #[test]
     fn original_cache_enforces_byte_budget_and_caps_new_cards_when_pinned_fill_budget() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins(MinimalPlugins)
             .init_resource::<Assets<Image>>()
             .init_resource::<DiscoveryPreviewLoader>()
@@ -3247,7 +3247,7 @@ mod tests {
 
     #[test]
     fn thumbnail_cache_enforces_byte_budget_and_pauses_staging_when_full() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins(MinimalPlugins)
             .init_resource::<Assets<Image>>()
             .init_resource::<DiscoveryPreviewLoader>()
@@ -3402,7 +3402,7 @@ mod tests {
 
     #[test]
     fn pinned_review_slot_thumbnails_survive_byte_budget_eviction() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins(MinimalPlugins)
             .init_resource::<Assets<Image>>()
             .init_resource::<DiscoveryPreviewLoader>()
@@ -3516,7 +3516,7 @@ mod tests {
 
     #[test]
     fn gpu_readiness_holds_replacement_textures_until_render_world_confirms_upload() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins(MinimalPlugins)
             .init_resource::<Assets<Image>>()
             .init_resource::<DiscoveryPreviewLoader>()
@@ -3595,7 +3595,7 @@ mod tests {
 
     #[test]
     fn stale_session_replies_never_clear_active_in_flight_entries_and_release_worker_slots() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins(MinimalPlugins)
             .init_resource::<Assets<Image>>()
             .init_resource::<DiscoveryPreviewLoader>()
@@ -4094,7 +4094,7 @@ mod tests {
 
     #[test]
     fn budget_full_retries_automatically_when_pinned_bytes_drop() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins(MinimalPlugins)
             .init_resource::<Assets<Image>>()
             .init_resource::<DiscoveryPreviewLoader>()
@@ -4166,7 +4166,7 @@ mod tests {
 
     #[test]
     fn budget_full_retries_when_unpinned_staged_upload_drains_without_same_frame_churn() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins(MinimalPlugins)
             .init_resource::<Assets<Image>>()
             .init_resource::<DiscoveryPreviewLoader>()
@@ -4255,7 +4255,7 @@ mod tests {
 
     #[test]
     fn in_flight_budget_full_reply_does_not_latch_after_reserved_bytes_drop() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins(MinimalPlugins)
             .init_resource::<Assets<Image>>()
             .init_resource::<DiscoveryPreviewLoader>()
@@ -4338,7 +4338,7 @@ mod tests {
     /// Discover open on the tile "tile" with a card popped out of "card", all
     /// loaded, and one second between frames.
     fn release_app() -> App {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins((MinimalPlugins, AssetPlugin::default()))
             .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs(1)))
             .init_asset::<Image>()

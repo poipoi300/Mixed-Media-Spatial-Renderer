@@ -336,8 +336,8 @@ mod tests {
 
     #[test]
     fn overlay_builds_depth_writing_meshes_in_cube_space_and_reuses_them() {
-        let mut app = App::new();
-        let mut scene = crate::tests::test_scene();
+        let mut app = crate::test_fixtures::bare_app();
+        let mut scene = crate::test_fixtures::empty_scene();
         scene.billboard_world_size = 4.0;
         scene.folders.origin = Vec3::Z * 3.0;
         let mut paths = TrajectoryPaths::default();
@@ -412,7 +412,7 @@ mod tests {
 
     #[test]
     fn rail_actions_step_play_pause_and_submit_a_bookmark() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         let mut paths = TrajectoryPaths::default();
         let mut other = path("other", false);
         other.points.truncate(1);
@@ -429,7 +429,7 @@ mod tests {
         app.insert_resource(paths)
             .insert_resource(controls)
             .insert_resource(pause)
-            .insert_resource(crate::tests::test_scene())
+            .insert_resource(crate::test_fixtures::empty_scene())
             .insert_resource(
                 SessionStreamTask::from_health(
                     HealthResponse {
@@ -447,17 +447,13 @@ mod tests {
             .init_resource::<ButtonInput<MouseButton>>()
             .init_resource::<CameraFlight>()
             .add_systems(Update, handle_trajectory_actions);
-        app.world_mut().spawn((
-            Transform::default(),
-            Projection::default(),
-            FlyCamera {
-                yaw: 0.0,
-                pitch: 0.0,
-                sensitivity: 0.0,
-                velocity: Vec3::ZERO,
-                velocity_response: 1.0,
-            },
-        ));
+        crate::test_fixtures::camera_at(Transform::default())
+            .with_projection(Projection::default())
+            .with_fly(|camera| {
+                camera.sensitivity = 0.0;
+                camera.velocity_response = 1.0;
+            })
+            .spawn(app.world_mut());
 
         press(&mut app, Action::TrajectoryNextWaypoint);
         app.update();

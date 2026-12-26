@@ -1113,26 +1113,12 @@ mod tests {
     use crate::media_decode::encode_base_tile_from_rgba;
 
     fn sample_point(id: usize, pos: Vec3) -> BillboardPoint {
-        BillboardPoint {
-            image_id: id,
-            point_key: None,
-            status: PointStatus::Ready,
-            path: format!("img_{id}.png").into(),
-            display_face_path: Some(format!("img_{id}.png").into()),
-            position: pos,
-            metric_position: None,
-            scale: 1.0,
-            score: None,
-            is_query: false,
-            semantic_target_eligible: false,
-            is_video: false,
-            duration_seconds: None,
-            source_size: Some(UVec2::splat(512)),
-            coordinate_labels: [None, None, None],
-            media_rev: 0,
-            primary_rev: 0,
-            tile: None,
-        }
+        crate::test_fixtures::point_with(id, pos, |point| {
+            let path: Arc<str> = format!("img_{id}.png").into();
+            point.path = path.clone();
+            point.display_face_path = Some(path);
+            point.source_size = Some(UVec2::splat(512));
+        })
     }
 
     fn sample_tile() -> EncodedBaseTile {
@@ -1309,7 +1295,7 @@ mod tests {
             cancel: CancelToken::new(),
         });
 
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.insert_resource(loader)
             .insert_resource(atlas)
             .insert_resource(bridge)
@@ -1491,7 +1477,7 @@ mod tests {
             cancel: CancelToken::new(),
         });
 
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.insert_resource(loader)
             .insert_resource(atlas)
             .insert_resource(bridge)

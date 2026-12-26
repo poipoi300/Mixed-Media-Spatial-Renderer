@@ -1735,27 +1735,15 @@ mod tests {
 
     #[test]
     fn refresh_billboard_menu_stays_open_for_tier0_only_billboard_and_closes_on_revision_change() {
-        let mut app = App::new();
-        let point = crate::image_loading::BillboardPoint {
-            image_id: 7,
-            point_key: Some("k7".into()),
-            status: spatial_api::PointStatus::Ready,
-            path: "photo.png".into(),
-            display_face_path: Some("photo.png".into()),
-            position: Vec3::new(0.0, 0.0, -5.0),
-            metric_position: None,
-            scale: 1.0,
-            score: None,
-            is_query: false,
-            semantic_target_eligible: false,
-            is_video: false,
-            duration_seconds: None,
-            source_size: Some(UVec2::splat(512)),
-            coordinate_labels: [None, None, None],
-            media_rev: 1,
-            primary_rev: 1,
-            tile: None,
-        };
+        let mut app = crate::test_fixtures::bare_app();
+        let point = crate::test_fixtures::point_with(7, Vec3::new(0.0, 0.0, -5.0), |point| {
+            point.point_key = Some("k7".into());
+            point.path = "photo.png".into();
+            point.display_face_path = Some("photo.png".into());
+            point.source_size = Some(UVec2::splat(512));
+            point.media_rev = 1;
+            point.primary_rev = 1;
+        });
         let mut atlas = crate::base_atlas::BaseBillboardAtlas::default();
         let mut bridge = crate::base_atlas::BaseAtlasRenderBridge::default();
         let mut tiers = crate::tier_classifier::BillboardTierStore::default();
@@ -1799,25 +1787,19 @@ mod tests {
             },
         );
         app.insert_resource(PauseMenuState::default())
-            .insert_resource(ExplorerScene {
-                projection: Default::default(),
-                bounds: spatial_geometry::bounds_of([point.position]),
-                image_points: vec![point],
-                client: crate::SpatialApiClient::new("http://127.0.0.1:0".to_owned()),
-                projection_limit: 100,
-                folders: crate::folders::FolderScene::default(),
-                folder_generation: 0,
-                catalog_generation: 0,
-                texture_budget_mib: 512,
-                image_concurrency: 2,
-                max_texture_side: 0,
-                billboard_world_size: 4.0,
-                camera_speed: 10.0,
-                navigation_reference_distance: 10.0,
-                initial_view_distance: 10.0,
-                axis_labels: ["X".into(), "Y".into(), "Z".into()],
-                debug_probe_billboard: false,
-            })
+            .insert_resource(crate::test_fixtures::scene_with(|scene| {
+                scene.bounds = spatial_geometry::bounds_of([point.position]);
+                scene.image_points = vec![point];
+                scene.client = crate::SpatialApiClient::new("http://127.0.0.1:0".to_owned());
+                scene.projection_limit = 100;
+                scene.texture_budget_mib = 512;
+                scene.image_concurrency = 2;
+                scene.billboard_world_size = 4.0;
+                scene.camera_speed = 10.0;
+                scene.navigation_reference_distance = 10.0;
+                scene.initial_view_distance = 10.0;
+                scene.axis_labels = ["X".into(), "Y".into(), "Z".into()];
+            }))
             .insert_resource(MediaProbes::default())
             .insert_resource(MediaSettings::in_memory())
             .insert_resource(ItemActions::new(false))
@@ -1858,53 +1840,21 @@ mod tests {
     fn foreground_placeable_blocks_right_click_menu_for_billboard_behind_it() {
         use crate::image_loading::BillboardSurfaceAssets;
         use crate::manual_spacing::Placeable;
-        use bevy::camera::RenderTargetInfo;
-        use bevy::window::WindowResolution;
 
-        let mut app = App::new();
-        app.add_plugins(MinimalPlugins)
-            .add_message::<WorldRightClick>()
-            .init_resource::<UiInputCapture>()
-            .init_resource::<RenderResolutionSettings>()
-            .insert_resource(crate::tests::test_scene())
-            .init_resource::<FolderHandles>()
-            .init_resource::<ArrangementHistory>()
-            .init_resource::<FolderControls>()
-            .init_resource::<MediaProbes>()
-            .insert_resource(MediaSettings::in_memory())
-            .insert_resource(ItemActions::new(false))
-            .init_resource::<ImageMorph>()
-            .init_resource::<BillboardMenuTarget>()
+        let mut app = crate::test_fixtures::scene_app();
+        app.init_resource::<BillboardMenuTarget>()
             .init_resource::<ContextMenu<BillboardMenuCommand>>()
             .add_systems(Update, open_billboard_menu);
 
-        let mut window = Window {
-            resolution: WindowResolution::new(800, 600),
-            ..default()
-        };
-        window.set_cursor_position(Some(Vec2::new(400.0, 300.0)));
-        app.world_mut().spawn((window, PrimaryWindow));
+        crate::test_fixtures::spawn_primary_window(
+            app.world_mut(),
+            UVec2::new(800, 600),
+            Some(Vec2::new(400.0, 300.0)),
+        );
         let camera_pose = Transform::from_xyz(0.0, 0.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y);
-        let projection = Projection::Perspective(PerspectiveProjection::default());
-        let mut camera_component = Camera::default();
-        camera_component.computed.target_info = Some(RenderTargetInfo {
-            physical_size: UVec2::new(800, 600),
-            scale_factor: 1.0,
-        });
-        camera_component.computed.clip_from_view = projection.get_clip_from_view();
-        app.world_mut().spawn((
-            camera_component,
-            projection,
-            camera_pose,
-            GlobalTransform::from(camera_pose),
-            FlyCamera {
-                yaw: 0.0,
-                pitch: 0.0,
-                sensitivity: 0.002,
-                velocity: Vec3::ZERO,
-                velocity_response: 6.5,
-            },
-        ));
+        crate::test_fixtures::camera_at(camera_pose)
+            .with_viewport(UVec2::new(800, 600))
+            .spawn(app.world_mut());
 
         // Catalog billboard behind at z = 0.
         let bg_pose = Transform::from_xyz(0.0, 0.0, 0.0);
@@ -1983,7 +1933,7 @@ mod tests {
             BillboardMenuCommand::Discover,
             BillboardMenuCommand::FindSimilar,
         ] {
-            let mut app = App::new();
+            let mut app = crate::test_fixtures::bare_app();
             app.add_plugins(MinimalPlugins)
                 .add_message::<FolderCommand>()
                 .add_message::<WorldRightClick>()
@@ -2010,7 +1960,7 @@ mod tests {
                 .insert_resource(ItemActions::new(false))
                 .init_resource::<spatial_viewer_ui::StartMenuState>()
                 .init_resource::<spatial_viewer_ui::DownloadSettings>()
-                .insert_resource(crate::tests::test_scene())
+                .insert_resource(crate::test_fixtures::empty_scene())
                 .init_non_send_resource::<ClipboardHandle>()
                 .insert_resource(BillboardMenuTarget(Some(MenuTarget::Billboard(MenuItem {
                     image_id: 1,
@@ -2044,19 +1994,9 @@ mod tests {
                 );
 
             let start_pose = Transform::from_xyz(0.0, 0.0, 10.0);
-            let camera_entity = app
-                .world_mut()
-                .spawn((
-                    start_pose,
-                    FlyCamera {
-                        yaw: 0.0,
-                        pitch: 0.0,
-                        sensitivity: 0.01,
-                        velocity: Vec3::ZERO,
-                        velocity_response: 6.5,
-                    },
-                ))
-                .id();
+            let camera_entity = crate::test_fixtures::camera_at(start_pose)
+                .with_fly(|camera| camera.sensitivity = 0.01)
+                .spawn(app.world_mut());
             app.world_mut()
                 .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
                     std::time::Duration::from_millis(50),

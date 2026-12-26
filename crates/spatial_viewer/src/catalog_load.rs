@@ -2073,10 +2073,8 @@ pub(crate) mod tests {
         );
     }
     use crate::folders::{apply_folder_changes, FolderKey, ManualPlacement, FOLDER_PREVIEW_SCALE};
-    use crate::tests::test_scene;
-    use crate::{FlyCamera, CAMERA_VELOCITY_RESPONSE_PER_SECOND};
+    use crate::test_fixtures::{self, empty_scene as test_scene};
     use spatial_api::{ControlValue, PointGroup};
-    use spatial_viewer_ui::BillboardFacingSettings;
     use std::sync::mpsc::sync_channel;
 
     pub(crate) fn test_snapshot(points: &[(usize, [f32; 3])], complete: bool) -> LoadedCatalog {
@@ -2126,43 +2124,15 @@ pub(crate) mod tests {
         Entity,
         std::sync::mpsc::SyncSender<Result<PreparedProjection, String>>,
     ) {
-        let mut app = App::new();
-        app.add_plugins(MinimalPlugins);
-        app.insert_resource(test_scene());
-        app.insert_resource(ControlPanelState::default());
-        app.init_resource::<FolderViewState>();
-        app.init_resource::<StartMenuState>();
-        app.init_resource::<PauseMenuState>();
-        app.init_resource::<AnimationSettings>();
+        let mut app = test_fixtures::scene_app();
         app.insert_resource(BillboardControls::new(8, 64));
-        app.init_resource::<BillboardFacingSettings>();
-        app.init_resource::<BillboardStats>();
-        app.insert_resource(NavigationSettings::new(2.0, 6.0));
-        app.insert_resource(NavigationTargets::from_positions([]));
         app.insert_resource(ImageLoadingState::new(Vec::new(), 8, 1, 64));
-        app.init_resource::<crate::tier_classifier::BillboardTierStore>();
-        app.init_resource::<PointCloud>();
         app.init_resource::<PointCloudRenderBridge>();
-        app.init_resource::<ViewBounds>();
-        app.init_resource::<Assets<Mesh>>();
-        app.init_resource::<Assets<StandardMaterial>>();
         app.init_resource::<Assets<PointCloudMaterial>>();
         app.init_resource::<Assets<ShaderStorageBuffer>>();
-        app.init_resource::<Assets<Image>>();
-        let camera = app
-            .world_mut()
-            .spawn((
-                Transform::default(),
-                FlyCamera {
-                    yaw: 0.0,
-                    pitch: 0.0,
-                    sensitivity: 0.0025,
-                    velocity: Vec3::ZERO,
-                    velocity_response: CAMERA_VELOCITY_RESPONSE_PER_SECOND,
-                },
-                Projection::default(),
-            ))
-            .id();
+        let camera = test_fixtures::camera_at(Transform::default())
+            .with_projection(Projection::default())
+            .spawn(app.world_mut());
         let (sender, receiver) = sync_channel(1);
         app.insert_resource(CatalogLoadTask {
             receiver: Mutex::new(Some(receiver)),
@@ -2283,7 +2253,7 @@ pub(crate) mod tests {
     #[test]
     fn startup_with_saved_sources_loads_in_the_scene_and_empty_sources_open_options() {
         for (saved, rootless) in [(true, false), (false, false), (false, true)] {
-            let mut app = App::new();
+            let mut app = test_fixtures::bare_app();
             let sources = saved.then(|| crate::sources_store::local_root_entry("/media/catalog"));
             app.insert_resource(RestoredCatalog {
                 sources: sources.into_iter().collect(),
@@ -2504,13 +2474,7 @@ pub(crate) mod tests {
         );
         placement.record_placed(Vec3::ZERO, 0.0, 0.0, 1.0);
         let moved = Transform::from_xyz(5.0, 0.0, 0.0);
-        let camera = FlyCamera {
-            yaw: 0.0,
-            pitch: 0.0,
-            sensitivity: 0.0025,
-            velocity: Vec3::ZERO,
-            velocity_response: CAMERA_VELOCITY_RESPONSE_PER_SECOND,
-        };
+        let camera = test_fixtures::fly_camera();
         assert_eq!(
             placement.for_projection(true, true, Some((&moved, &camera)), 1.0),
             None
@@ -2586,15 +2550,10 @@ pub(crate) mod tests {
 
     /// Runs frames until the scene has caught up with the folder state.
     fn settle_folders(app: &mut App) {
-        for _ in 0..500 {
-            app.update();
+        test_fixtures::advance_frames_until(app, "the folder relayout", |app| {
             let revision = app.world().resource::<FolderViewState>().revision();
-            if app.world().resource::<ExplorerScene>().folders.revision == revision {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        panic!("the folder relayout never arrived");
+            app.world().resource::<ExplorerScene>().folders.revision == revision
+        });
     }
 
     #[test]
@@ -2765,7 +2724,7 @@ pub(crate) mod tests {
 
     #[test]
     fn poll_folder_pick_task_updates_menu_for_selected_cancelled_and_unavailable() {
-        let mut app = App::new();
+        let mut app = test_fixtures::bare_app();
         app.add_plugins(MinimalPlugins);
         app.init_resource::<StartMenuState>();
         app.init_resource::<FolderPickTask>();

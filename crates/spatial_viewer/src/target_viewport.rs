@@ -1599,13 +1599,8 @@ mod tests {
     use spatial_viewer_ui::discovery_panel::DiscoveryWorkspace;
 
     fn test_app() -> App {
-        let mut app = App::new();
-        app.add_plugins(MinimalPlugins)
-            .init_resource::<Assets<Mesh>>()
-            .init_resource::<Assets<StandardMaterial>>()
-            .init_resource::<Assets<Image>>()
-            .init_resource::<HudTheme>()
-            .init_resource::<PauseMenuState>()
+        let mut app = crate::test_fixtures::scene_app();
+        app.init_resource::<HudTheme>()
             .init_resource::<Panel>()
             .init_resource::<TargetViewportTexture>()
             .init_resource::<TargetViewportOverlayLayout>()

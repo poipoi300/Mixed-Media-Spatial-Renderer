@@ -7154,7 +7154,7 @@ mod tests {
     /// the latter showing the clear colour as a dark line.
     #[test]
     fn a_billboard_draws_one_quad_with_no_interior_edge() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.init_resource::<Assets<Mesh>>()
             .init_resource::<Assets<Image>>()
             .init_resource::<Assets<StandardMaterial>>();
@@ -7309,26 +7309,7 @@ mod tests {
     }
 
     fn test_point(image_id: usize, position: Vec3) -> BillboardPoint {
-        BillboardPoint {
-            semantic_target_eligible: false,
-            image_id,
-            point_key: None,
-            status: PointStatus::Ready,
-            path: format!("image-{image_id}.png").into(),
-            display_face_path: Some(format!("image-{image_id}.png").into()),
-            position,
-            metric_position: None,
-            scale: 1.0,
-            score: None,
-            is_query: false,
-            is_video: false,
-            duration_seconds: None,
-            source_size: None,
-            coordinate_labels: [None, None, None],
-            media_rev: 0,
-            primary_rev: 0,
-            tile: None,
-        }
+        crate::test_fixtures::point(image_id, position)
     }
 
     #[test]
@@ -7726,20 +7707,18 @@ mod tests {
     fn lookahead_is_capped_and_ignores_a_stationary_camera() {
         let navigation = NavigationSettings::new(4.0, 10.0);
         let transform = Transform::from_translation(Vec3::ZERO);
-        let stopped = FlyCamera {
-            yaw: 0.0,
-            pitch: 0.0,
-            sensitivity: 1.0,
-            velocity: Vec3::ZERO,
-            velocity_response: 1.0,
-        };
+        let stopped = crate::test_fixtures::fly_camera_with(|camera| {
+            camera.sensitivity = 1.0;
+            camera.velocity_response = 1.0;
+        });
         let view = scheduling_view(Some((&transform, &stopped)), &navigation);
         assert_eq!(view.lookahead_position, view.position);
 
-        let sprinting = FlyCamera {
-            velocity: Vec3::Z * 10_000.0,
-            ..stopped
-        };
+        let sprinting = crate::test_fixtures::fly_camera_with(|camera| {
+            camera.sensitivity = 1.0;
+            camera.velocity_response = 1.0;
+            camera.velocity = Vec3::Z * 10_000.0;
+        });
         let view = scheduling_view(Some((&transform, &sprinting)), &navigation);
         assert_eq!(
             view.lookahead_position.length(),
@@ -8224,7 +8203,7 @@ mod tests {
         pause_menu: PauseMenuState,
     ) -> App {
         bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.insert_resource(state)
             .insert_resource(BillboardControls::new(budget_mib, 1024))
             .insert_resource(pause_menu)
@@ -8489,7 +8468,7 @@ mod tests {
 
     #[test]
     fn paused_yield_drains_decodes_and_evicts_only_the_requested_shortfall() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         let controls = BillboardControls::new(6144, 0);
         let pause_menu = PauseMenuState {
             paused: true,
@@ -8705,7 +8684,7 @@ mod tests {
         use crate::scores::{sync_score_rims, ScoreRim, ScoreRimAssets};
         use spatial_viewer_ui::ScoreHudState;
 
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         let mut controls = BillboardControls::new(64, 0);
         controls.score_strength = 1.0;
         app.insert_resource(controls)
@@ -8980,7 +8959,7 @@ mod tests {
         point: BillboardPoint,
         decoded_size: Option<UVec2>,
     ) -> ImageLoadingState {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         if let Some(record) = state.loaded.get_mut(&point.image_id) {
             record.entity = app.world_mut().spawn_empty().id();
         }
@@ -9288,7 +9267,7 @@ mod tests {
 
     #[test]
     fn face_billboards_system_runs_without_query_conflicts() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins(MinimalPlugins);
         app.insert_resource(BillboardFacingSettings::default());
         app.insert_resource(NavigationSettings::new(4.0, 10.0));
@@ -9574,7 +9553,7 @@ mod tests {
         let near = sized_point(2, Vec3::Z * 2.0, 1024); // 1 MiB BC7
         let incoming = sized_point(3, Vec3::Z * 3.0, 1024); // 1 MiB BC7
 
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         let mut state = ImageLoadingState::new(Vec::new(), 12 * 1024 * 1024, 4, 0);
         state.texture_format = BillboardTextureFormat::Bc7;
 
@@ -9887,7 +9866,7 @@ mod tests {
         first_point.source_size = Some(UVec2::new(1024, 512));
         first_point.media_rev = 1;
 
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         let mut state = ImageLoadingState::new(Vec::new(), 16 * 1024 * 1024, 1, 0);
         let side = crate::kind_tile::TILE_SIDE;
         let fallback_surface = crate::media_decode::BillboardSurface {
@@ -10280,13 +10259,7 @@ mod tests {
         let mut decode_budget = DecodeBudget::new(8);
         decode_budget.update(8, 0, 0.016);
         let cam_t = Transform::IDENTITY;
-        let cam_fly = FlyCamera {
-            yaw: 0.0,
-            pitch: 0.0,
-            sensitivity: 0.0025,
-            velocity: Vec3::ZERO,
-            velocity_response: 6.5,
-        };
+        let cam_fly = crate::test_fixtures::fly_camera();
         let focal_length_px = (1440.0 * 0.5) / (60.0f32.to_radians() * 0.5).tan();
 
         let mut hero_dispatched = Vec::new();
@@ -10502,7 +10475,7 @@ mod tests {
         loader.reset_for_points(&points, None, &atlas, 4, false, false, &mut tiers);
         loader.push_completed_failure_for_test(5, crate::base_atlas::point_visual_hash(&points[1]));
 
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.insert_resource(loader)
             .insert_resource(atlas)
             .insert_resource(BaseAtlasRenderBridge::default())
@@ -10818,7 +10791,7 @@ mod tests {
 
     fn deferred_readiness_test_app(points: Vec<BillboardPoint>, budget_bytes: usize) -> App {
         bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         let mut pause_menu = PauseMenuState::default();
         pause_menu.resume();
         let mut atlas = BaseBillboardAtlas::default();
@@ -12364,7 +12337,7 @@ mod tests {
         points[3].source_size = points[2].source_size;
         let initial_budget = 1024 * 1024 * 1024usize;
 
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         let mut pause_menu = PauseMenuState::default();
         pause_menu.resume();
         let mut atlas = BaseBillboardAtlas::default();
@@ -12558,13 +12531,7 @@ mod tests {
                         continue;
                     }
                     let cam_transform = Transform::from_xyz(0.0, 0.0, 2.0);
-                    let fly = FlyCamera {
-                        yaw: 0.0,
-                        pitch: 0.0,
-                        sensitivity: 0.002,
-                        velocity: Vec3::ZERO,
-                        velocity_response: 6.5,
-                    };
+                    let fly = crate::test_fixtures::fly_camera();
                     let hero_outcome = if step <= 6 { 2 } else { next_u32() % 5 };
                     let base_outcome = if step <= 6 { 1 } else { next_u32() % 4 };
                     let mid_outcome = if step <= 6 { 1 } else { next_u32() % 4 };
@@ -13942,13 +13909,7 @@ mod tests {
         let bounds = ViewBounds::default();
         let mut budget = DecodeBudget::new(4);
         let cam_t = Transform::IDENTITY;
-        let fly = FlyCamera {
-            yaw: 0.0,
-            pitch: 0.0,
-            sensitivity: 0.002,
-            velocity: Vec3::ZERO,
-            velocity_response: 6.5,
-        };
+        let fly = crate::test_fixtures::fly_camera();
         let mut hero_dispatched = Vec::new();
         {
             let mut commands = Commands::new(&mut queue, &world);
@@ -14068,7 +14029,7 @@ mod tests {
                 "HeroWorkerGuard drop must enqueue panic fallback completion"
             );
 
-            let mut app = App::new();
+            let mut app = crate::test_fixtures::bare_app();
             let mut pause_menu = PauseMenuState::default();
             pause_menu.resume();
             let mut meshes = Assets::<Mesh>::default();
@@ -14134,13 +14095,7 @@ mod tests {
         };
         let mut budget = DecodeBudget::new(1);
         let cam_t = Transform::from_translation(Vec3::ZERO);
-        let fly = FlyCamera {
-            yaw: 0.0,
-            pitch: 0.0,
-            sensitivity: 0.0025,
-            velocity: Vec3::ZERO,
-            velocity_response: 10.0,
-        };
+        let fly = crate::test_fixtures::fly_camera_with(|camera| camera.velocity_response = 10.0);
         let mut dispatched = Vec::new();
         {
             let mut commands = Commands::new(&mut queue, &world);
@@ -14278,7 +14233,7 @@ mod tests {
         );
         state.completed.push_front(completion);
 
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         let mut pause_menu = PauseMenuState::default();
         pause_menu.resume();
         let mut meshes = Assets::<Mesh>::default();

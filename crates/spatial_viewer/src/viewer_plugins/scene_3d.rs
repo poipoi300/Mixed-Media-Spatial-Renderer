@@ -1860,47 +1860,21 @@ fn map_sandbox_tone(tone: UiTone) -> PluginUiTone {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spatial_api::{ProjectionPage, SpatialApiClient};
-    use spatial_geometry::Bounds3;
+    use spatial_api::SpatialApiClient;
     use spatial_viewer_ui::{update_plugin_surface_pointer_capture, PluginSurfacesPlugin};
 
-    use crate::folders::FolderScene;
-
     fn test_scene() -> ExplorerScene {
-        ExplorerScene {
-            projection: ProjectionPage {
-                axis_labels: [None, None, None],
-                axis_pole_labels: None,
-                score_label: None,
-                cap_table: Vec::new(),
-                offset: 0,
-                limit: 100,
-                total: 0,
-                points: Vec::new(),
-            }
-            .into(),
-            bounds: Bounds3 {
-                minimum: Vec3::ZERO,
-                maximum: Vec3::ZERO,
-                center: Vec3::ZERO,
-                max_extent: 1.0,
-            },
-            image_points: Vec::new(),
-            client: SpatialApiClient::new("http://127.0.0.1:1"),
-            projection_limit: 100,
-            folders: FolderScene::default(),
-            folder_generation: 0,
-            catalog_generation: 0,
-            texture_budget_mib: 64,
-            image_concurrency: 1,
-            max_texture_side: 0,
-            billboard_world_size: 1.0,
-            camera_speed: 1.0,
-            navigation_reference_distance: 1.0,
-            initial_view_distance: 5.0,
-            axis_labels: ["X".to_owned(), "Y".to_owned(), "Z".to_owned()],
-            debug_probe_billboard: false,
-        }
+        crate::test_fixtures::scene_with(|scene| {
+            std::sync::Arc::make_mut(&mut scene.projection).limit = 100;
+            scene.client = SpatialApiClient::new("http://127.0.0.1:1");
+            scene.projection_limit = 100;
+            scene.texture_budget_mib = 64;
+            scene.billboard_world_size = 1.0;
+            scene.camera_speed = 1.0;
+            scene.navigation_reference_distance = 1.0;
+            scene.initial_view_distance = 5.0;
+            scene.axis_labels = ["X".to_owned(), "Y".to_owned(), "Z".to_owned()];
+        })
     }
 
     #[test]
@@ -1979,50 +1953,32 @@ mod tests {
     fn pointer_over_3d_primitive_and_active_drag_survive_pre_update_and_update() {
         use bevy::camera::RenderTarget;
 
-        let mut app = App::new();
-        app.add_plugins(MinimalPlugins)
-            .add_plugins(bevy::input::InputPlugin)
+        let mut app = crate::test_fixtures::scene_app_with(test_scene());
+        app.add_plugins(bevy::input::InputPlugin)
             .add_plugins(PluginSurfacesPlugin)
-            .init_resource::<UiInputCapture>()
-            .init_resource::<RenderResolutionSettings>()
             .init_resource::<PluginScene3dState>()
-            .insert_resource(test_scene())
             .add_systems(
                 PreUpdate,
                 track_plugin_3d_pointer.after(update_plugin_surface_pointer_capture),
             );
 
         // Spawn primary window with cursor centered at (400, 300) and a FlyCamera looking -Z.
-        let mut window = Window {
-            resolution: (800u32, 600u32).into(),
-            ..default()
-        };
-        window.set_cursor_position(Some(Vec2::new(400.0, 300.0)));
-        let win_entity = app.world_mut().spawn((window, PrimaryWindow)).id();
+        let win_entity = crate::test_fixtures::spawn_primary_window(
+            app.world_mut(),
+            UVec2::new(800, 600),
+            Some(Vec2::new(400.0, 300.0)),
+        );
 
-        let mut camera = Camera::default();
-        let proj = Projection::Perspective(PerspectiveProjection::default());
-        camera.computed.target_info = Some(bevy::camera::RenderTargetInfo {
-            physical_size: UVec2::new(800, 600),
-            scale_factor: 1.0,
-        });
-        camera.computed.clip_from_view = proj.get_clip_from_view();
-        app.world_mut().spawn((
-            camera,
-            RenderTarget::Window(bevy::window::WindowRef::Entity(win_entity)),
-            proj,
+        let cam_entity = crate::test_fixtures::camera_at(
             Transform::from_xyz(0.0, 0.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
-            GlobalTransform::from(
-                Transform::from_xyz(0.0, 0.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
-            ),
-            FlyCamera {
-                yaw: 0.0,
-                pitch: 0.0,
-                sensitivity: 0.002,
-                velocity: Vec3::ZERO,
-                velocity_response: 6.5,
-            },
-        ));
+        )
+        .with_viewport(UVec2::new(800, 600))
+        .spawn(app.world_mut());
+        app.world_mut()
+            .entity_mut(cam_entity)
+            .insert(RenderTarget::Window(bevy::window::WindowRef::Entity(
+                win_entity,
+            )));
 
         // Register an interactive 3D sphere centered at origin (directly under the cursor ray).
         {

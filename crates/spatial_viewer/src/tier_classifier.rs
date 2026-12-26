@@ -3921,26 +3921,12 @@ mod tests {
     use super::*;
 
     fn test_point(id: usize, pos: Vec3, side: u32) -> BillboardPoint {
-        BillboardPoint {
-            semantic_target_eligible: false,
-            image_id: id,
-            point_key: None,
-            status: PointStatus::Ready,
-            path: format!("img_{id}.jpg").into(),
-            display_face_path: Some(format!("img_{id}.jpg").into()),
-            position: pos,
-            metric_position: None,
-            scale: 1.0,
-            score: None,
-            is_query: false,
-            is_video: false,
-            duration_seconds: None,
-            source_size: Some(UVec2::splat(side)),
-            coordinate_labels: [None, None, None],
-            media_rev: 0,
-            primary_rev: 0,
-            tile: None,
-        }
+        crate::test_fixtures::point_with(id, pos, |point| {
+            let path: std::sync::Arc<str> = format!("img_{id}.jpg").into();
+            point.path = path.clone();
+            point.display_face_path = Some(path);
+            point.source_size = Some(UVec2::splat(side));
+        })
     }
 
     fn test_view(bounds: &ViewBounds, hovered: Option<usize>) -> ClassifierView<'_> {

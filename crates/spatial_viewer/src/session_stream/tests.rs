@@ -8,7 +8,7 @@ use crate::{
     effects::absolute_test_path,
     image_loading::make_test_resident,
     manual_spacing::SelectionState,
-    tests::test_scene,
+    test_fixtures::empty_scene as test_scene,
 };
 use spatial_api::{ControlValue, ControlValues, PointStatus, SourceEntry, ViewKeyInput};
 use spatial_viewer_ui::StartMenuState;
@@ -476,7 +476,7 @@ fn capabilities_gate_session_mode_and_allow_rootless_startup() {
         )
         .is_none());
     }
-    let mut app = App::new();
+    let mut app = crate::test_fixtures::bare_app();
     let mut menu = StartMenuState::default();
     assert!(!menu.has_sources());
     menu.rootless = session().rootless();
@@ -1130,7 +1130,7 @@ fn rootless_startup_restores_saved_sources_and_prefers_performance_roots() {
     for roots in [None, Some(r#"["/performance"]"#)] {
         let saved = || vec![spatial_viewer_ui::local_folder_entry("/saved")];
         let sources = crate::startup_sources(roots, saved).unwrap();
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         let mut menu = StartMenuState::default();
         menu.rootless = true;
         app.insert_resource(menu)
@@ -1648,7 +1648,7 @@ fn ack_only_viewport_sends_yield_and_settlement_without_camera_reports() {
 
 #[test]
 fn a_yielded_gpu_caps_the_frame_rate_input_can_ask_for() {
-    let mut app = App::new();
+    let mut app = crate::test_fixtures::bare_app();
     app.insert_resource(session())
         .add_systems(First, pace_yielded_frames);
     // Input events make winit update the app again as soon as it returns.
@@ -3773,7 +3773,7 @@ fn same_budget_gpu_yield_releases_atlas_staging_ring_and_acks_without_manual_que
         assert_eq!(bridge.staging_ring_bytes(), mib_bytes(24));
         assert!(!bridge.has_pending_staging_release());
 
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         let hud = SessionHudState {
             lend_gpu_to_plugins: true,
             ..Default::default()

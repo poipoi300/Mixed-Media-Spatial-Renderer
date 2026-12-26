@@ -1796,10 +1796,7 @@ mod tests {
 
     #[test]
     fn cursor_inside_canvas_maps_to_gizmo_texture() {
-        let window = Window {
-            resolution: (1000u32, 1000u32).into(),
-            ..default()
-        };
+        let window = crate::test_fixtures::window_with_cursor(UVec2::new(1000, 1000), None);
 
         // Canvas spans 790..1000 on both axes; its center is texture center.
         assert_eq!(

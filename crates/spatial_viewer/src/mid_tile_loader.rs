@@ -1177,26 +1177,12 @@ mod tests {
     };
 
     fn sample_point(id: usize, pos: Vec3, side: u32) -> BillboardPoint {
-        BillboardPoint {
-            image_id: id,
-            point_key: None,
-            status: PointStatus::Ready,
-            path: format!("img_{id}.png").into(),
-            display_face_path: Some(format!("img_{id}.png").into()),
-            position: pos,
-            metric_position: None,
-            scale: 1.0,
-            score: None,
-            is_query: false,
-            semantic_target_eligible: false,
-            is_video: false,
-            duration_seconds: None,
-            source_size: Some(UVec2::splat(side)),
-            coordinate_labels: [None, None, None],
-            media_rev: 0,
-            primary_rev: 0,
-            tile: None,
-        }
+        crate::test_fixtures::point_with(id, pos, |point| {
+            let path: Arc<str> = format!("img_{id}.png").into();
+            point.path = path.clone();
+            point.display_face_path = Some(path);
+            point.source_size = Some(UVec2::splat(side));
+        })
     }
 
     fn dummy_mid_tile() -> EncodedMidTile {
@@ -1221,7 +1207,7 @@ mod tests {
 
     #[test]
     fn mid_loader_lifecycle_piggyback_rules_atlas_readiness_and_urgent_point_cloud_reveal() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         let mut pause_menu = PauseMenuState::default();
         pause_menu.resume();
         let encoding = BillboardTextureEncoding {
@@ -1327,17 +1313,7 @@ mod tests {
                 )
                     .chain(),
             );
-        app.world_mut().spawn((
-            Transform::IDENTITY,
-            FlyCamera {
-                yaw: 0.0,
-                pitch: 0.0,
-                sensitivity: 0.002,
-                velocity: Vec3::ZERO,
-                velocity_response: 6.5,
-            },
-            Projection::Perspective(PerspectiveProjection::default()),
-        ));
+        crate::test_fixtures::camera_at(Transform::IDENTITY).spawn(app.world_mut());
 
         let live_chunk_visibilities = |world: &mut World| -> Vec<Visibility> {
             world
@@ -1551,7 +1527,7 @@ mod tests {
 
         let mut bounds = ViewBounds::default();
         bounds.radius = 50.0;
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         let state = ImageLoadingState::new(points.clone(), budget_4layers, 4, 0);
         app.insert_resource(state)
             .insert_resource(atlas)
@@ -1567,17 +1543,7 @@ mod tests {
             .insert_resource(bounds)
             .insert_resource(BillboardWorldSize(4.68))
             .add_systems(Update, receive_mid_tiles);
-        app.world_mut().spawn((
-            Transform::IDENTITY,
-            FlyCamera {
-                yaw: 0.0,
-                pitch: 0.0,
-                sensitivity: 0.002,
-                velocity: Vec3::ZERO,
-                velocity_response: 6.5,
-            },
-            Projection::Perspective(PerspectiveProjection::default()),
-        ));
+        crate::test_fixtures::camera_at(Transform::IDENTITY).spawn(app.world_mut());
 
         let hash258 = point_visual_hash(&points[258]);
         app.world()

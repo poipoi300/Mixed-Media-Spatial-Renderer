@@ -512,7 +512,7 @@ mod tests {
     #[test]
     fn a_folder_match_is_fitted_and_selected_without_opening() {
         use crate::folders::{lay_out_points, ManualArrangement};
-        let mut scene = crate::tests::test_scene();
+        let mut scene = crate::test_fixtures::empty_scene();
         scene.projection =
             crate::catalog_load::tests::test_snapshot(&[(1, [0.0; 3]), (2, [1.0; 3])], true)
                 .projection
@@ -557,7 +557,7 @@ mod tests {
 
     #[test]
     fn focus_match_clears_unfocusable_targets_instead_of_spinning() {
-        let scene = crate::tests::test_scene();
+        let scene = crate::test_fixtures::empty_scene();
         let mut folders = FolderViewState::default();
         let mut flight = CameraFlight::default();
         let mut selection = SelectionState::default();
