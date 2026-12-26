@@ -1230,6 +1230,12 @@ impl Action {
         matches!(binding.source, BindingSource::Own(_)) && binding.gesture != Gesture::Scroll
     }
 
+    /// Whether `chord` can trigger it. The panel keys take no mouse button: one
+    /// held with Ctrl would take the press from looking around or selecting.
+    fn takes(self, chord: Chord) -> bool {
+        chord.input.is_keyboard() || !Self::PANEL_KEYS.contains(&self)
+    }
+
     /// It is held, so it can toggle instead.
     pub fn can_toggle(self) -> bool {
         self.default_binding().gesture == Gesture::Hold
@@ -1441,6 +1447,8 @@ impl Action {
 pub enum BindingRefusal {
     /// The action follows another's binding, or scrolls.
     NotRebindable,
+    /// It opens a panel, and the chord uses a mouse button.
+    KeysOnly,
     /// It would leave a required action with nothing bound.
     LastRequiredBinding,
 }
@@ -1449,6 +1457,7 @@ impl BindingRefusal {
     pub fn message(self) -> &'static str {
         match self {
             Self::NotRebindable => "That control cannot be rebound.",
+            Self::KeysOnly => "That control takes a key, not a mouse button.",
             Self::LastRequiredBinding => {
                 "The pause menu keeps at least one binding: it is the way out of every menu."
             }
@@ -1499,7 +1508,8 @@ impl ControlBindings {
         let mut chosen = HashSet::new();
         for (action, saved) in slots {
             let unbound = saved.iter().all(Option::is_none);
-            if action.rebindable() && !(unbound && action.required()) {
+            let takes_all = saved.iter().flatten().all(|&chord| action.takes(chord));
+            if action.rebindable() && takes_all && !(unbound && action.required()) {
                 bindings.slots.insert(action, saved);
                 chosen.insert(action);
             }
@@ -1549,6 +1559,9 @@ impl ControlBindings {
     ) -> Result<(), BindingRefusal> {
         if !action.rebindable() || slot >= SLOT_COUNT {
             return Err(BindingRefusal::NotRebindable);
+        }
+        if chord.is_some_and(|chord| !action.takes(chord)) {
+            return Err(BindingRefusal::KeysOnly);
         }
         let mut slots = self.slots(action);
         slots[slot] = chord;
@@ -2561,6 +2574,24 @@ mod tests {
             bindings.toggled().collect::<Vec<_>>(),
             vec![Action::MoveFaster]
         );
+    }
+
+    /// Ctrl with the right button would take the press from the camera look.
+    #[test]
+    fn a_panel_key_is_never_a_mouse_button() {
+        let ctrl_right = Chord {
+            modifiers: Modifiers::CTRL,
+            ..Chord::plain(Input::Mouse(MouseButton::Right))
+        };
+        for action in Action::PANEL_KEYS {
+            let shipped = ControlBindings::default();
+            let mut bindings = shipped.clone();
+            let refused = bindings.set_slot(action, 0, Some(ctrl_right));
+            assert_eq!(refused, Err(BindingRefusal::KeysOnly), "{action:?}");
+            assert_eq!(bindings, shipped);
+            let saved = [(action, [Some(ctrl_right), None])];
+            assert_eq!(ControlBindings::with_saved(saved, []), shipped);
+        }
     }
 
     /// A file from before Billboards had a key keeps Ctrl+B for what the user
