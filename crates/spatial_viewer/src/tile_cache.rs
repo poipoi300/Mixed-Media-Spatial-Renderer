@@ -493,7 +493,10 @@ impl TilePackState {
         let Ok(meta) = file.metadata() else {
             return;
         };
-        let file_len = meta.len();
+        self.read_index(&mut file, meta.len());
+    }
+
+    fn read_index(&mut self, file: &mut (impl Read + Seek), file_len: u64) {
         if file_len < (PACK_HEADER_BYTES + PACK_FOOTER_BYTES) as u64 {
             return;
         }
@@ -1855,7 +1858,27 @@ mod tests {
         let file = OpenOptions::new().write(true).open(&pack).unwrap();
         file.set_len(config.max_bytes).unwrap();
         drop(file);
-        let mut reopened = TilePackState::new(Some(pack.clone()), config);
+        struct CountReads(File, usize);
+        impl Read for CountReads {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.read(buffer)?;
+                self.1 += n;
+                Ok(n)
+            }
+        }
+        impl Seek for CountReads {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.0.seek(pos)
+            }
+        }
+        let mut reader = CountReads(File::open(&pack).unwrap(), 0);
+        let mut reopened = TilePackState::new(None, config);
+        reopened.read_index(&mut reader, config.max_bytes);
+        assert_eq!(
+            reader.1,
+            PACK_HEADER_BYTES + 4 * PACK_ENTRY_BYTES + PACK_FOOTER_BYTES
+        );
+        drop(reader);
         assert_eq!(reopened.file_end, 512 << 20);
         assert_eq!(reopened.entries.len(), 4);
         assert!(reopened.pending_writes.is_empty());
