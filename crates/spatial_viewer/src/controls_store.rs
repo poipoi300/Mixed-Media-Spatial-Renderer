@@ -163,9 +163,11 @@ mod tests {
         bindings.switch_hold_mode(Action::MoveFaster);
 
         let saved = SavedControls::of(&bindings, CameraMode::FreeLook);
-        // F is now down and fit at once, and stays both.
-        assert_eq!(saved.bindings.len(), 3);
-        assert_eq!(saved.bindings["FitSelection"][0].as_deref(), Some("KeyF"));
+        // F is now down, fit and Discover's flip at once, and stays all three.
+        assert_eq!(saved.bindings.len(), 4);
+        for kept in ["FitSelection", "DiscoverFlipDirection"] {
+            assert_eq!(saved.bindings[kept][0].as_deref(), Some("KeyF"));
+        }
         assert_eq!(
             saved.bindings["Redo"],
             vec![Some("Ctrl+Shift+KeyZ".to_owned()), None]

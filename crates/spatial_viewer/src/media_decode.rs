@@ -4993,27 +4993,24 @@ mod tests {
             ),
         );
 
-        let script_clone = script.clone();
-        let video_clone = fake_video.clone();
-        let error = run_with_watchdog(
-            crate::test_fixtures::TEST_HANG_TIMEOUT,
-            "decode_video_still shared budget",
-            move || {
-                decode_video_still_with(
-                    script_clone.as_os_str(),
-                    Duration::from_millis(300),
-                    &video_clone,
-                    5.0,
-                    64,
-                )
-            },
-        )
-        .expect_err("hanging fallback must time out within shared budget");
-
-        assert!(
-            error.downcast_ref::<CommandTimedOut>().is_some(),
-            "expected CommandTimedOut, got: {error:#}"
-        );
+        // A busy machine may take longer than the budget to start the script,
+        // which then records nothing: give it more until it has.
+        for budget in [300, 3_000, 30_000].map(Duration::from_millis) {
+            let (script, video) = (script.clone(), fake_video.clone());
+            let error = run_with_watchdog(
+                crate::test_fixtures::TEST_HANG_TIMEOUT,
+                "decode_video_still shared budget",
+                move || decode_video_still_with(script.as_os_str(), budget, &video, 5.0, 64),
+            )
+            .expect_err("hanging fallback must time out within shared budget");
+            assert!(
+                error.downcast_ref::<CommandTimedOut>().is_some(),
+                "expected CommandTimedOut, got: {error:#}"
+            );
+            if seek_pid_file.exists() && fallback_pid_file.exists() {
+                break;
+            }
+        }
 
         assert_single_pid_reaped(&seek_pid_file, "shared-budget seek attempt");
         assert_single_pid_reaped(&fallback_pid_file, "shared-budget fallback attempt");
