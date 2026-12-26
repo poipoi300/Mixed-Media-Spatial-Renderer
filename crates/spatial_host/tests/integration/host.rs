@@ -627,7 +627,7 @@ mod live_plugin {
         spatial_test_support::write_script(
             path,
             &format!(
-                "#!/bin/sh\nexec '{escaped}' --exact live_plugin::plugin_process --nocapture\n"
+                "#!/bin/sh\nexec '{escaped}' --exact host::live_plugin::plugin_process --nocapture\n"
             ),
         );
     }
@@ -3565,7 +3565,7 @@ mod discovery {
         spatial_test_support::write_script(
             launcher,
             &format!(
-                "#!/bin/sh\nexec '{}' --exact discovery::worker --nocapture\n",
+                "#!/bin/sh\nexec '{}' --exact host::discovery::worker --nocapture\n",
                 exe.display()
             ),
         );
@@ -4069,7 +4069,7 @@ label = "Map""#,
         spatial_test_support::write_script(
             &launcher,
             &format!(
-                "#!/bin/sh\nexec '{}' --exact discovery::worker --nocapture\n",
+                "#!/bin/sh\nexec '{}' --exact host::discovery::worker --nocapture\n",
                 exe.display().to_string().replace('\'', "'\"'\"'")
             ),
         );
@@ -4768,7 +4768,7 @@ label = "Map""#,
         spatial_test_support::write_script(
             &launcher,
             &format!(
-                "#!/bin/sh\nexec '{}' --exact discovery::worker --nocapture\n",
+                "#!/bin/sh\nexec '{}' --exact host::discovery::worker --nocapture\n",
                 exe.display().to_string().replace('\'', "'\"'\"'")
             ),
         );

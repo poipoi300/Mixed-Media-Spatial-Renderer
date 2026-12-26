@@ -1,5 +1,3 @@
-#![cfg(unix)]
-
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -35,8 +33,10 @@ use spatial_test_support::host::{ensure_workspace_bin, HostHarness, StreamSessio
 use spatial_test_support::HANG_LIMIT;
 
 const TOKEN: &str = "reactive-e2e-test-token";
-const DIMENSIONS_MANIFEST: &str = include_str!("../../../plugins/dimensions/spatial-plugin.toml");
-const EMBEDDINGS_MANIFEST: &str = include_str!("../../../plugins/embeddings/spatial-plugin.toml");
+const DIMENSIONS_MANIFEST: &str =
+    include_str!("../../../../plugins/dimensions/spatial-plugin.toml");
+const EMBEDDINGS_MANIFEST: &str =
+    include_str!("../../../../plugins/embeddings/spatial-plugin.toml");
 
 struct Harness {
     inner: HostHarness,
@@ -112,7 +112,7 @@ fn install_inprocess_embeddings(plugins_dir: &Path) {
         "entry = \"worker\"",
     );
     fs::write(dir.join("spatial-plugin.toml"), manifest).unwrap();
-    write_launcher(&dir, "embeddings_worker");
+    write_launcher(&dir, "unproject_and_reactive::embeddings_worker");
 }
 
 fn write_launcher(plugin_dir: &Path, test_fn: &str) {
@@ -138,7 +138,7 @@ default_enabled = true
         ),
     )
     .unwrap();
-    write_launcher(&dir, "reactive_worker");
+    write_launcher(&dir, "unproject_and_reactive::reactive_worker");
 }
 
 fn append_event(data_dir: &Path, event: &Value) {

@@ -418,7 +418,7 @@ mod live_plugin {
         spatial_test_support::write_script(
             path.join("worker"),
             &format!(
-                "#!/bin/sh\nexec '{escaped}' --exact live_plugin::plugin_process --nocapture\n"
+                "#!/bin/sh\nexec '{escaped}' --exact viewport_paging::live_plugin::plugin_process --nocapture\n"
             ),
         );
     }

@@ -1,5 +1,3 @@
-#![cfg(unix)]
-
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -22,7 +20,7 @@ fn with_host(test: impl FnOnce(SpatialApiClient, &Path)) {
     fs::create_dir(&media).unwrap();
     fs::write(
         plugin.join("spatial-plugin.toml"),
-        include_str!("../spatial-plugin.toml"),
+        include_str!("../../spatial-plugin.toml"),
     )
     .unwrap();
     spatial_test_support::copy_program(

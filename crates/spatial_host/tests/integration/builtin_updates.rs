@@ -1,7 +1,6 @@
 //! Updates of bundled `builtin:` plugins through the package manager, against
 //! a real local bare monorepo served over `file://`; nothing here touches the
 //! network.
-#![cfg(unix)]
 
 use std::fs;
 use std::os::fd::FromRawFd;
@@ -95,7 +94,7 @@ fn write_worker(dir: &Path, version: &str, mutate: bool, healthy: bool) {
     let escaped = exe.to_str().unwrap().replace('\'', "'\"'\"'");
     let script = format!(
         "#!/bin/sh\nPLUGIN_VERSION={version} PLUGIN_MUTATE={} PLUGIN_HEALTH={} \
-         exec '{escaped}' --exact plugin_process --nocapture\n",
+         exec '{escaped}' --exact builtin_updates::plugin_process --nocapture\n",
         u8::from(mutate),
         if healthy { "ok" } else { "bad" },
     );

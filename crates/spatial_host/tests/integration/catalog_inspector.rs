@@ -19,7 +19,7 @@ use tiny_http::Server;
 
 const INSPECTOR: &str = "builtin:catalog-inspector";
 const TOKEN: &str = "fixture-token";
-const MANIFEST: &str = include_str!("../../../plugins/catalog-inspector/spatial-plugin.toml");
+const MANIFEST: &str = include_str!("../../../../plugins/catalog-inspector/spatial-plugin.toml");
 
 fn ensure_inspector_binary() {
     ensure_workspace_bin(
@@ -523,7 +523,7 @@ http_routes = [{{prefix = "{route}", methods = ["GET"]}}]
         let executable = executable.to_str().unwrap().replace('\'', "'\"'\"'");
         spatial_test_support::write_script(
             dir.join("worker"),
-            &format!("#!/bin/sh\nexec '{executable}' --exact fixture::worker --nocapture\n"),
+            &format!("#!/bin/sh\nexec '{executable}' --exact catalog_inspector::fixture::worker --nocapture\n"),
         );
     }
 

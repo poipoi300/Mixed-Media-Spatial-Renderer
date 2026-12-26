@@ -1,6 +1,5 @@
 //! End-to-end package-manager tests against real local bare git repositories
 //! served over `file://`; nothing here touches the network.
-#![cfg(unix)]
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -256,7 +255,7 @@ fn worker_script(release: &Release) -> String {
     let exe = std::env::current_exe().unwrap();
     let escaped = exe.to_str().unwrap().replace('\'', "'\"'\"'");
     format!(
-        "#!/bin/sh\nPLUGIN_VERSION={} PLUGIN_HEALTH={} PLUGIN_START_DELAY_MS={} exec '{escaped}' --exact plugin_process --nocapture\n",
+        "#!/bin/sh\nPLUGIN_VERSION={} PLUGIN_HEALTH={} PLUGIN_START_DELAY_MS={} exec '{escaped}' --exact pkgmgr::plugin_process --nocapture\n",
         release.version,
         if release.healthy { "ok" } else { "bad" },
         release.start_delay_ms,
@@ -1522,19 +1521,29 @@ fn bundled_dependencies_gate_resolution_and_a_changed_bundle_disables_at_startup
 
 #[test]
 fn builds_and_plugins_never_see_forge_credentials() {
+    if std::env::var_os("SPATIAL_TEST_FORGE_CREDENTIALS_CHILD").is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "pkgmgr::builds_and_plugins_never_see_forge_credentials",
+                "--nocapture",
+            ])
+            .env("SPATIAL_TEST_FORGE_CREDENTIALS_CHILD", "1")
+            .env("GITHUB_TOKEN", "ghs_secret")
+            .env("GH_TOKEN", "gho_secret")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
     let (scratch, remotes) = setup();
     remotes
         .repo("o", "app", None)
         .publish(&Release::new("1.0.0"));
-    // SAFETY-free in this edition; only children can observe it and they start from an empty environment.
-    std::env::set_var("GITHUB_TOKEN", "ghs_secret");
-    std::env::set_var("GH_TOKEN", "gho_secret");
     let harness = Harness::new(scratch.path(), None);
     harness.install("o/app");
     harness.running(APP, "1.0.0");
     let seen = fs::read_to_string(harness.data_dir(APP).join("env-1.0.0")).unwrap();
-    std::env::remove_var("GITHUB_TOKEN");
-    std::env::remove_var("GH_TOKEN");
     assert!(seen.contains("SPATIAL_DATA_DIR"));
     for stripped in ["GITHUB_TOKEN", "GH_TOKEN", "GIT_ASKPASS", "SSH_AUTH_SOCK"] {
         assert!(

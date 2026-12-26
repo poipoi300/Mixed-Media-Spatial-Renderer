@@ -159,7 +159,7 @@ gpu = true
         spatial_test_support::write_script(
             dir.join("worker"),
             &format!(
-                "#!/bin/sh\nexec '{escaped}' --exact unix_e2e::scheduler_worker --nocapture\n"
+                "#!/bin/sh\nexec '{escaped}' --exact resource_scheduler::unix_e2e::scheduler_worker --nocapture\n"
             ),
         );
     }

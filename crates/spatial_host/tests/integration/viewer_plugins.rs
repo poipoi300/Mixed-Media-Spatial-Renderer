@@ -21,13 +21,14 @@ const TOKEN: &str = "viewer-plugins-test-token";
 const MINIMAP_ID: &str = "builtin:spatial-minimap";
 const INSPECTOR_ID: &str = "builtin:catalog-inspector";
 
-const MINIMAP_MANIFEST: &str = include_str!("../../../plugins/spatial-minimap/spatial-plugin.toml");
+const MINIMAP_MANIFEST: &str =
+    include_str!("../../../../plugins/spatial-minimap/spatial-plugin.toml");
 const MINIMAP_WASM: &[u8] =
-    include_bytes!("../../../plugins/spatial-minimap/viewer/spatial-minimap.wasm");
+    include_bytes!("../../../../plugins/spatial-minimap/viewer/spatial-minimap.wasm");
 const INSPECTOR_MANIFEST: &str =
-    include_str!("../../../plugins/catalog-inspector/spatial-plugin.toml");
+    include_str!("../../../../plugins/catalog-inspector/spatial-plugin.toml");
 const INSPECTOR_WASM: &[u8] =
-    include_bytes!("../../../plugins/catalog-inspector/viewer/catalog-lens.wasm");
+    include_bytes!("../../../../plugins/catalog-inspector/viewer/catalog-lens.wasm");
 
 struct Harness(HostHarness);
 
@@ -634,7 +635,7 @@ mod unix_worker {
     fn write_launcher(plugin_dir: &Path) {
         spatial_test_support::write_self_exec_launcher(
             plugin_dir.join("worker"),
-            "unix_worker::action_and_panel_worker",
+            "viewer_plugins::unix_worker::action_and_panel_worker",
             "",
         );
     }
