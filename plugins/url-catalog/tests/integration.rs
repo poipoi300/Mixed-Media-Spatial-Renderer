@@ -496,9 +496,7 @@ fn item_key_stays_stable_even_when_thumbnail_is_replaced_by_downloaded_video() {
 mod rpc_tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
-    use std::net::Shutdown;
     use std::net::TcpListener;
-    use std::os::unix::net::UnixStream;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
@@ -515,9 +513,11 @@ mod rpc_tests {
         CAP_ORIGIN, CAP_STREAMABLE, LABEL_SAVING, LABEL_SHOW_IN_FILE_BROWSER, LABEL_TRY_AGAIN,
     };
     use spatial_sdk::{PluginIdentity, PluginServer};
+    use spatial_test_support::plugin::PluginSession;
+    use spatial_test_support::HANG_LIMIT;
     use url_catalog::{FetchError, FetchEvent, FetchOptions, FetchedCatalog};
 
-    const WAIT: Duration = Duration::from_secs(5);
+    const WAIT: Duration = HANG_LIMIT;
 
     #[test]
     fn configuring_listing_and_validating_the_demo_never_start_it() {
@@ -583,15 +583,11 @@ mod rpc_tests {
 
     struct Session {
         updates: std::collections::VecDeque<spatial_plugin_protocol::content::ActionUpdate>,
-        stream: UnixStream,
-        server: thread::JoinHandle<spatial_sdk::Result<()>>,
+        rpc: PluginSession,
     }
 
     impl Session {
         fn spawn(plugin: UrlCatalogPlugin, data_dir: PathBuf) -> Self {
-            let (stream, peer) = UnixStream::pair().unwrap();
-            stream.set_read_timeout(Some(WAIT)).unwrap();
-            let reader = peer.try_clone().unwrap();
             let server = PluginServer::new(plugin.clone())
                 .with_identity(PluginIdentity {
                     plugin_id: PLUGIN_ID.to_owned(),
@@ -602,53 +598,38 @@ mod rpc_tests {
                 })
                 .with_source(plugin.clone())
                 .with_action(plugin);
-            let handle = thread::spawn(move || server.run_over_streams(reader, peer));
             Self {
                 updates: Default::default(),
-                stream,
-                server: handle,
+                rpc: PluginSession::spawn(move |reader, peer| {
+                    server.run_over_streams(reader, peer)
+                }),
             }
-        }
-
-        fn send(&mut self, message: RpcMessage) {
-            write_json_rpc(&mut self.stream, &message).unwrap();
         }
 
         fn request(&mut self, id: u64, method: &str, params: Value) {
-            self.send(RpcMessage::Request(RpcRequest::new(id, method, params)));
+            self.rpc.request(id, method, params);
         }
 
         fn notify(&mut self, method: &str, params: Value) {
-            self.send(RpcMessage::Notification(RpcNotification::new(
-                method, params,
-            )));
+            self.rpc.notify(method, params);
         }
 
         fn next(&mut self) -> RpcMessage {
-            read_frame(&mut self.stream, None)
-                .unwrap()
-                .unwrap()
-                .decode_json_rpc()
-                .unwrap()
+            self.rpc.next_message()
         }
 
         fn response(&mut self, id: u64) -> RpcResponse {
-            loop {
-                match self.next() {
-                    RpcMessage::Response(response) => {
-                        assert_eq!(response.id, RpcId::Number(id));
-                        return response;
-                    }
-                    RpcMessage::Notification(note) if note.method == "plugin.log" => continue,
-                    RpcMessage::Notification(note) if note.method == ACTION_UPDATE => {
-                        self.updates
-                            .push_back(serde_json::from_value(note.params).unwrap());
-                    }
-                    other => {
-                        panic!("unexpected message while waiting for response {id}: {other:?}")
-                    }
+            let updates = &mut self.updates;
+            self.rpc.response_with(id, |note| {
+                if note.method == "plugin.log" {
+                    return;
                 }
-            }
+                if note.method == ACTION_UPDATE {
+                    updates.push_back(serde_json::from_value(note.params).unwrap());
+                } else {
+                    panic!("unexpected notification while waiting for response {id}: {note:?}");
+                }
+            })
         }
 
         fn next_action_update(&mut self, job_id: &str) -> spatial_api::ActionJobState {
@@ -718,11 +699,8 @@ mod rpc_tests {
             items
         }
 
-        fn finish(mut self) {
-            self.request(999, PLUGIN_SHUTDOWN, Value::Null);
-            self.ok(999);
-            let _ = self.stream.shutdown(Shutdown::Both);
-            self.server.join().unwrap().unwrap();
+        fn finish(self) {
+            self.rpc.finish();
         }
     }
 

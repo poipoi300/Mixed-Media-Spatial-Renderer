@@ -561,7 +561,12 @@ fn unprojecting_a_fitted_layout_returns_its_neighborhood() {
 fn a_running_refit_does_not_hold_up_the_layout_on_screen() {
     let mut fixture = Fixture::unembedded(&ALL);
     let timeout = Some(2 * WAIT);
-    fixture.session.host.set_read_timeout(timeout).unwrap();
+    fixture
+        .session
+        .rpc
+        .stream
+        .set_read_timeout(timeout)
+        .unwrap();
     fixture.enrich(0..ITEMS - 1);
     let pca = json!({"mode": "pca_3d"});
     let basis = fixture.project(8, pca.clone(), false);
@@ -634,7 +639,7 @@ fn pca_stands_in_until_a_slow_fit_arrives() {
     let items: Vec<_> = (1..=ITEMS as u64).collect();
     // The fit outlasts one projection, which then falls back to PCA.
     let mut project = |id: u64| {
-        thread::sleep(WAIT / 2);
+        thread::sleep(Duration::from_millis(1500));
         fixture.session.send_request(
             id,
             LAYOUT_PROJECT,
@@ -644,11 +649,7 @@ fn pca_stands_in_until_a_slow_fit_arrives() {
                 "limit": 100, "catalog_id": "fixture", "catalog_complete": true
             }),
         );
-        fixture
-            .session
-            .host
-            .set_read_timeout(Some(2 * WAIT))
-            .unwrap();
+        fixture.session.rpc.set_read_timeout(Some(WAIT));
         fixture.session.result::<LayoutProjectResult>(id)
     };
     let waiting = project(500);
@@ -677,7 +678,12 @@ fn pca_stands_in_until_a_slow_fit_arrives() {
 fn every_answer_during_a_slow_fit_moves_its_readout() {
     let mut fixture = Fixture::start(&ALL);
     let timeout = Some(2 * WAIT);
-    fixture.session.host.set_read_timeout(timeout).unwrap();
+    fixture
+        .session
+        .rpc
+        .stream
+        .set_read_timeout(timeout)
+        .unwrap();
     let pca = json!({"mode": "pca_3d"});
     fixture.project(ITEMS, pca.clone(), false);
     let basis = fixture.project(8, pca.clone(), false);
@@ -1258,7 +1264,12 @@ fn example_axes_show_before_there_is_a_basis() {
 fn slow_example_axes_share_the_time_of_one_projection() {
     let mut fixture = Fixture::start(&ALL);
     let timeout = Some(Duration::from_secs(40));
-    fixture.session.host.set_read_timeout(timeout).unwrap();
+    fixture
+        .session
+        .rpc
+        .stream
+        .set_read_timeout(timeout)
+        .unwrap();
     fixture.is_busy.store(true, Ordering::Relaxed);
     let mut controls = json!({"mode": "text_axes"});
     for (axis, positive) in [("x", "2"), ("y", "3"), ("z", "4")] {
@@ -3552,7 +3563,7 @@ fn target_fit_cancels_while_worker_score_is_in_flight() {
             ..Default::default()
         }),
     );
-    let mut socket = f.session.host.try_clone().unwrap();
+    let mut socket = f.session.rpc.stream.try_clone().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     let replies = thread::spawn(move || {
         let (mut scored, mut cancelled) = (false, false);
@@ -3633,7 +3644,11 @@ impl Fixture {
 #[test]
 fn an_enrichment_holds_no_query_lock_while_the_model_loads() {
     let mut f = Fixture::start(&ALL);
-    f.session.host.set_read_timeout(Some(5 * WAIT)).unwrap();
+    f.session
+        .rpc
+        .stream
+        .set_read_timeout(Some(5 * WAIT))
+        .unwrap();
     let seed = item(
         1,
         Path::new(&f.paths[0]),
@@ -3674,7 +3689,11 @@ fn scored_axis(prompt: &str) -> Value {
 #[test]
 fn an_unprojection_holds_no_query_lock_while_the_model_loads() {
     let mut f = Fixture::start(&ALL);
-    f.session.host.set_read_timeout(Some(5 * WAIT)).unwrap();
+    f.session
+        .rpc
+        .stream
+        .set_read_timeout(Some(5 * WAIT))
+        .unwrap();
     let frame = f.project(ITEMS, scored_axis("cold scored"), false);
     let waiting = f.during_a_model_load(
         LAYOUT_UNPROJECT,
@@ -3690,7 +3709,11 @@ fn an_unprojection_holds_no_query_lock_while_the_model_loads() {
 #[test]
 fn a_target_holds_no_query_lock_while_the_model_loads() {
     let mut f = Fixture::start(&ALL);
-    f.session.host.set_read_timeout(Some(5 * WAIT)).unwrap();
+    f.session
+        .rpc
+        .stream
+        .set_read_timeout(Some(5 * WAIT))
+        .unwrap();
     let frame = f.project(ITEMS, scored_axis("cold scored"), false);
     let waiting = f.during_a_model_load(
         TARGET_OPEN,

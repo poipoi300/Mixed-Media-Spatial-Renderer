@@ -3,8 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::net::Shutdown;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -18,18 +17,19 @@ use spatial_plugin_embeddings::{config_panel, server, MANIFEST};
 use spatial_plugin_protocol::content::methods::*;
 use spatial_plugin_protocol::*;
 use spatial_sdk::api::{ControlPanel, ControlPersist, ControlSection, ControlValues};
-use spatial_sdk::{PluginIdentity, Result};
+use spatial_sdk::PluginIdentity;
+use spatial_test_support::plugin::PluginSession;
+use spatial_test_support::HANG_LIMIT;
 
 #[path = "roundtrip/layouts.rs"]
 mod layouts;
 
-const WAIT: Duration = Duration::from_secs(3);
+const WAIT: Duration = HANG_LIMIT;
 const DIM: usize = 4;
 
 struct Session {
-    host: UnixStream,
+    rpc: PluginSession,
     notices: VecDeque<PluginActivityNotice>,
-    server: Option<thread::JoinHandle<Result<()>>>,
 }
 
 impl Session {
@@ -37,14 +37,10 @@ impl Session {
         Self::with_data(Path::new(""))
     }
     fn with_data(data: &Path) -> Self {
-        let (host, peer) = UnixStream::pair().unwrap();
-        host.set_read_timeout(Some(WAIT)).unwrap();
-        let reader = peer.try_clone().unwrap();
         let server = server().with_identity(PluginIdentity::default());
         let mut session = Self {
-            host,
+            rpc: PluginSession::spawn(move |reader, peer| server.run_over_streams(reader, peer)),
             notices: VecDeque::new(),
-            server: Some(thread::spawn(move || server.run_over_streams(reader, peer))),
         };
         session.send_request(1, PLUGIN_HELLO, json!({
             "protocol_version": PROTOCOL_VERSION, "host_version": "1", "plugin_id": "builtin:embeddings",
@@ -81,43 +77,24 @@ impl Session {
         self.result::<Value>(2);
     }
 
-    fn send(&mut self, request: RpcMessage) {
-        write_json_rpc(&mut self.host, &request).unwrap();
-    }
-
     fn send_request(&mut self, id: u64, method: &str, params: Value) {
-        self.send(RpcMessage::Request(RpcRequest::new(id, method, params)));
+        self.rpc.request(id, method, params);
     }
 
     fn notify(&mut self, method: &str, params: Value) {
-        self.send(RpcMessage::Notification(RpcNotification::new(
-            method, params,
-        )));
+        self.rpc.notify(method, params);
     }
 
     fn next(&mut self) -> RpcMessage {
-        read_frame(&mut self.host, None)
-            .expect("read plugin message")
-            .expect("plugin ended")
-            .decode_json_rpc()
-            .unwrap()
+        self.rpc.next_message()
     }
 
     fn response(&mut self, id: u64) -> RpcResponse {
-        loop {
-            match self.next() {
-                RpcMessage::Response(response) => {
-                    assert_eq!(response.id, RpcId::Number(id));
-                    return response;
-                }
-                RpcMessage::Notification(activity) => {
-                    assert_eq!(activity.method, PLUGIN_ACTIVITY);
-                    self.notices
-                        .push_back(serde_json::from_value(activity.params).unwrap());
-                }
-                other => panic!("expected response for {id}, received {other:?}"),
-            }
-        }
+        let notices = &mut self.notices;
+        self.rpc.response_with(id, |activity| {
+            assert_eq!(activity.method, PLUGIN_ACTIVITY);
+            notices.push_back(serde_json::from_value(activity.params).unwrap());
+        })
     }
 
     fn result<T: DeserializeOwned>(&mut self, id: u64) -> T {
@@ -209,17 +186,8 @@ impl Session {
         self.result(id)
     }
 
-    fn finish(mut self) {
-        self.send_request(900, PLUGIN_SHUTDOWN, Value::Null);
-        self.result::<Value>(900);
-        self.host.shutdown(Shutdown::Both).unwrap();
-        self.server.take().unwrap().join().unwrap().unwrap();
-    }
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        let _ = self.host.shutdown(Shutdown::Both);
+    fn finish(self) {
+        self.rpc.finish();
     }
 }
 
@@ -2032,7 +2000,7 @@ fn text_axes_wait_for_media_index_to_load_its_model() {
         }
     });
     session.enrich(3, &items, json!({}));
-    session.host.set_read_timeout(Some(4 * WAIT)).unwrap();
+    session.rpc.stream.set_read_timeout(Some(4 * WAIT)).unwrap();
     let ids: Vec<u64> = (1..=12).collect();
     let single = json!({"mode":"text_axes","text_axis_x_pos":"feet","even_grid":false});
     let dual = json!({"mode":"text_axes","text_axis_y_neg":"west","text_axis_y_pos":"east",
@@ -2079,7 +2047,7 @@ fn text_axes_keep_their_last_scores_while_new_ones_are_read() {
             None
         }
     });
-    session.host.set_read_timeout(Some(4 * WAIT)).unwrap();
+    session.rpc.stream.set_read_timeout(Some(4 * WAIT)).unwrap();
     session.enrich(3, &items[..9], json!({}));
     let ids: Vec<u64> = (1..=12).collect();
     let controls = json!({"mode":"text_axes","text_axis_x_pos":"feet","even_grid":false});
@@ -2171,7 +2139,7 @@ fn a_cold_native_search_is_asked_for_again() {
             Some(ndjson(json!({"mode": "semantic", "hits": hits})))
         }
     });
-    session.host.set_read_timeout(Some(5 * WAIT)).unwrap();
+    session.rpc.stream.set_read_timeout(Some(5 * WAIT)).unwrap();
     session.enrich(3, &items, json!({}));
     let ids: Vec<u64> = (1..=12).collect();
     let place = json!({"query": "east", "search_mode": "place", "even_grid": false});
@@ -2207,7 +2175,7 @@ fn a_cold_native_search_is_asked_for_again() {
 fn text_recovers_once_a_starting_daemon_is_ready() {
     let folder = tempfile::tempdir().unwrap();
     let (daemon, mut session, items) = maxsim_catalog(folder.path(), |_| None);
-    session.host.set_read_timeout(Some(5 * WAIT)).unwrap();
+    session.rpc.stream.set_read_timeout(Some(5 * WAIT)).unwrap();
     session.enrich(3, &items, json!({}));
     drop(daemon);
     let socket = folder.path().join("media.sock");

@@ -10,18 +10,16 @@ use std::os::fd::FromRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use reqwest::blocking::Client;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use spatial_api::{
     ControlValue, ControlValues, LegacyAxesResponse, PluginInstallEvent, PluginInstallRequest,
     PluginPreviewOp, PluginPreviewRequest, PluginResolveRequest, PluginResolveResponse,
-    PluginStatus, PluginsListResponse, SpatialApiClient,
+    PluginStatus, PluginsListResponse,
 };
 use spatial_host::pkgmgr::build::{BuildJob, Builder, Tick};
 use spatial_host::pkgmgr::lockfile;
@@ -32,9 +30,9 @@ use spatial_plugin_protocol::content::methods::*;
 use spatial_plugin_protocol::{
     read_frame, write_json_rpc, CanonicalPluginId, MemoryBudget, RpcError, RpcMessage, RpcResponse,
 };
-use tiny_http::Server;
+use spatial_test_support::host::{HostHarness, DEFAULT_TOKEN};
 
-const TOKEN: &str = "fixture-host-token";
+const TOKEN: &str = DEFAULT_TOKEN;
 
 // ---------------------------------------------------------------------------
 // The plugin process: every installed fixture release runs this test binary.
@@ -420,14 +418,16 @@ impl Builder for FixtureBuilder {
 }
 
 struct Harness {
-    url: String,
-    client: Client,
-    api: SpatialApiClient,
+    host: HostHarness,
     state: PathBuf,
     builder: Arc<FixtureBuilder>,
-    server: Arc<Server>,
-    done: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+}
+
+impl std::ops::Deref for Harness {
+    type Target = HostHarness;
+    fn deref(&self) -> &Self::Target {
+        &self.host
+    }
 }
 
 impl Harness {
@@ -442,37 +442,15 @@ impl Harness {
             builder: Some(builder.clone()),
             install_timeout: Duration::from_secs(120),
         };
-        let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
-        let address = server.server_addr().to_ip().unwrap();
         let host =
             Arc::new(Host::with_options(TOKEN.into(), &state, bundled, &[], options).unwrap());
-        let done = Arc::new(AtomicBool::new(false));
-        let listening = server.clone();
-        let stop = done.clone();
-        let thread = thread::spawn(move || {
-            while !stop.load(Ordering::Acquire) {
-                if let Ok(Some(request)) = listening.recv_timeout(Duration::from_millis(100)) {
-                    let host = host.clone();
-                    thread::spawn(move || {
-                        let _ = host.handle(request, address);
-                    });
-                }
-            }
+        let host = HostHarness::serve_arc(TOKEN, host, Host::shutdown, |host, req, addr| {
+            let _ = host.handle(req, addr);
         });
-        let url = format!("http://{address}");
         Self {
-            client: Client::builder()
-                .no_proxy()
-                .timeout(Duration::from_secs(60))
-                .build()
-                .unwrap(),
-            api: SpatialApiClient::new(&url).with_token(TOKEN),
-            url,
+            host,
             state: state.canonicalize().unwrap(),
             builder,
-            server,
-            done,
-            thread: Some(thread),
         }
     }
 
@@ -492,15 +470,7 @@ impl Harness {
     }
 
     fn post(&self, route: &str, body: Value) -> (u16, Value) {
-        let response = self
-            .client
-            .post(format!("{}{route}", self.url))
-            .header("X-Spatial-Token", TOKEN)
-            .json(&body)
-            .send()
-            .unwrap();
-        let status = response.status().as_u16();
-        (status, response.json().unwrap_or(Value::Null))
+        self.host.post_json(route, body)
     }
 
     fn resolve(&self, spec: &str) -> PluginResolveResponse {
@@ -545,26 +515,9 @@ impl Harness {
     }
 
     fn running(&self, id: &str, version: &str) {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            let list = self.api.list_plugins().unwrap();
-            if list.plugins.iter().any(|plugin| {
-                plugin.id == id
-                    && plugin.version == version
-                    && plugin.status == PluginStatus::Running
-            }) {
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "{id} {version} never ran: {:?}",
-                list.plugins
-                    .iter()
-                    .map(|p| (&p.id, &p.version, p.status, &p.status_message))
-                    .collect::<Vec<_>>()
-            );
-            thread::sleep(Duration::from_millis(50));
-        }
+        self.host.wait_plugin(id, |plugin| {
+            plugin.version == version && plugin.status == PluginStatus::Running
+        });
     }
 
     fn lockfile(&self) -> spatial_plugin_protocol::PluginsLockfile {
@@ -582,14 +535,6 @@ impl Harness {
 
     fn code_root(&self, id: &str) -> PathBuf {
         lockfile::code_root(&self.state, &self.entry(id)).unwrap()
-    }
-}
-
-impl Drop for Harness {
-    fn drop(&mut self) {
-        self.done.store(true, Ordering::Release);
-        self.server.unblock();
-        self.thread.take().unwrap().join().unwrap();
     }
 }
 

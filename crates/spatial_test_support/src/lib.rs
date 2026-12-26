@@ -1,11 +1,17 @@
-//! Programs a test creates and then runs.
+//! Shared test support: race-free test scripts, host harnesses, plugin RPC
+//! sessions, and hang-bounded waits.
 //!
-//! A child process writes them, so this process never holds a writable
-//! descriptor to one. If it did, a `fork` in another test thread could keep a
-//! copy open, and running the program would fail with "Text file busy".
+//! A child process writes executable scripts, so this process never holds a
+//! writable descriptor to one. If it did, a `fork` in another test thread could
+//! keep a copy open, and running the program would fail with "Text file busy".
+
+pub mod host;
+#[cfg(unix)]
+pub mod plugin;
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 /// Generous hang ceiling shared across test suites so heavily loaded machines
@@ -36,6 +42,47 @@ pub fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
     wait_for(what, || ready().then_some(()));
 }
 
+/// Polls `check` until it returns `Ok(value)` or [`HANG_LIMIT`] elapses,
+/// reporting the last `Err(detail)` on timeout.
+#[track_caller]
+pub fn wait_until_or_report<T>(
+    description: &str,
+    poll_interval: Duration,
+    mut check: impl FnMut() -> Result<T, String>,
+) -> T {
+    let deadline = Instant::now() + HANG_LIMIT;
+    loop {
+        match check() {
+            Ok(value) => return value,
+            Err(detail) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out after {}s waiting for {description}: {detail}",
+                    HANG_LIMIT.as_secs()
+                );
+                std::thread::sleep(poll_interval);
+            }
+        }
+    }
+}
+
+/// Waits for one value on `rx` within [`HANG_LIMIT`].
+#[track_caller]
+pub fn recv_within<T>(rx: &mpsc::Receiver<T>, description: &str) -> T {
+    match rx.recv_timeout(HANG_LIMIT) {
+        Ok(value) => value,
+        Err(RecvTimeoutError::Timeout) => {
+            panic!(
+                "timed out after {}s waiting for {description}",
+                HANG_LIMIT.as_secs()
+            )
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            panic!("channel closed while waiting for {description}")
+        }
+    }
+}
+
 fn run(command: &mut Command) {
     let output = command.output().expect("start the writing process");
     assert!(
@@ -57,6 +104,25 @@ pub fn write_script(path: impl AsRef<Path>, script: &str) {
         ])
         .arg(path.as_ref())
         .arg(script));
+}
+
+/// Writes a launcher script that re-executes the current test binary on the
+/// exact test function `test_name`, prefixed with optional shell environment
+/// assignments (e.g. `"FOO=bar"` or `""`).
+#[cfg(unix)]
+pub fn write_self_exec_launcher(path: impl AsRef<Path>, test_name: &str, env_prefix: &str) {
+    let exe = std::env::current_exe().expect("current test executable path");
+    let escaped = exe
+        .to_str()
+        .expect("UTF-8 test executable path")
+        .replace('\'', "'\"'\"'");
+    let prefix = if env_prefix.is_empty() {
+        String::new()
+    } else {
+        format!("{env_prefix} ")
+    };
+    let script = format!("#!/bin/sh\n{prefix}exec '{escaped}' --exact {test_name} --nocapture\n");
+    write_script(path, &script);
 }
 
 /// Copies the executable `from` to `to`.
@@ -92,6 +158,76 @@ mod wait_tests {
             ready >= 2
         });
         assert_eq!(ready, 2);
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::thread;
+
+    use spatial_api::{CatalogStreamEvent, ProjectionRequest};
+
+    use crate::host::{HostHarness, StreamSession, DEFAULT_TOKEN};
+
+    #[test]
+    fn in_process_harness_serves_and_stops_cleanly() {
+        let harness = HostHarness::in_process(
+            DEFAULT_TOKEN,
+            || {},
+            |req, _| {
+                let body = r#"{"status":"ok","version":"0.1.0","capabilities":[]}"#;
+                let _ = req.respond(tiny_http::Response::from_string(body));
+            },
+        );
+        let health = harness.wait_health();
+        assert_eq!(health.status, "ok");
+    }
+
+    #[test]
+    fn stream_session_decodes_chunked_ndjson_and_drops_before_server_closes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 2048];
+            let _ = std::io::Read::read(&mut sock, &mut req_buf);
+            let event = serde_json::to_string(&CatalogStreamEvent::Heartbeat).unwrap() + "\n";
+            // Split the single JSON line across two chunks to test reassembly.
+            let mid = event.len() / 2;
+            let (a, b) = event.split_at(mid);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\n\
+                 Content-Type: application/x-ndjson\r\n\
+                 Transfer-Encoding: chunked\r\n\
+                 Connection: close\r\n\r\n\
+                 {:x}\r\n{a}\r\n{:x}\r\n{b}\r\n",
+                a.len(),
+                b.len()
+            );
+            sock.write_all(response.as_bytes()).unwrap();
+            sock.flush().unwrap();
+            // Hold the connection open without sending any more bytes until
+            // after StreamSession::drop completes on the main thread.
+            let _ = done_rx.recv();
+        });
+
+        let session = StreamSession::open(
+            &format!("http://{addr}"),
+            DEFAULT_TOKEN,
+            &ProjectionRequest::new(10),
+        );
+        let ev = session.next_event();
+        assert!(matches!(ev, CatalogStreamEvent::Heartbeat));
+        // Because the server never writes again until `done_tx.send(())`,
+        // returning from `drop(session)` proves the client closed its socket
+        // directly instead of waiting on the server.
+        drop(session);
+        let _ = done_tx.send(());
+        server.join().unwrap();
     }
 }
 

@@ -2,19 +2,18 @@
 
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use spatial_host::server::Host;
 use spatial_sdk::api::{
     CatalogStreamEvent, ControlPanel, ControlValue, ControlValues, PluginStatus, ProjectionRequest,
     SessionSubmitReply, SpatialApiClient, CAPABILITY_PANEL_V2, CAPABILITY_SUBMIT_SEQ,
 };
-use tiny_http::Server;
+use spatial_test_support::host::{HostHarness, DEFAULT_TOKEN};
+use spatial_test_support::HANG_LIMIT;
 
 fn with_host(test: impl FnOnce(SpatialApiClient, &Path)) {
-    const TOKEN: &str = "layout-fixture-token";
     let scratch = tempfile::tempdir().unwrap();
     let plugins = scratch.path().join("plugins");
     let plugin = plugins.join("dimensions");
@@ -30,35 +29,19 @@ fn with_host(test: impl FnOnce(SpatialApiClient, &Path)) {
         env!("CARGO_BIN_EXE_spatial-plugin-dimensions"),
         plugin.join("spatial-plugin-dimensions"),
     );
-    let listener = Server::http("127.0.0.1:0").unwrap();
-    let address = listener.server_addr().to_ip().unwrap();
-    let host = Host::new(
-        TOKEN.into(),
-        &scratch.path().join("state"),
-        Some(&plugins),
-        &[],
-    )
-    .unwrap();
-    let host = Arc::new(host);
-    let stopped = Arc::new(AtomicBool::new(false));
-
-    // Join the listener and its host even if an assertion in the client fails.
-    std::thread::scope(|scope| {
-        let _stop = StopListener(Arc::clone(&stopped));
-        scope.spawn(|| {
-            while !stopped.load(Ordering::Acquire) {
-                if let Some(request) = listener.recv_timeout(Duration::from_millis(50)).unwrap() {
-                    let host = Arc::clone(&host);
-                    scope.spawn(move || {
-                        let _ = host.handle(request, address);
-                    });
-                }
-            }
-        });
-
-        let client = SpatialApiClient::new(format!("http://{address}")).with_token(TOKEN);
-        test(client, &media);
+    let host = Arc::new(
+        Host::new(
+            DEFAULT_TOKEN.into(),
+            &scratch.path().join("state"),
+            Some(&plugins),
+            &[],
+        )
+        .unwrap(),
+    );
+    let harness = HostHarness::serve_arc(DEFAULT_TOKEN, host, Host::shutdown, |host, req, addr| {
+        let _ = host.handle(req, addr);
     });
+    test(harness.api.clone(), &media);
 }
 
 #[test]
@@ -145,7 +128,7 @@ fn host_updates_automatic_dimensions_axes_as_the_catalog_grows() {
         let mut panel = ControlPanel::default();
         let mut total = 0;
         let mut phase = 0;
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + HANG_LIMIT;
         client
             .stream_catalog(&request, |event| {
                 let applied = match event {
@@ -244,12 +227,4 @@ fn host_updates_automatic_dimensions_axes_as_the_catalog_grows() {
             .unwrap();
         assert_eq!(phase, 5, "axis update stalled with {total} catalog items");
     });
-}
-
-struct StopListener(Arc<AtomicBool>);
-
-impl Drop for StopListener {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-    }
 }

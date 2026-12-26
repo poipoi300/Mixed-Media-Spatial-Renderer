@@ -3,24 +3,24 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::ops::Deref;
 use std::os::unix::io::FromRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc, Arc, Mutex, OnceLock,
+    Arc, Mutex,
 };
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use spatial_api::{
-    CatalogStreamEvent, ControlValue, ControlValues, PluginStatus, PointStatus, ProjectionRequest,
-    SourceApprovalDecision, SourceApprovalSubmit, SpatialApiClient, TaskControlAction,
-    TaskControlRequest, ViewportRequest, ViewportTrigger, CAPABILITY_ACTIVITY_EVENTS,
-    CAPABILITY_DELTA_STREAM, CAPABILITY_PANEL_V2, CAPABILITY_POINT_KEYS,
-    CAPABILITY_SESSION_SETTLEMENT, CAPABILITY_SESSION_VIEWPORT, CAPABILITY_TASK_QUEUE,
+    CatalogStreamEvent, ControlValue, ControlValues, PointStatus, ProjectionRequest,
+    SourceApprovalDecision, SourceApprovalSubmit, TaskControlAction, TaskControlRequest,
+    ViewportRequest, ViewportTrigger, CAPABILITY_ACTIVITY_EVENTS, CAPABILITY_DELTA_STREAM,
+    CAPABILITY_PANEL_V2, CAPABILITY_POINT_KEYS, CAPABILITY_SESSION_SETTLEMENT,
+    CAPABILITY_SESSION_VIEWPORT, CAPABILITY_TASK_QUEUE,
 };
 use spatial_host::composer::LAYOUT;
 use spatial_host::server::Host;
@@ -31,55 +31,38 @@ use spatial_plugin_protocol::{
     RpcRequest, RpcResponse, SessionPointsRemoveResult, SessionPointsUpsertResult,
     PROTOCOL_VERSION,
 };
-use tiny_http::Server;
+use spatial_test_support::host::{ensure_workspace_bin, HostHarness, StreamSession};
+use spatial_test_support::HANG_LIMIT;
 
 const TOKEN: &str = "reactive-e2e-test-token";
 const DIMENSIONS_MANIFEST: &str = include_str!("../../../plugins/dimensions/spatial-plugin.toml");
 const EMBEDDINGS_MANIFEST: &str = include_str!("../../../plugins/embeddings/spatial-plugin.toml");
 
 struct Harness {
-    api: SpatialApiClient,
+    inner: HostHarness,
     host: Arc<Host>,
-    server: Arc<Server>,
-    done: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
 }
 
 impl Harness {
     fn new(state: &Path, plugins: Option<&Path>) -> Self {
-        let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
-        let address = server.server_addr().to_ip().unwrap();
         let host = Arc::new(Host::new(TOKEN.into(), state, plugins, &[]).unwrap());
-        let done = Arc::new(AtomicBool::new(false));
-        let listening = server.clone();
-        let stop = done.clone();
-        let serve_host = host.clone();
-        let thread = thread::spawn(move || {
-            while !stop.load(Ordering::Acquire) {
-                if let Ok(Some(request)) = listening.recv_timeout(Duration::from_millis(50)) {
-                    let host = serve_host.clone();
-                    thread::spawn(move || {
-                        let _ = host.handle(request, address);
-                    });
-                }
-            }
-        });
-        let url = format!("http://{address}");
-        Self {
-            api: SpatialApiClient::new(&url).with_token(TOKEN),
-            host,
-            server,
-            done,
-            thread: Some(thread),
-        }
+        let inner = HostHarness::serve_arc(
+            TOKEN,
+            Arc::clone(&host),
+            Host::shutdown,
+            |host, request, address| {
+                let _ = host.handle(request, address);
+            },
+        );
+        Self { inner, host }
     }
 }
 
-impl Drop for Harness {
-    fn drop(&mut self) {
-        self.done.store(true, Ordering::Release);
-        self.server.unblock();
-        self.thread.take().unwrap().join().unwrap();
+impl Deref for Harness {
+    type Target = HostHarness;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
     }
 }
 
@@ -102,33 +85,11 @@ fn write_tiny_png(path: &Path) {
 }
 
 fn ensure_dimensions_binary() -> PathBuf {
-    static BIN: OnceLock<PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| {
-        let profile_dir = Path::new(env!("CARGO_BIN_EXE_spatial_host"))
-            .parent()
-            .unwrap();
-        let filename = format!("spatial-plugin-dimensions{}", std::env::consts::EXE_SUFFIX);
-        let target = profile_dir.join(&filename);
-        if target.is_file() {
-            return target;
-        }
-        let mut cargo = Command::new(env!("CARGO"));
-        cargo
-            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-            .args(["build", "--locked", "-p", "spatial-plugin-dimensions"])
-            .arg("--target-dir")
-            .arg(profile_dir.parent().unwrap());
-        match profile_dir.file_name().unwrap().to_str().unwrap() {
-            "debug" => {}
-            profile => {
-                cargo.args(["--profile", profile]);
-            }
-        }
-        assert!(cargo.status().unwrap().success());
-        assert!(target.is_file());
-        target
-    })
-    .clone()
+    ensure_workspace_bin(
+        Path::new(env!("CARGO_BIN_EXE_spatial_host")),
+        "spatial-plugin-dimensions",
+        "spatial-plugin-dimensions",
+    )
 }
 
 fn install_bundled_dimensions(plugins_dir: &Path) {
@@ -155,12 +116,7 @@ fn install_inprocess_embeddings(plugins_dir: &Path) {
 }
 
 fn write_launcher(plugin_dir: &Path, test_fn: &str) {
-    let exe = std::env::current_exe().unwrap();
-    let escaped = exe.to_str().unwrap().replace('\'', "'\"'\"'");
-    spatial_test_support::write_script(
-        plugin_dir.join("worker"),
-        &format!("#!/bin/sh\nexec '{escaped}' --exact {test_fn} --nocapture\n"),
-    );
+    spatial_test_support::write_self_exec_launcher(plugin_dir.join("worker"), test_fn, "");
 }
 
 fn write_worker_plugin(plugins_dir: &Path, name: &str, extra_toml: &str) {
@@ -281,92 +237,6 @@ impl WorkerDriver {
     }
 }
 
-fn wait_plugins_running(api: &SpatialApiClient, ids: &[&str]) {
-    let deadline = Instant::now() + Duration::from_secs(8);
-    loop {
-        let list = api.list_plugins().unwrap();
-        let all_ready = ids.iter().all(|id| {
-            list.plugins
-                .iter()
-                .any(|p| p.id == *id && p.status == PluginStatus::Running)
-        });
-        if all_ready {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "plugins did not reach Running: {:?}",
-            list.plugins
-        );
-        thread::sleep(Duration::from_millis(25));
-    }
-}
-
-struct StreamSession {
-    rx: mpsc::Receiver<CatalogStreamEvent>,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl StreamSession {
-    fn open(api: &SpatialApiClient, request: ProjectionRequest) -> Self {
-        let api = api.clone();
-        let (tx, rx) = mpsc::channel();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop);
-        let thread = thread::spawn(move || {
-            let _ = api.stream_catalog(&request, |event| {
-                let _ = tx.send(event);
-                !stop_bg.load(Ordering::Acquire)
-            });
-        });
-        Self {
-            rx,
-            stop,
-            thread: Some(thread),
-        }
-    }
-
-    fn wait_event(
-        &self,
-        timeout: Duration,
-        mut pred: impl FnMut(&CatalogStreamEvent) -> bool,
-    ) -> CatalogStreamEvent {
-        let deadline = Instant::now() + timeout;
-        let mut seen = Vec::new();
-        while Instant::now() < deadline {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match self
-                .rx
-                .recv_timeout(remaining.min(Duration::from_millis(100)))
-            {
-                Ok(ev) => {
-                    if pred(&ev) {
-                        return ev;
-                    }
-                    seen.push(format!("{ev:?}"));
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        panic!(
-            "timed out waiting for stream event; seen {} events:\n{}",
-            seen.len(),
-            seen.join("\n")
-        );
-    }
-}
-
-impl Drop for StreamSession {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
 /// A session whose dimensions layout has placed every item.
 struct Placed {
     session_id: String,
@@ -383,7 +253,7 @@ struct Placed {
 /// pick new default axes and advance `coord_revision`, making any revision read
 /// earlier stale.
 fn wait_dimensions_placed(stream: &StreamSession, count: usize) -> Placed {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + HANG_LIMIT;
     let mut session_id = None;
     let mut current = (0, 0);
     let mut complete = false;
@@ -404,7 +274,11 @@ fn wait_dimensions_placed(stream: &StreamSession, count: usize) -> Placed {
             !remaining.is_zero(),
             "the dimensions layout did not place all {count} items: {labels:?}"
         );
-        match stream.wait_event(remaining, |_| true) {
+        match stream
+            .wait_event_within(remaining, |_| true)
+            .unwrap_or_else(|_| {
+                panic!("the dimensions layout did not place all {count} items: {labels:?}")
+            }) {
             CatalogStreamEvent::Snapshot {
                 session_id: sid,
                 stream_epoch,
@@ -757,14 +631,11 @@ fn dimensions_layout_unproject_host_enrichment_and_stale_coord_revision() {
     write_worker_plugin(&plugins, "restricted_agent", "");
 
     let harness = Harness::new(&state, Some(&plugins));
-    wait_plugins_running(
-        &harness.api,
-        &[
-            "builtin:dimensions",
-            "builtin:reader_agent",
-            "builtin:restricted_agent",
-        ],
-    );
+    harness.wait_plugins_running(&[
+        "builtin:dimensions",
+        "builtin:reader_agent",
+        "builtin:restricted_agent",
+    ]);
 
     let mut controls = ControlValues::new();
     controls.insert(
@@ -781,7 +652,7 @@ fn dimensions_layout_unproject_host_enrichment_and_stale_coord_revision() {
             CAPABILITY_SESSION_SETTLEMENT.into(),
             CAPABILITY_SESSION_VIEWPORT.into(),
         ]);
-    let stream = StreamSession::open(&harness.api, req);
+    let stream = harness.open_stream(&req);
 
     let Placed {
         session_id,
@@ -885,7 +756,7 @@ fn embeddings_projection_seq_and_layout_unproject_e2e() {
     write_worker_plugin(&plugins, "caller", "[permissions]\ncatalog_read = true\n");
 
     let harness = Harness::new(&state, Some(&plugins));
-    wait_plugins_running(&harness.api, &["builtin:seq_layout", "builtin:caller"]);
+    harness.wait_plugins_running(&["builtin:seq_layout", "builtin:caller"]);
 
     let mut controls = ControlValues::new();
     controls.insert(LAYOUT.into(), ControlValue::Text("seq_layout::seq".into()));
@@ -896,7 +767,7 @@ fn embeddings_projection_seq_and_layout_unproject_e2e() {
             CAPABILITY_PANEL_V2.into(),
             CAPABILITY_SESSION_SETTLEMENT.into(),
         ]);
-    let stream = StreamSession::open(&harness.api, req);
+    let stream = harness.open_stream(&req);
 
     let seq_drv = WorkerDriver::new(&state, "builtin:seq_layout");
     let proj_ev = seq_drv.wait_event(Duration::from_secs(8), |e| e["event"] == "layout_project");
@@ -907,7 +778,7 @@ fn embeddings_projection_seq_and_layout_unproject_e2e() {
     );
 
     // Grab session_id & coord_revision from settled Snapshot/Delta.
-    let ev = stream.wait_event(Duration::from_secs(8), |ev| {
+    let ev = stream.wait_event(|ev| {
         matches!(
             ev,
             CatalogStreamEvent::Snapshot {
@@ -1063,10 +934,7 @@ fn embeddings_projection_seq_and_layout_unproject_e2e() {
     .unwrap();
 
     let emb_harness = Harness::new(&emb_state, Some(&emb_plugins));
-    wait_plugins_running(
-        &emb_harness.api,
-        &["builtin:embeddings", "builtin:emb_caller"],
-    );
+    emb_harness.wait_plugins_running(&["builtin:embeddings", "builtin:emb_caller"]);
 
     let mut emb_controls = ControlValues::new();
     emb_controls.insert(
@@ -1083,16 +951,16 @@ fn embeddings_projection_seq_and_layout_unproject_e2e() {
             CAPABILITY_SESSION_SETTLEMENT.into(),
             CAPABILITY_SESSION_VIEWPORT.into(),
         ]);
-    let emb_stream = StreamSession::open(&emb_harness.api, emb_req);
+    let emb_stream = emb_harness.open_stream(&emb_req);
 
     // Wait for embeddings enricher + layout to place all 4 items (not docked/waiting).
     let mut emb_sid = String::new();
     let mut emb_rev = 0u64;
     let mut placed: std::collections::BTreeMap<usize, bool> = std::collections::BTreeMap::new();
-    let deadline = Instant::now() + Duration::from_secs(12);
+    let deadline = Instant::now() + HANG_LIMIT;
     let mut emb_settled = false;
     while Instant::now() < deadline {
-        let ev = emb_stream.wait_event(Duration::from_secs(10), |_| true);
+        let ev = emb_stream.next_event();
         match ev {
             CatalogStreamEvent::Snapshot {
                 session_id: sid,
@@ -1205,7 +1073,7 @@ session_points = true
     );
 
     let harness = Harness::new(&state, Some(&plugins));
-    wait_plugins_running(&harness.api, &["builtin:dimensions", "builtin:agent"]);
+    harness.wait_plugins_running(&["builtin:dimensions", "builtin:agent"]);
 
     let mut controls = ControlValues::new();
     controls.insert(
@@ -1224,7 +1092,7 @@ session_points = true
             CAPABILITY_ACTIVITY_EVENTS.into(),
             CAPABILITY_TASK_QUEUE.into(),
         ]);
-    let stream = StreamSession::open(&harness.api, req);
+    let stream = harness.open_stream(&req);
 
     let mut agent = WorkerDriver::new(&state, "builtin:agent");
     let open_ev = agent.wait_event(Duration::from_secs(8), |e| e["event"] == "session_open");
@@ -1425,10 +1293,7 @@ session_points = true
     );
 
     let harness = Harness::new(&state, Some(&plugins));
-    wait_plugins_running(
-        &harness.api,
-        &["builtin:mock_enricher", "builtin:gen_agent"],
-    );
+    harness.wait_plugins_running(&["builtin:mock_enricher", "builtin:gen_agent"]);
 
     // Capped page limit = 3 with 5 images -> only 3 ordinary items fit on the page!
     let req = ProjectionRequest::new(3)
@@ -1440,9 +1305,9 @@ session_points = true
             CAPABILITY_SESSION_SETTLEMENT.into(),
             CAPABILITY_SESSION_VIEWPORT.into(),
         ]);
-    let stream = StreamSession::open(&harness.api, req);
+    let stream = harness.open_stream(&req);
 
-    let ev = stream.wait_event(Duration::from_secs(8), |ev| {
+    let ev = stream.wait_event(|ev| {
         matches!(
             ev,
             CatalogStreamEvent::Snapshot {
@@ -1496,7 +1361,7 @@ session_points = true
     assert_eq!(receipt1.accepted[0].status, PointStatus::Queued);
 
     // Stream Delta MUST include the faraway protected placeholder on the limit=3 page!
-    let delta_q = stream.wait_event(Duration::from_secs(6), |ev| {
+    let delta_q = stream.wait_event(|ev| {
         if let CatalogStreamEvent::Delta { upserts, .. } = ev {
             upserts.iter().any(|p| {
                 p.point_key.as_deref() == Some(slot1_key.as_str())
@@ -1522,7 +1387,7 @@ session_points = true
     );
     let r2 = agent.wait_reply(id2, Duration::from_secs(5));
     assert!(r2["error"].is_null(), "upsert generating failed: {r2}");
-    stream.wait_event(Duration::from_secs(6), |ev| {
+    stream.wait_event(|ev| {
         if let CatalogStreamEvent::Delta { upserts, .. } = ev {
             upserts.iter().any(|p| {
                 p.point_key.as_deref() == Some(slot1_key.as_str())
@@ -1630,14 +1495,11 @@ fn channel_publish_routes_to_subscribers_blocks_self_and_validates_payload() {
     );
 
     let harness = Harness::new(&state, Some(&plugins));
-    wait_plugins_running(
-        &harness.api,
-        &[
-            "builtin:publisher",
-            "builtin:subscriber",
-            "builtin:bystander",
-        ],
-    );
+    harness.wait_plugins_running(&[
+        "builtin:publisher",
+        "builtin:subscriber",
+        "builtin:bystander",
+    ]);
 
     let mut pub_drv = WorkerDriver::new(&state, "builtin:publisher");
     let sub_drv = WorkerDriver::new(&state, "builtin:subscriber");
@@ -1729,7 +1591,7 @@ manage_local_sources = true
     );
 
     let harness = Harness::new(state_tmp.path(), Some(plugins_tmp.path()));
-    wait_plugins_running(&harness.api, &["builtin:source_agent"]);
+    harness.wait_plugins_running(&["builtin:source_agent"]);
 
     let req = ProjectionRequest::new(100)
         .with_roots(vec![media_tmp.path().to_string_lossy().into_owned()])
@@ -1740,9 +1602,9 @@ manage_local_sources = true
             CAPABILITY_SESSION_SETTLEMENT.into(),
             CAPABILITY_SESSION_VIEWPORT.into(),
         ]);
-    let stream = StreamSession::open(&harness.api, req);
+    let stream = harness.open_stream(&req);
 
-    let (session_id, rev0) = match stream.wait_event(Duration::from_secs(8), |ev| {
+    let (session_id, rev0) = match stream.wait_event(|ev| {
         matches!(
             ev,
             CatalogStreamEvent::Snapshot {
@@ -1799,9 +1661,9 @@ manage_local_sources = true
             "watch": true,
         }),
     );
-    let deny_req_id = match stream.wait_event(Duration::from_secs(6), |ev| {
-        matches!(ev, CatalogStreamEvent::SourceApprovalRequest { .. })
-    }) {
+    let deny_req_id = match stream
+        .wait_event(|ev| matches!(ev, CatalogStreamEvent::SourceApprovalRequest { .. }))
+    {
         CatalogStreamEvent::SourceApprovalRequest {
             request_id,
             plugin_id,
@@ -1841,9 +1703,9 @@ manage_local_sources = true
             "watch": true,
         }),
     );
-    let allow_req_id = match stream.wait_event(Duration::from_secs(6), |ev| {
-        matches!(ev, CatalogStreamEvent::SourceApprovalRequest { .. })
-    }) {
+    let allow_req_id = match stream
+        .wait_event(|ev| matches!(ev, CatalogStreamEvent::SourceApprovalRequest { .. }))
+    {
         CatalogStreamEvent::SourceApprovalRequest { request_id, .. } => request_id,
         _ => unreachable!(),
     };
@@ -1867,7 +1729,7 @@ manage_local_sources = true
     assert!(ensured.watching);
 
     // Stream emits SourcesUpdated with persist == false.
-    stream.wait_event(Duration::from_secs(6), |ev| {
+    stream.wait_event(|ev| {
         matches!(
             ev,
             CatalogStreamEvent::SourcesUpdated { persist: false, .. }
@@ -1881,7 +1743,7 @@ manage_local_sources = true
     let live_png = nested_dir.join("live_watch.png");
     write_tiny_png(&live_png);
 
-    let delta = stream.wait_event(Duration::from_secs(10), |ev| {
+    let delta = stream.wait_event(|ev| {
         if let CatalogStreamEvent::Delta { upserts, .. } = ev {
             upserts.iter().any(|p| {
                 p.point_key
@@ -1939,10 +1801,7 @@ manage_local_sources = true
     );
 
     let harness = Harness::new(state_tmp.path(), Some(plugins_tmp.path()));
-    wait_plugins_running(
-        &harness.api,
-        &["builtin:dimensions", "builtin:source_agent"],
-    );
+    harness.wait_plugins_running(&["builtin:dimensions", "builtin:source_agent"]);
 
     let mut controls = ControlValues::new();
     controls.insert(
@@ -1959,36 +1818,35 @@ manage_local_sources = true
             CAPABILITY_SESSION_SETTLEMENT.into(),
             CAPABILITY_SESSION_VIEWPORT.into(),
         ]);
-    let stream = StreamSession::open(&harness.api, req);
+    let stream = harness.open_stream(&req);
 
-    let (session_id, stream_epoch, coord_revision) =
-        match stream.wait_event(Duration::from_secs(8), |ev| {
-            matches!(
-                ev,
-                CatalogStreamEvent::Snapshot {
-                    session_id: Some(_),
-                    complete: true,
-                    ..
-                } | CatalogStreamEvent::Delta {
-                    complete: Some(true),
-                    ..
-                }
-            )
-        }) {
+    let (session_id, stream_epoch, coord_revision) = match stream.wait_event(|ev| {
+        matches!(
+            ev,
             CatalogStreamEvent::Snapshot {
-                session_id: Some(sid),
-                stream_epoch,
-                coord_revision,
+                session_id: Some(_),
+                complete: true,
+                ..
+            } | CatalogStreamEvent::Delta {
+                complete: Some(true),
                 ..
             }
-            | CatalogStreamEvent::Delta {
-                session_id: sid,
-                stream_epoch,
-                coord_revision,
-                ..
-            } => (sid, stream_epoch, coord_revision),
-            _ => unreachable!(),
-        };
+        )
+    }) {
+        CatalogStreamEvent::Snapshot {
+            session_id: Some(sid),
+            stream_epoch,
+            coord_revision,
+            ..
+        }
+        | CatalogStreamEvent::Delta {
+            session_id: sid,
+            stream_epoch,
+            coord_revision,
+            ..
+        } => (sid, stream_epoch, coord_revision),
+        _ => unreachable!(),
+    };
 
     let mut agent = WorkerDriver::new(state_tmp.path(), "builtin:source_agent");
 
@@ -2003,9 +1861,9 @@ manage_local_sources = true
             "watch": true,
         }),
     );
-    let approval_req_id = match stream.wait_event(Duration::from_secs(6), |ev| {
-        matches!(ev, CatalogStreamEvent::SourceApprovalRequest { .. })
-    }) {
+    let approval_req_id = match stream
+        .wait_event(|ev| matches!(ev, CatalogStreamEvent::SourceApprovalRequest { .. }))
+    {
         CatalogStreamEvent::SourceApprovalRequest { request_id, .. } => request_id,
         _ => unreachable!(),
     };
@@ -2073,7 +1931,7 @@ manage_local_sources = true
     assert_eq!(p_receipt.accepted[0].image_id, stable_id);
 
     // 2b. Verify pinned_pos is active on the stream while in the original coord_revision.
-    let pinned_delta = stream.wait_event(Duration::from_secs(6), |ev| {
+    let pinned_delta = stream.wait_event(|ev| {
         if let CatalogStreamEvent::Delta { upserts, .. } = ev {
             upserts.iter().any(|p| {
                 p.point_key.as_deref() == Some(stable_key.as_str())
@@ -2107,9 +1965,9 @@ manage_local_sources = true
     let mut new_rev = coord_revision;
     let mut found_replacement = false;
     let mut survived_point = None;
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + HANG_LIMIT;
     while Instant::now() < deadline {
-        let ev = stream.wait_event(Duration::from_secs(8), |_| true);
+        let ev = stream.next_event();
         match ev {
             CatalogStreamEvent::Snapshot {
                 coord_revision: rev,
@@ -2169,9 +2027,9 @@ manage_local_sources = true
     let unproj: LayoutUnprojectResult = {
         let mut latest_rev = new_rev;
         let mut latest_pos = pt.position;
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + HANG_LIMIT;
         loop {
-            while let Ok(ev) = stream.rx.try_recv() {
+            while let Ok(ev) = stream.receiver().try_recv() {
                 match ev {
                     CatalogStreamEvent::Snapshot {
                         coord_revision: rev,
@@ -2269,7 +2127,7 @@ manage_local_sources = true
     );
 
     let harness = Harness::new(state_tmp.path(), Some(plugins_tmp.path()));
-    wait_plugins_running(&harness.api, &["builtin:strike_agent"]);
+    harness.wait_plugins_running(&["builtin:strike_agent"]);
     let mut agent = WorkerDriver::new(state_tmp.path(), "builtin:strike_agent");
 
     let open_session = || -> (StreamSession, String) {
@@ -2280,8 +2138,8 @@ manage_local_sources = true
                 CAPABILITY_DELTA_STREAM.into(),
                 CAPABILITY_SESSION_SETTLEMENT.into(),
             ]);
-        let stream = StreamSession::open(&harness.api, req);
-        let sid = match stream.wait_event(Duration::from_secs(8), |ev| {
+        let stream = harness.open_stream(&req);
+        let sid = match stream.wait_event(|ev| {
             matches!(
                 ev,
                 CatalogStreamEvent::Snapshot {
@@ -2312,9 +2170,9 @@ manage_local_sources = true
                 "persist": true,
             }),
         );
-        let req_id = match stream1.wait_event(Duration::from_secs(6), |ev| {
-            matches!(ev, CatalogStreamEvent::SourceApprovalRequest { .. })
-        }) {
+        let req_id = match stream1
+            .wait_event(|ev| matches!(ev, CatalogStreamEvent::SourceApprovalRequest { .. }))
+        {
             CatalogStreamEvent::SourceApprovalRequest { request_id, .. } => request_id,
             _ => unreachable!(),
         };
@@ -2340,9 +2198,9 @@ manage_local_sources = true
                     "watch": true,
                 }),
             );
-            let d_req = match stream1.wait_event(Duration::from_secs(6), |ev| {
-                matches!(ev, CatalogStreamEvent::SourceApprovalRequest { .. })
-            }) {
+            let d_req = match stream1
+                .wait_event(|ev| matches!(ev, CatalogStreamEvent::SourceApprovalRequest { .. }))
+            {
                 CatalogStreamEvent::SourceApprovalRequest { request_id, .. } => request_id,
                 _ => unreachable!(),
             };
@@ -2388,9 +2246,9 @@ manage_local_sources = true
                 "watch": true,
             }),
         );
-        let d3_req = match stream2.wait_event(Duration::from_secs(6), |ev| {
-            matches!(ev, CatalogStreamEvent::SourceApprovalRequest { .. })
-        }) {
+        let d3_req = match stream2
+            .wait_event(|ev| matches!(ev, CatalogStreamEvent::SourceApprovalRequest { .. }))
+        {
             CatalogStreamEvent::SourceApprovalRequest { request_id, .. } => request_id,
             _ => unreachable!(),
         };
@@ -2467,14 +2325,11 @@ catalog_read = true
     );
 
     let harness = Harness::new(&state, Some(&plugins));
-    wait_plugins_running(
-        &harness.api,
-        &[
-            "builtin:no_unproj",
-            "builtin:hold_layout",
-            "builtin:cap_agent",
-        ],
-    );
+    harness.wait_plugins_running(&[
+        "builtin:no_unproj",
+        "builtin:hold_layout",
+        "builtin:cap_agent",
+    ]);
 
     let mut agent = WorkerDriver::new(&state, "builtin:cap_agent");
     let no_unproj_drv = WorkerDriver::new(&state, "builtin:no_unproj");
@@ -2484,9 +2339,8 @@ catalog_read = true
     // without ever sending layout.unproject to the layout worker.
     let mut c_no = ControlValues::new();
     c_no.insert(LAYOUT.into(), ControlValue::Text("no_unproj::seq".into()));
-    let stream_a = StreamSession::open(
-        &harness.api,
-        ProjectionRequest::new(50)
+    let stream_a = harness.open_stream(
+        &ProjectionRequest::new(50)
             .with_roots(vec![media.to_string_lossy().into_owned()])
             .with_controls(c_no, None)
             .with_client_capabilities(vec![
@@ -2494,7 +2348,7 @@ catalog_read = true
                 CAPABILITY_SESSION_SETTLEMENT.into(),
             ]),
     );
-    let (sid_a, rev_a) = match stream_a.wait_event(Duration::from_secs(8), |ev| {
+    let (sid_a, rev_a) = match stream_a.wait_event(|ev| {
         matches!(
             ev,
             CatalogStreamEvent::Snapshot {
@@ -2550,9 +2404,8 @@ catalog_read = true
 
     let mut c_hold = ControlValues::new();
     c_hold.insert(LAYOUT.into(), ControlValue::Text("hold_layout::seq".into()));
-    let stream_b = StreamSession::open(
-        &harness.api,
-        ProjectionRequest::new(50)
+    let stream_b = harness.open_stream(
+        &ProjectionRequest::new(50)
             .with_roots(vec![media.to_string_lossy().into_owned()])
             .with_controls(c_hold, None)
             .with_client_capabilities(vec![
@@ -2561,7 +2414,7 @@ catalog_read = true
                 CAPABILITY_SESSION_VIEWPORT.into(),
             ]),
     );
-    let (sid_b, epoch_b, rev_b) = match stream_b.wait_event(Duration::from_secs(8), |ev| {
+    let (sid_b, epoch_b, rev_b) = match stream_b.wait_event(|ev| {
         matches!(
             ev,
             CatalogStreamEvent::Snapshot {

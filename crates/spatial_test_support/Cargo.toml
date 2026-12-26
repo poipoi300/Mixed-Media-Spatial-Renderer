@@ -5,5 +5,11 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
-[dev-dependencies]
+[dependencies]
+reqwest = { workspace = true, features = ["blocking", "json"] }
+serde.workspace = true
+serde_json.workspace = true
+spatial_api = { path = "../spatial_api" }
+spatial_plugin_protocol = { path = "../spatial_plugin_protocol" }
 tempfile = "3"
+tiny_http = { version = "0.12", default-features = false }
