@@ -12,7 +12,7 @@
 
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
-use bevy::ui::{ComputedNode, UiGlobalTransform};
+use bevy::ui::{CalculatedClip, ComputedNode, UiGlobalTransform};
 use bevy::window::PrimaryWindow;
 use spatial_viewer_ui::{
     drawn_rect, hud_gizmo_rect, Animation, AnimationSettings, BillboardFacingSettings, HudPanels,
@@ -156,6 +156,7 @@ pub(crate) struct CoveredView<'w, 's> {
             &'static ComputedNode,
             &'static UiGlobalTransform,
             &'static InheritedVisibility,
+            Option<&'static CalculatedClip>,
         ),
         With<Interaction>,
     >,
@@ -181,7 +182,7 @@ impl CoveredView<'_, '_> {
         let physical = window.resolution.physical_size().as_vec2();
         self.panels
             .iter()
-            .filter(|(entity, node, _, visibility)| {
+            .filter(|(entity, node, _, visibility, _)| {
                 visibility.get()
                     && node.size().min_element() > 0.0
                     && self
@@ -189,14 +190,16 @@ impl CoveredView<'_, '_> {
                         .iter_ancestors(*entity)
                         .any(|ancestor| self.roots.contains(ancestor))
             })
-            .map(|(_, node, pose, _)| {
+            .filter_map(|(_, node, pose, _, clip)| {
                 // In physical pixels, as the window's size here is.
                 let drawn = drawn_rect(node, pose);
                 let to_physical = node.inverse_scale_factor().recip();
-                in_view(
-                    Rect::from_corners(drawn.min * to_physical, drawn.max * to_physical),
-                    physical,
-                )
+                let mut drawn =
+                    Rect::from_corners(drawn.min * to_physical, drawn.max * to_physical);
+                if let Some(clip) = clip {
+                    drawn = drawn.intersect(clip.clip);
+                }
+                (!drawn.is_empty()).then(|| in_view(drawn, physical))
             })
             .chain(gizmo)
             .collect()
@@ -225,12 +228,47 @@ fn room_to_grow(center: Vec3, across: Vec3, up: Vec3, tan_half: Vec2, covered: &
         .min(right_of(-1.0))
         .min(below(1.0))
         .min(above(-1.0));
+    // How large it can be with all of `rect` beyond its side toward `out`,
+    // which `along` runs along: further than beside it, for a picture turned
+    // against the view. The plane through the camera and that side has the
+    // picture on one side of it, and is to have the rect on the other.
+    let beyond = |rect: &Rect, out: Vec3, along: Vec3| {
+        let normal = out.cross(along);
+        let inward = center.dot(normal).signum();
+        let (mut least, mut most) = (0.0f32, f32::INFINITY);
+        for corner in [
+            rect.min,
+            rect.max,
+            Vec2::new(rect.min.x, rect.max.y),
+            Vec2::new(rect.max.x, rect.min.y),
+        ] {
+            let ray = (corner * tan_half).extend(-1.0);
+            let inside = ray.dot(center.cross(along)) * inward;
+            let per_size = ray.dot(normal) * inward;
+            if per_size > 0.0 {
+                most = most.min(-inside / per_size);
+            } else if per_size < 0.0 {
+                least = least.max(-inside / per_size);
+            } else if inside > 0.0 {
+                return f32::NEG_INFINITY;
+            }
+        }
+        if least <= 1.0 {
+            most
+        } else {
+            f32::NEG_INFINITY
+        }
+    };
     covered.iter().fold(view, |room, rect| {
         // Beside it on whichever side leaves the most room.
         let beside = left_of(rect.min.x)
             .max(right_of(rect.max.x))
             .max(below(rect.min.y))
-            .max(above(rect.max.y));
+            .max(above(rect.max.y))
+            .max(beyond(rect, across, up))
+            .max(beyond(rect, -across, up))
+            .max(beyond(rect, up, across))
+            .max(beyond(rect, -up, across));
         room.min(beside)
     })
 }
@@ -431,12 +469,29 @@ mod tests {
             return false;
         };
         let all = |on_side: &dyn Fn(Vec2) -> bool| corners.iter().all(|&corner| on_side(corner));
+        let middle = corners.iter().sum::<Vec2>() / 4.0;
+        let beyond_a_side = |rect: &Rect| {
+            (0..4).any(|side| {
+                let from = corners[side];
+                let outward = (corners[(side + 1) % 4] - from).perp().normalize();
+                let outward = outward * outward.dot(from - middle).signum();
+                [
+                    rect.min,
+                    rect.max,
+                    Vec2::new(rect.min.x, rect.max.y),
+                    Vec2::new(rect.max.x, rect.min.y),
+                ]
+                .iter()
+                .all(|corner| outward.dot(corner - from) >= -slack)
+            })
+        };
         all(&|corner| corner.abs().max_element() <= 1.0 + slack)
             && covered.iter().all(|rect| {
                 all(&|corner| corner.x <= rect.min.x + slack)
                     || all(&|corner| corner.x >= rect.max.x - slack)
                     || all(&|corner| corner.y <= rect.min.y + slack)
                     || all(&|corner| corner.y >= rect.max.y - slack)
+                    || beyond_a_side(rect)
             })
     }
 
@@ -763,5 +818,44 @@ mod tests {
             .unwrap();
         // The left fifth of the window, and the upper half of it.
         assert_eq!(covered[0], Rect::new(-1.0, 0.0, -0.6, 1.0));
+    }
+
+    #[test]
+    fn what_a_list_has_scrolled_away_covers_nothing() {
+        let mut app = test_fixtures::scene_app();
+        let window = UVec2::new(1000, 500);
+        test_fixtures::spawn_primary_window(app.world_mut(), window, None);
+        // The list shows the left fifth of the window's upper half: half a
+        // row at its end, and nothing of the next.
+        let list = Rect::new(0.0, 0.0, 200.0, 250.0);
+        app.world_mut().spawn(HudPanels).with_children(|rows| {
+            for middle in [250.0, 350.0] {
+                rows.spawn((
+                    Interaction::None,
+                    ComputedNode {
+                        size: Vec2::new(200.0, 100.0),
+                        ..default()
+                    },
+                    UiGlobalTransform::from(Affine2::from_translation(Vec2::new(100.0, middle))),
+                    InheritedVisibility::VISIBLE,
+                    CalculatedClip { clip: list },
+                ));
+            }
+        });
+        let covered = app
+            .world_mut()
+            .run_system_once(|covered: CoveredView| covered.rects())
+            .unwrap();
+        let gizmo = usize::from(hud_gizmo_rect(window.as_vec2()).is_some());
+        assert_eq!(covered.len(), 1 + gizmo);
+        let half_a_row = Rect::new(-1.0, 0.0, -0.6, 0.2);
+        assert!(
+            covered[0].min.abs_diff_eq(half_a_row.min, 1e-5),
+            "{covered:?}"
+        );
+        assert!(
+            covered[0].max.abs_diff_eq(half_a_row.max, 1e-5),
+            "{covered:?}"
+        );
     }
 }
