@@ -5365,23 +5365,13 @@ mod tests {
         };
 
         let mut app = pointer_app();
-        app.add_plugins((
-            AssetPlugin::default(),
-            bevy::text::TextPlugin,
-            bevy::ui::UiPlugin,
-            bevy::picking::PickingPlugin,
-            bevy::picking::InteractionPlugin,
-            ContextMenuPlugin::<DiscoverTileCommand>::in_discover_world(),
-        ))
-        .init_asset::<Mesh>()
-        .init_asset::<Shader>()
-        .init_asset::<Image>()
-        .init_asset::<TextureAtlasLayout>()
-        .add_systems(
-            PreUpdate,
-            spatial_viewer_ui::discovery_panel::apply_discover_pointer
-                .after(ScenePointerSystems::Deliver),
-        );
+        crate::test_fixtures::add_interface_layout(&mut app);
+        app.add_plugins(ContextMenuPlugin::<DiscoverTileCommand>::in_discover_world())
+            .add_systems(
+                PreUpdate,
+                spatial_viewer_ui::discovery_panel::apply_discover_pointer
+                    .after(ScenePointerSystems::Deliver),
+            );
         crate::test_fixtures::spawn_primary_window(app.world_mut(), UVec2::new(800, 600), None);
         let (geometry, root) = spawn_gallery(&mut app);
         // A picture that shows under the panel's bar.
@@ -5393,12 +5383,11 @@ mod tests {
             Visibility::Visible,
         ));
         // The offscreen interface the panel shows.
-        let mut offscreen = Camera::default();
-        offscreen.computed.target_info = Some(RenderTargetInfo {
-            physical_size: DISCOVER_UI_LOGICAL_SIZE,
-            scale_factor: 1.0,
-        });
-        let offscreen = app.world_mut().spawn((Camera2d, offscreen)).id();
+        let offscreen = crate::test_fixtures::spawn_interface_camera(
+            app.world_mut(),
+            RenderTarget::Image(Handle::<Image>::default().into()),
+            DISCOVER_UI_LOGICAL_SIZE,
+        );
         let panel = app
             .world_mut()
             .spawn((

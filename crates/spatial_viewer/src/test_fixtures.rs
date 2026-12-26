@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use bevy::camera::RenderTargetInfo;
+use bevy::camera::{RenderTarget, RenderTargetInfo};
 use bevy::input::mouse::{MouseMotion, MouseWheel};
 use bevy::prelude::*;
 use bevy::window::{CursorOptions, PrimaryWindow, WindowResolution};
@@ -321,6 +321,37 @@ pub(crate) fn stop_looking(app: &mut App) {
     let look = mouse_button(app, Action::Look);
     let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
     buttons.release(look);
+}
+
+/// Lays interface nodes out as the viewer does, for tests of where they are.
+pub(crate) fn add_interface_layout(app: &mut App) {
+    app.add_plugins((
+        AssetPlugin::default(),
+        TransformPlugin,
+        bevy::camera::visibility::VisibilityPlugin,
+        bevy::text::TextPlugin,
+        bevy::ui::UiPlugin,
+        bevy::picking::PickingPlugin,
+        bevy::picking::InteractionPlugin,
+    ))
+    .init_asset::<Mesh>()
+    .init_asset::<Shader>()
+    .init_asset::<Image>()
+    .init_asset::<TextureAtlasLayout>();
+}
+
+/// A camera drawing interface nodes on `target`, which is `size` pixels large.
+pub(crate) fn spawn_interface_camera(
+    world: &mut World,
+    target: RenderTarget,
+    size: UVec2,
+) -> Entity {
+    let mut camera = Camera::default();
+    camera.computed.target_info = Some(RenderTargetInfo {
+        physical_size: size,
+        scale_factor: 1.0,
+    });
+    world.spawn((Camera2d, camera, target)).id()
 }
 
 /// Starts a bare Bevy [`App`] for isolated non-scene unit tests or custom plugin stacks.

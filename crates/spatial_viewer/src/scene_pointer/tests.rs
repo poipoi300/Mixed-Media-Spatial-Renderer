@@ -426,6 +426,46 @@ fn the_interface_is_over_everything_in_the_scene() {
 }
 
 #[test]
+fn the_interface_is_found_where_the_window_draws_it() {
+    use bevy::ecs::system::RunSystemOnce;
+
+    let mut app = crate::test_fixtures::scene_app();
+    app.add_plugins(bevy::input::InputPlugin);
+    crate::test_fixtures::add_interface_layout(&mut app);
+    let size = UVec2::new(800, 600);
+    crate::test_fixtures::spawn_primary_window(app.world_mut(), size, None);
+    let elsewhere = RenderTarget::Image(Handle::<Image>::default().into());
+    for (target, left) in [(RenderTarget::default(), 100.0), (elsewhere, 400.0)] {
+        let camera = crate::test_fixtures::spawn_interface_camera(app.world_mut(), target, size);
+        app.world_mut().spawn((
+            Button,
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(left),
+                top: Val::Px(50.0),
+                width: Val::Px(200.0),
+                height: Val::Px(80.0),
+                ..default()
+            },
+            bevy::ui::UiTargetCamera(camera),
+        ));
+    }
+    crate::test_fixtures::advance_frames(&mut app, 3);
+    for (point, found) in [
+        (Vec2::new(110.0, 60.0), true),
+        (Vec2::new(290.0, 120.0), true),
+        (Vec2::new(200.0, 140.0), false),
+        (Vec2::ZERO, false),
+        // The other one is not in the window.
+        (Vec2::new(500.0, 90.0), false),
+    ] {
+        let is_at = move |interface: DrawnInterface| interface.is_at(point);
+        let at = app.world_mut().run_system_once(is_at).unwrap();
+        assert_eq!(at, found, "{point}");
+    }
+}
+
+#[test]
 fn nothing_has_the_pointer_under_a_fullscreen_modal() {
     let mut view = View::over(&[Kind::Card]);
     let card = view.place(Kind::Card, NEAR);

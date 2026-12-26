@@ -43,11 +43,11 @@ mod offers;
 #[cfg(test)]
 mod tests;
 
-use bevy::camera::Camera;
+use bevy::camera::{Camera, RenderTarget};
 use bevy::ecs::system::SystemParam;
 use bevy::input::mouse::{MouseMotion, MouseWheel};
 use bevy::prelude::*;
-use bevy::ui::ComputedNode;
+use bevy::ui::{ComputedNode, ComputedUiTargetCamera, UiGlobalTransform};
 use bevy::window::{CursorOptions, PrimaryWindow};
 use spatial_viewer_ui::{
     Action, ContextMenuRootMarker, ControlInput, PauseMenuState, RenderResolutionSettings,
@@ -548,16 +548,37 @@ fn host_cursor_position(
         .then_some(cursor)
 }
 
-type InterfaceNodes<'w, 's> = Query<
-    'w,
-    's,
-    (
-        &'static ComputedNode,
-        &'static GlobalTransform,
-        &'static InheritedVisibility,
-    ),
-    With<Interaction>,
->;
+/// The interface as it is drawn, for when the window gets no pointer events.
+#[derive(SystemParam)]
+struct DrawnInterface<'w, 's> {
+    nodes: Query<
+        'w,
+        's,
+        (
+            &'static ComputedNode,
+            &'static UiGlobalTransform,
+            &'static InheritedVisibility,
+            &'static ComputedUiTargetCamera,
+        ),
+        With<Interaction>,
+    >,
+    cameras: Query<'w, 's, &'static RenderTarget>,
+}
+
+impl DrawnInterface<'_, '_> {
+    /// Whether anything in the window itself takes the pointer at `point`, in
+    /// physical pixels. The Discover panel's own interface is elsewhere.
+    fn is_at(&self, point: Vec2) -> bool {
+        self.nodes.iter().any(|(node, pose, visible, camera)| {
+            visible.get()
+                && node.contains_point(*pose, point)
+                && camera
+                    .get()
+                    .and_then(|camera| self.cameras.get(camera).ok())
+                    .is_some_and(|target| matches!(target, RenderTarget::Window(_)))
+        })
+    }
+}
 
 /// Where the open context menu is.
 #[derive(SystemParam)]
@@ -581,7 +602,7 @@ fn aim_scene_pointer(
     view: PointerView,
     pause_menu: Option<Res<PauseMenuState>>,
     capture: Option<Res<UiInputCapture>>,
-    interface: InterfaceNodes,
+    interface: DrawnInterface,
     open_menus: OpenMenus,
     input: ControlInput,
     ui_pointer: UiPointerInput,
@@ -636,22 +657,13 @@ fn aim_scene_pointer(
         // The interface finds what is under the pointer from the window's
         // pointer events, which stop while the view lets the pointer through.
         let passed_through = options.is_some_and(|options| !options.hit_test);
-        let on_interface = capture
+        let over_interface = capture
             .is_some_and(|capture| capture.pointer_over_ui || capture.pointer_over_plugin_surface)
-            || menu_open && offers.menu_on.is_none()
             || passed_through
-                && pointer.cursor.is_some_and(|cursor| {
-                    let cursor = cursor * window.scale_factor();
-                    interface.iter().any(|(node, transform, visible)| {
-                        visible.get()
-                            && Rect::from_center_size(
-                                transform.translation().truncate(),
-                                node.size(),
-                            )
-                            .contains(cursor)
-                    })
-                });
-        if on_interface {
+                && pointer
+                    .cursor
+                    .is_some_and(|cursor| interface.is_at(cursor * window.scale_factor()));
+        if over_interface || menu_open && offers.menu_on.is_none() {
             pointer.owner = PointerOwner::Interface;
             return;
         }
