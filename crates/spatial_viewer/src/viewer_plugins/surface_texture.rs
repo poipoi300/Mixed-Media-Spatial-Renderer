@@ -1069,7 +1069,7 @@ mod tests {
 
     #[test]
     fn plugin_builds_cleanly_in_headless_app_without_render_device() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins((
             MinimalPlugins,
             AssetPlugin::default(),
@@ -1185,7 +1185,7 @@ mod tests {
 
         // 2. Verify the Bevy render system executes cleanly against `ImageNodeBindGroups`
         //    (and when `ImageNodeBindGroups` is absent) and drains pending IDs.
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.insert_resource(PendingPluginSurfaceBindGroupEvictions {
             ids: vec![evicted_handle.id()],
         })

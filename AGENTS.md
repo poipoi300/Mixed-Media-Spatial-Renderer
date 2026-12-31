@@ -39,10 +39,17 @@
   in that same process. Keep the latest result or a bounded log.
 <!-- /cargo-recast -->
 
+Changes reach `main` through a pull request with green CI, never by a direct
+push. See [Contributing](README.md#contributing).
+
 Before handoff, run `python3 scripts/check.py`: CI's Rust checks plus Windows
 clippy (name checks to run only those). In a fresh worktree it can take over ten
 minutes and 20 GB of memory, so run it in the background under a memory cap. If
 CI's tests fail but these pass, repeat them with `--cargo-test`.
+
+Before handing over a change to the 3D scene, run its matching scene with
+`python3 scripts/drive.py <scene>` ([scene driver](docs/scene_driver.md)) and
+look at the captures.
 
 ## Input rules
 
@@ -51,11 +58,18 @@ CI's tests fail but these pass, repeat them with `--cargo-test`.
   or video controls), or plugins while the 3D scene is live. Right-drag
   camera look is built-in viewer behavior everywhere, including while
   hovering or holding left click over an interactive surface.
+- One module, `spatial_viewer`'s `scene_pointer`, decides once per frame who has
+  the pointer in the 3D scene. Everything else reads `ScenePointer`: never cast
+  a cursor ray, read the left button or the wheel, or ask what is in front (a
+  test fails on it). A new in-world surface carries a `PointerSurface`, and
+  then takes the pointer from whatever is behind it.
+- A frame has at most one press or release, in the order they came
+  (`InputFrames`). The interface reads the mouse's buttons through
+  `UiPointerInput`, and what makes input up sends it as `WindowEvent`s before
+  `InputFrameSystems` (a test fails on raw reads and writes of either).
 - In-world surfaces that open a context menu or run a secondary-click action
-  must consume `WorldRightClick` (emitted on release only when pointer motion
-  stays below the look-drag threshold), never raw right-button press events,
-  and must register their hover/surface flag so world menus behind them stand
-  down.
+  must act on `ScenePointer::right_clicked` (a release with pointer motion below
+  the look-drag threshold), never raw right-button press events.
 - Only fullscreen modal overlays that pause the world (`UiInputCapture::menu_open`,
   such as the pause menu or the 2D Discover overlay) suspend right-drag camera
   look.

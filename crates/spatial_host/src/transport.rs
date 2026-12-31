@@ -306,15 +306,25 @@ mod accept {
     }
 
     fn accept_with(
+        next: impl FnMut() -> io::Result<TcpStream>,
+        token: &str,
+        deadline: Instant,
+    ) -> Result<TcpStream> {
+        accept_with_clock(next, token, deadline, Instant::now, thread::sleep)
+    }
+
+    pub(super) fn accept_with_clock(
         mut next: impl FnMut() -> io::Result<TcpStream>,
         token: &str,
         deadline: Instant,
+        mut now: impl FnMut() -> Instant,
+        mut pause: impl FnMut(Duration),
     ) -> Result<TcpStream> {
         let mut pending: Vec<Pending> = Vec::new();
         // Kept only to explain a timeout.
         let mut accept_error = None;
         let mut failed_logins = 0;
-        while Instant::now() < deadline {
+        while now() < deadline {
             let mut progressed = false;
             for _ in 0..ACCEPTS_PER_ROUND {
                 match next() {
@@ -379,7 +389,7 @@ mod accept {
                 }
             }
             if !progressed {
-                thread::sleep(Duration::from_millis(10));
+                pause(Duration::from_millis(10));
             }
         }
         let timed_out = match failed_logins {
@@ -470,7 +480,7 @@ mod accept {
                 socket,
                 frame: Vec::new(),
             };
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
             // Until all of `bytes` has arrived or the read stops on its own.
             loop {
                 match pending.read() {
@@ -517,18 +527,24 @@ mod accept {
                 .write_all(&[frame.as_slice(), b"late"].concat())
                 .unwrap();
             let (accepted_plugin, _) = listener.accept().unwrap();
+            let mut peek = vec![0u8; frame.len() + 4];
+            let ready_deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
+            while accepted_plugin.peek(&mut peek).unwrap_or(0) < peek.len() {
+                assert!(Instant::now() < ready_deadline);
+                thread::sleep(Duration::from_millis(1));
+            }
             let mut plugin_socket = Some(accepted_plugin);
 
-            // Two hundred pre-accept resets/aborts ahead of the plugin. If
-            // each error caused a 10 ms yield, draining them would take at
-            // least 2 s and miss the 500 ms deadline.
+            // Two hundred pre-accept resets/aborts ahead of the plugin. Every
+            // reset must keep draining without yielding once.
             let mut remaining_resets = 200usize;
-            let deadline = Instant::now() + Duration::from_millis(500);
-            let mut socket = accept_with(
+            let now = Instant::now();
+            let mut yields = 0usize;
+            let mut socket = accept_with_clock(
                 || {
                     if remaining_resets > 0 {
                         remaining_resets -= 1;
-                        let kind = if remaining_resets % 2 == 0 {
+                        let kind = if remaining_resets.is_multiple_of(2) {
                             io::ErrorKind::ConnectionReset
                         } else {
                             io::ErrorKind::ConnectionAborted
@@ -541,9 +557,15 @@ mod accept {
                     }
                 },
                 "secret",
-                deadline,
+                now + Duration::from_millis(500),
+                || now,
+                |_| {
+                    yields += 1;
+                    thread::sleep(Duration::from_millis(1));
+                },
             )
             .unwrap();
+            assert_eq!(yields, 0, "pre-accept resets must not trigger sleep yields");
             let mut bytes = [0; 4];
             socket.read_exact(&mut bytes).unwrap();
             assert_eq!(&bytes, b"late");
@@ -553,18 +575,29 @@ mod accept {
         #[test]
         fn a_persistent_accept_error_yields_and_surfaces_on_timeout() {
             let mut attempts = 0usize;
-            let deadline = Instant::now() + Duration::from_millis(100);
-            let error = accept_with(
+            let mut yields = 0usize;
+            let virtual_now = std::cell::Cell::new(Instant::now());
+            let deadline = virtual_now.get() + Duration::from_millis(100);
+            let error = accept_with_clock(
                 || {
                     attempts += 1;
                     Err(io::Error::other("simulated fd exhaustion"))
                 },
                 "secret",
                 deadline,
+                || virtual_now.get(),
+                |step| {
+                    yields += 1;
+                    virtual_now.set(virtual_now.get() + step);
+                },
             )
             .unwrap_err();
-            // Yields ~10 ms between retries instead of busy-spinning.
-            assert!(attempts < 40, "expected yielding, got {attempts} attempts");
+            // Yields 10 ms between retries instead of busy-spinning.
+            assert_eq!(yields, 10, "expected 10 yields across 100 ms budget");
+            assert_eq!(
+                attempts, yields,
+                "each failed accept must yield before retry"
+            );
             let chain = format!("{error:#}");
             assert!(
                 chain.contains("Plugin connection timed out")
@@ -957,7 +990,7 @@ mod tests {
             sends(&mut socket, frame);
             socket
         });
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + spatial_test_support::HANG_LIMIT;
         let mut socket = accept::accept_plugin(&listener, "secret", deadline).unwrap();
         let mut bytes = [0; 4];
         socket.read_exact(&mut bytes).unwrap();
@@ -981,9 +1014,9 @@ mod tests {
             |_| Vec::new(),
             |socket, frame| {
                 // Nothing has arrived yet when the host first reads.
-                thread::sleep(Duration::from_millis(200));
+                thread::sleep(Duration::from_millis(20));
                 socket.write_all(&frame).unwrap();
-                thread::sleep(Duration::from_millis(200));
+                thread::sleep(Duration::from_millis(20));
                 socket.write_all(b"late").unwrap();
             },
         );
@@ -1086,8 +1119,31 @@ mod tests {
         write_json_rpc(&mut frame, &RpcMessage::Notification(auth)).unwrap();
         let mut stale = std::net::TcpStream::connect(address).unwrap();
         stale.write_all(&frame).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_millis(300);
-        let error = accept::accept_plugin(&listener, "secret", deadline).unwrap_err();
+        stale.shutdown(std::net::Shutdown::Write).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        // Wait for the kernel loopback buffer to deliver the frame before
+        // running the virtual-clock accept loop so the test never races I/O.
+        let mut peek = vec![0u8; frame.len()];
+        let wait_deadline = std::time::Instant::now() + spatial_test_support::HANG_LIMIT;
+        while accepted.peek(&mut peek).unwrap_or(0) < frame.len() {
+            assert!(std::time::Instant::now() < wait_deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        let mut pending = Some(accepted);
+        let virtual_now = std::cell::Cell::new(std::time::Instant::now());
+        let deadline = virtual_now.get() + Duration::from_millis(300);
+        let error = accept::accept_with_clock(
+            || {
+                pending
+                    .take()
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::WouldBlock))
+            },
+            "secret",
+            deadline,
+            || virtual_now.get(),
+            |step| virtual_now.set(virtual_now.get() + step),
+        )
+        .unwrap_err();
         assert_eq!(
             error.to_string(),
             "Plugin connection timed out (failed logins: 1)"
@@ -1097,27 +1153,69 @@ mod tests {
     #[test]
     fn a_plugin_trickling_its_authentication_is_cut_off_at_the_deadline() {
         let (listener, address, frame) = plugin_listener();
-        // One byte at a time: the connection keeps making progress, but
-        // the whole frame takes far longer than the deadline.
-        let plugin = thread::spawn(move || {
-            let mut socket = std::net::TcpStream::connect(address).unwrap();
-            for byte in frame {
-                if socket.write_all(&[byte]).is_err() {
-                    break;
+        assert!(frame.len() > 15, "auth frame must exceed 10 trickled bytes");
+        let mut plugin = std::net::TcpStream::connect(address).unwrap();
+        plugin.set_nodelay(true).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        let observer = accepted.try_clone().unwrap();
+        observer.set_nonblocking(true).unwrap();
+        let mut pending = Some(accepted);
+        let mut sent = 0usize;
+        let virtual_now = std::cell::Cell::new(std::time::Instant::now());
+        let step = Duration::from_millis(50);
+        let deadline = virtual_now.get() + Duration::from_millis(500);
+        // Trickle one byte every 50 ms of virtual time so the connection keeps
+        // making progress while still missing the 500 ms deadline.
+        let error = accept::accept_with_clock(
+            || {
+                pending
+                    .take()
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::WouldBlock))
+            },
+            "secret",
+            deadline,
+            || virtual_now.get(),
+            |_| {
+                if sent > 0 {
+                    // Confirm the previously trickled byte was actually drained
+                    // from the socket before advancing virtual time.
+                    let err = observer.peek(&mut [0]).unwrap_err();
+                    assert_eq!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock,
+                        "trickled byte {sent} was not read before time advanced"
+                    );
                 }
-                thread::sleep(Duration::from_millis(50));
-            }
-        });
-        let started = std::time::Instant::now();
-        let deadline = started + Duration::from_millis(500);
-        let error = accept::accept_plugin(&listener, "secret", deadline).unwrap_err();
-        let elapsed = started.elapsed();
+                let next_now = virtual_now.get() + step;
+                virtual_now.set(next_now);
+                if next_now < deadline && sent < frame.len() {
+                    plugin.write_all(&[frame[sent]]).unwrap();
+                    sent += 1;
+                    // Wait for loopback kernel delivery before returning so the
+                    // next read round observes the trickled byte deterministically.
+                    spatial_test_support::wait_until(
+                        "trickled auth byte to reach socket",
+                        || matches!(observer.peek(&mut [0]), Ok(n) if n >= 1),
+                    );
+                }
+            },
+        )
+        .unwrap_err();
         assert_eq!(error.to_string(), "Plugin connection timed out");
-        assert!(
-            (Duration::from_millis(400)..Duration::from_secs(2)).contains(&elapsed),
-            "{elapsed:?}"
+        assert_eq!(
+            virtual_now.get(),
+            deadline,
+            "cutoff must happen at the exact virtual deadline"
         );
-        plugin.join().unwrap();
+        assert_eq!(
+            sent, 9,
+            "expected exactly 9 trickled bytes before the 500 ms virtual deadline"
+        );
+        assert_eq!(
+            observer.peek(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "final trickled byte must have been read before cutoff"
+        );
     }
 
     #[test]

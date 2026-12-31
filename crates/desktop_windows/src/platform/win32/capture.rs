@@ -1,9 +1,12 @@
 use std::sync::{Arc, Mutex};
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{RedrawWindow, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE};
 use windows::Win32::System::Com::CoIncrementMTAUsage;
-use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowLongW, GetWindowRect, IsIconic, IsWindow, IsZoomed, SetWindowPos, GWL_STYLE,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, WS_THICKFRAME,
+};
 use windows_capture::capture::{
     CaptureControl, Context, GraphicsCaptureApiError, GraphicsCaptureApiHandler,
 };
@@ -68,6 +71,40 @@ impl CaptureSession {
             window,
             control: Some(control),
         })
+    }
+
+    pub(crate) fn resize_limits(&self) -> Option<crate::ResizeLimits> {
+        let resizable = unsafe {
+            GetWindowLongW(self.window, GWL_STYLE) as u32 & WS_THICKFRAME.0 != 0
+                && !IsZoomed(self.window).as_bool()
+                && !IsIconic(self.window).as_bool()
+        };
+        resizable.then(crate::ResizeLimits::default)
+    }
+
+    pub(crate) fn request_resize(
+        &self,
+        [width, height]: [u32; 2],
+        _: Option<u64>,
+    ) -> Result<(), Error> {
+        // WGC omits the invisible sizing border that SetWindowPos includes.
+        let frame = super::frame_bounds(self.window).ok_or(Error::WindowClosed)?;
+        let mut outer = RECT::default();
+        unsafe { GetWindowRect(self.window, &mut outer) }.map_err(|_| Error::WindowClosed)?;
+        let dx = (outer.right - outer.left) - (frame.right - frame.left);
+        let dy = (outer.bottom - outer.top) - (frame.bottom - frame.top);
+        unsafe {
+            SetWindowPos(
+                self.window,
+                None,
+                0,
+                0,
+                width as i32 + dx,
+                height as i32 + dy,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            )
+        }
+        .map_err(|error| platform_error("resizing a captured window", error))
     }
 
     /// The system only sends a frame when the window changes, so a window

@@ -37,6 +37,10 @@ pub enum HudIcon {
     ResetView,
     Swap,
     Close,
+    Play,
+    Pause,
+    Volume,
+    VolumeOff,
 }
 
 const BILLBOARDS_HANDLE: Handle<Image> = uuid_handle!("37c91e95-7cb1-43c9-bf50-c78f8bb90101");
@@ -58,6 +62,11 @@ const MINIMIZE_HANDLE: Handle<Image> = uuid_handle!("37c91e95-7cb1-43c9-bf50-c78
 const RETURN_ARROW_HANDLE: Handle<Image> = uuid_handle!("37c91e95-7cb1-43c9-bf50-c78f8bb90117");
 const CLOSE_HANDLE: Handle<Image> = uuid_handle!("37c91e95-7cb1-43c9-bf50-c78f8bb90118");
 
+const PLAY_HANDLE: Handle<Image> = uuid_handle!("37c91e95-7cb1-43c9-bf50-c78f8bb90119");
+const PAUSE_HANDLE: Handle<Image> = uuid_handle!("37c91e95-7cb1-43c9-bf50-c78f8bb90120");
+const VOLUME_HANDLE: Handle<Image> = uuid_handle!("37c91e95-7cb1-43c9-bf50-c78f8bb90121");
+const VOLUME_OFF_HANDLE: Handle<Image> = uuid_handle!("37c91e95-7cb1-43c9-bf50-c78f8bb90122");
+
 const CHECK_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5 9.5 17 19 7.5"/></svg>"##;
 const EXPAND_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 3.5h6v6"/><path d="M9.5 20.5h-6v-6"/><path d="M20.5 3.5l-6.5 6.5"/><path d="M3.5 20.5l6.5-6.5"/></svg>"##;
 const MINIMIZE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 3.5l6.5 6.5"/><path d="M10 4.5v5.5H4.5"/><path d="M20.5 20.5l-6.5-6.5"/><path d="M14 19.5V14h5.5"/></svg>"##;
@@ -67,7 +76,7 @@ const RESET_VIEW_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox
 const SWAP_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m7 4-4 4 4 4"/><path d="M3 8h18"/><path d="m17 20 4-4-4-4"/><path d="M21 16H3"/></svg>"##;
 const CLOSE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5l14 14"/><path d="M19 5 5 19"/></svg>"##;
 
-const EMBEDDED_ICONS: [(HudIcon, Handle<Image>, &str); 18] = [
+const EMBEDDED_ICONS: [(HudIcon, Handle<Image>, &str); 22] = [
     (
         HudIcon::Billboards,
         BILLBOARDS_HANDLE,
@@ -130,6 +139,26 @@ const EMBEDDED_ICONS: [(HudIcon, Handle<Image>, &str); 18] = [
     (HudIcon::ResetView, RESET_VIEW_HANDLE, RESET_VIEW_SVG),
     (HudIcon::Swap, SWAP_HANDLE, SWAP_SVG),
     (HudIcon::Close, CLOSE_HANDLE, CLOSE_SVG),
+    (
+        HudIcon::Play,
+        PLAY_HANDLE,
+        include_str!("../../../../assets/icons/play.svg"),
+    ),
+    (
+        HudIcon::Pause,
+        PAUSE_HANDLE,
+        include_str!("../../../../assets/icons/pause.svg"),
+    ),
+    (
+        HudIcon::Volume,
+        VOLUME_HANDLE,
+        include_str!("../../../../assets/icons/volume.svg"),
+    ),
+    (
+        HudIcon::VolumeOff,
+        VOLUME_OFF_HANDLE,
+        include_str!("../../../../assets/icons/volume-off.svg"),
+    ),
 ];
 
 impl HudIcon {
@@ -154,7 +183,25 @@ impl HudIcon {
             Self::ResetView => RESET_VIEW_HANDLE,
             Self::Swap => SWAP_HANDLE,
             Self::Close => CLOSE_HANDLE,
+            Self::Play => PLAY_HANDLE,
+            Self::Pause => PAUSE_HANDLE,
+            Self::Volume => VOLUME_HANDLE,
+            Self::VolumeOff => VOLUME_OFF_HANDLE,
         }
+    }
+
+    /// The icon's coverage, row by row, drawn `size_px` pixels wide and tall,
+    /// for a texture that holds more than the icon.
+    pub fn mask(self, size_px: u32) -> Vec<u8> {
+        let (.., svg) = EMBEDDED_ICONS
+            .iter()
+            .find(|(icon, ..)| *icon == self)
+            .expect("every icon is embedded");
+        rasterize_svg_icon(svg, size_px)
+            .ok()
+            .and_then(|image| image.data)
+            .map(|rgba| rgba.chunks(4).map(|pixel| pixel[3]).collect())
+            .unwrap_or_default()
     }
 }
 
@@ -204,7 +251,7 @@ struct CachedEmbeddedIcon {
 
 /// Pre-rasterized embedded HUD icons, computed once per process from the
 /// compile-time SVG sources so repeated headless `App` setups in tests do not
-/// re-parse and re-rasterize all 18 SVGs on every test case.
+/// re-parse and re-rasterize every SVG on every test case.
 fn cached_embedded_icons() -> &'static [CachedEmbeddedIcon] {
     static ICONS: OnceLock<Vec<CachedEmbeddedIcon>> = OnceLock::new();
     ICONS.get_or_init(|| {

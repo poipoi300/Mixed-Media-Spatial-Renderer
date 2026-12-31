@@ -13,7 +13,8 @@ use spatial_viewer_ui::{BillboardFacingSettings, ControlPanelState};
 use super::Simulation;
 use crate::{
     base_atlas::BaseBillboardAtlas,
-    folders::{face_camera, BillboardHover, FolderKey},
+    folders::{face_camera, FolderKey},
+    hover_growth::HoverGrowth,
     image_loading::{content_half_extents, ImageLoadingState, MediaBillboard},
     manual_spacing::ImagePointIndex,
     ExplorerScene, FlyCamera,
@@ -87,7 +88,7 @@ struct Pictures<'w, 's> {
     base: Option<Res<'w, BaseBillboardAtlas>>,
     cameras: Query<'w, 's, &'static Transform, With<FlyCamera>>,
     facing: Res<'w, BillboardFacingSettings>,
-    hover: Res<'w, BillboardHover>,
+    growth: Res<'w, HoverGrowth>,
     controls: Res<'w, ControlPanelState>,
     sim: Res<'w, Simulation>,
 }
@@ -113,7 +114,7 @@ impl Pictures<'_, '_> {
         let mut pose = Transform::from_translation(center);
         face_camera(&mut pose, camera, &self.facing);
         let half =
-            content_half_extents(item.source_size, unit) * item.scale * self.hover.growth(id);
+            content_half_extents(item.source_size, unit) * item.scale * self.growth.factor(id);
         Some((pose, half))
     }
 

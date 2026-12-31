@@ -160,6 +160,21 @@ pub struct Passthrough {
     session: platform::PassthroughSession,
 }
 
+#[cfg(all(feature = "test-support", target_os = "linux"))]
+impl Passthrough {
+    /// A session without a desktop, and the window that has the keyboard in
+    /// it.
+    pub fn for_tests() -> (Self, WindowId) {
+        let (session, window) = platform::PassthroughSession::for_tests();
+        (Self { session }, WindowId(window))
+    }
+
+    /// The keys that are down in the window that has the keyboard.
+    pub fn keys_in_window_for_tests(&self) -> Vec<ScanCode> {
+        self.session.keys_in_window_for_tests()
+    }
+}
+
 impl Passthrough {
     /// `host` is the caller's window the guests are drawn in.
     pub fn start(host: raw_window_handle::RawWindowHandle) -> Result<Self, Error> {

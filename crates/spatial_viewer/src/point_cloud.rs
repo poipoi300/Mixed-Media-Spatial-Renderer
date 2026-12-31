@@ -2449,16 +2449,8 @@ mod tests {
         cloud.apply_slice(Vec3::ZERO, 3.5);
         world.insert_resource(cloud);
         world.init_resource::<ViewBounds>();
-        world.spawn((
-            Transform::from_translation(Vec3::new(0.0, 0.0, 10.0)),
-            FlyCamera {
-                yaw: 0.0,
-                pitch: 0.0,
-                sensitivity: 0.0025,
-                velocity: Vec3::ZERO,
-                velocity_response: 10.0,
-            },
-        ));
+        crate::test_fixtures::camera_at(Transform::from_translation(Vec3::new(0.0, 0.0, 10.0)))
+            .spawn(&mut world);
         // Spawn 6 dummy boundary walls.
         for axis in 0..3 {
             for sign in [1.0, -1.0] {
@@ -2706,7 +2698,7 @@ mod tests {
     #[test]
     fn moving_sliced_point_outside_cutaway_and_editing_withheld_flags_bump_epoch_and_refresh_culled_points(
     ) {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.insert_resource(Assets::<Mesh>::default())
             .insert_resource(Assets::<ShaderStorageBuffer>::default())
             .insert_resource(Assets::<PointCloudMaterial>::default())
@@ -2718,16 +2710,8 @@ mod tests {
                 (apply_point_cloud_edits, update_view_bounds).chain(),
             );
 
-        app.world_mut().spawn((
-            Transform::from_translation(Vec3::ZERO),
-            FlyCamera {
-                yaw: 0.0,
-                pitch: 0.0,
-                sensitivity: 0.0025,
-                velocity: Vec3::ZERO,
-                velocity_response: 10.0,
-            },
-        ));
+        crate::test_fixtures::camera_at(Transform::from_translation(Vec3::ZERO))
+            .spawn(app.world_mut());
 
         let points = vec![
             PointCloudPoint {

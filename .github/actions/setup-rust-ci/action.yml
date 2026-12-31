@@ -1,5 +1,5 @@
 name: Set up Rust CI environment
-description: Configure Rust 1.89, fast linkers, cached SDKs/apt deps, and cached target/ with deterministic mtimes.
+description: Configure Rust 1.100, fast linkers, cached SDKs/apt deps, and cached target/ with deterministic mtimes.
 
 inputs:
   cache-scope:
@@ -55,8 +55,8 @@ runs:
       id: keys
       shell: bash
       run: |
-        echo "target_key=target-v2-${{ inputs.cache-scope }}-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/actions/setup-rust-ci/action.yml') }}" >> "$GITHUB_OUTPUT"
-        echo "target_prefix=target-v2-${{ inputs.cache-scope }}-${{ runner.os }}-" >> "$GITHUB_OUTPUT"
+        echo "target_key=target-v3-${{ inputs.cache-scope }}-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/actions/setup-rust-ci/action.yml') }}" >> "$GITHUB_OUTPUT"
+        echo "target_prefix=target-v3-${{ inputs.cache-scope }}-${{ runner.os }}-" >> "$GITHUB_OUTPUT"
         echo "reg_key=cargo-reg-v2-${{ inputs.cache-scope }}-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}" >> "$GITHUB_OUTPUT"
         echo "reg_prefix=cargo-reg-v2-${{ inputs.cache-scope }}-${{ runner.os }}-" >> "$GITHUB_OUTPUT"
         echo "image_ver=${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
@@ -130,17 +130,17 @@ runs:
           rm -rf "$CACHE_DIR/partial" "$CACHE_DIR/lock"
         fi
 
-    - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5 # 1.89
+    - uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100
       with:
         components: ${{ inputs.components }}
         targets: ${{ inputs.targets }}
 
-    - name: Pin RUSTUP_TOOLCHAIN to installed 1.89.0 toolchain
+    - name: Pin RUSTUP_TOOLCHAIN to installed 1.100 toolchain
       shell: bash
       run: |
-        # dtolnay/rust-toolchain@1.89 installs 1.89.0 as default, while rust-toolchain.toml
-        # specifies channel = "1.89" + all components/targets. Pinning RUSTUP_TOOLCHAIN
-        # prevents rustup from downloading a second copy of 1.89 on the first cargo call.
+        # dtolnay/rust-toolchain@1.100 installs 1.100.x as default, while rust-toolchain.toml
+        # specifies channel = "1.100" + all components/targets. Pinning RUSTUP_TOOLCHAIN
+        # prevents rustup from downloading a second copy of 1.100 on the first cargo call.
         ACTIVE="$(rustup default | awk '{print $1}')"
         if [ -n "$ACTIVE" ]; then
           echo "RUSTUP_TOOLCHAIN=$ACTIVE" >> "$GITHUB_ENV"

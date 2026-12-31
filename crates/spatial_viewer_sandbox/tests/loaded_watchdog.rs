@@ -1,7 +1,7 @@
 //! Isolated stress test for the epoch watchdog while every CPU core is busy.
 //!
 //! Kept in its own test binary so its normal-priority spinner threads cannot
-//! run beside the wall-clock timeout tests in `adversarial.rs`.
+//! run beside the wall-clock timeout tests in `integration/adversarial.rs`.
 
 #![cfg(any(unix, all(windows, any(target_arch = "x86", target_arch = "x86_64"))))]
 

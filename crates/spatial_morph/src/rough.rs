@@ -55,7 +55,7 @@ pub struct Rough {
 
 fn patch_mean(patch: &Patch) -> Lab {
     let mut mean = [0.0; 3];
-    for cell in patch.chunks_exact(3) {
+    for cell in patch.as_chunks::<3>().0 {
         for channel in 0..3 {
             mean[channel] += cell[channel];
         }
@@ -77,7 +77,7 @@ fn patch_of(cells: &Cells) -> Patch {
 
 fn patch_distance(a: &Patch, b: &Patch) -> f32 {
     let mut lanes = [0.0f32; 8];
-    for (a, b) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
+    for (a, b) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
         for lane in 0..8 {
             let difference = a[lane] - b[lane];
             lanes[lane] += difference * difference;
@@ -173,7 +173,12 @@ impl Rough {
                 .collect(),
         );
         for (patch, picture) in self.targets.iter_mut().zip(&self.picture) {
-            for (cell, color) in patch.chunks_exact_mut(3).zip(picture.chunks_exact(3)) {
+            for (cell, color) in patch
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .zip(picture.as_chunks::<3>().0)
+            {
                 cell.copy_from_slice(&self.tone.apply([color[0], color[1], color[2]]));
             }
         }
@@ -326,8 +331,10 @@ fn neighbours(fit: &Fit) -> Vec<Vec<(u32, f32)>> {
                 let column = (center.x / fit.half_extent.x + 1.0) / 2.0 * columns as f32 - 0.5;
                 let first = (column - REACH - 1.0).floor().max(0.0) as usize;
                 let last = ((column + REACH + 1.0).ceil() as usize).min(columns - 1);
-                for other in start + first..=start + last {
-                    let offset = (fit.slots[other].center - center) / cell;
+                for (offset_idx, slot) in fit.slots[start + first..=start + last].iter().enumerate()
+                {
+                    let other = start + first + offset_idx;
+                    let offset = (slot.center - center) / cell;
                     if offset.x.abs() < REACH {
                         near.push((other as u32, weight(offset) / total));
                     }

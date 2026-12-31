@@ -1,0 +1,138 @@
+title = "Discover, dragged by its bar: level, looking straight up, looking straight down"
+
+[fixture]
+pictures = 6
+review = 6
+
+[[steps]]
+settle = true
+
+[[steps]]
+click = "ToggleControlPanelPill"
+
+[[steps]]
+click = "Discover"
+
+[[steps]]
+wait = "shown('discover')"
+frames = 120
+
+[[steps]]
+settle = true
+
+[[steps]]
+capture = "level"
+
+[[steps]]
+whole = "discover"
+why = "It opens entirely in view"
+
+[[steps]]
+whole = "discover-bar"
+
+[[steps]]
+reachable = "PauseResume"
+expect_failure = "In a window this narrow, Discover opens with its close button behind the HUD's Navigation pill"
+
+[[steps]]
+sharp = "tile-picture:thistle"
+in = "level"
+why = "Review's tiles show their pictures as sharp as they are"
+
+[[steps]]
+drag = "discover-bar"
+by = [-140, 20]
+
+[[steps]]
+capture = "level-dragged"
+
+[[steps]]
+check = "distance(center('discover-bar'), pointer.at) < 6"
+why = "The bar stays under the pointer"
+
+[[steps]]
+click = "PauseResume"
+
+[[steps]]
+wait = "not shown('discover')"
+frames = 120
+
+[[steps]]
+look = [0, -300]
+from = [560, 420]
+until = "camera.pitch > 1.47"
+
+[[steps]]
+click = "ToggleControlPanelPill"
+
+[[steps]]
+click = "Discover"
+
+[[steps]]
+wait = "shown('discover')"
+frames = 120
+
+[[steps]]
+settle = true
+
+[[steps]]
+capture = "up"
+
+[[steps]]
+check = "abs(tilt('discover')) < 1"
+why = "It opens upright, also overhead"
+
+[[steps]]
+drag = "discover-bar"
+by = [100, 0]
+
+[[steps]]
+capture = "up-dragged"
+
+[[steps]]
+check = "distance(center('discover-bar'), pointer.at) < 6"
+why = "The bar stays under the pointer"
+
+[[steps]]
+check = "abs(tilt('discover')) < 5"
+why = "A drag to the side moves the panel and does not roll it"
+
+[[steps]]
+key = "escape"
+
+[[steps]]
+wait = "not shown('discover')"
+frames = 120
+
+[[steps]]
+look = [0, 300]
+from = [560, 420]
+until = "camera.pitch < -1.47"
+
+[[steps]]
+click = "ToggleControlPanelPill"
+
+[[steps]]
+click = "Discover"
+
+[[steps]]
+wait = "shown('discover')"
+frames = 120
+
+[[steps]]
+settle = true
+
+[[steps]]
+drag = "discover-bar"
+by = [100, 0]
+
+[[steps]]
+capture = "down-dragged"
+
+[[steps]]
+check = "distance(center('discover-bar'), pointer.at) < 6"
+why = "The bar stays under the pointer"
+
+[[steps]]
+check = "abs(tilt('discover')) < 5"
+why = "A drag to the side moves the panel and does not roll it"

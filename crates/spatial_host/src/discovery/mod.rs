@@ -188,6 +188,7 @@ pub(crate) struct Discovery {
     pools: Mutex<()>,
     runs: Mutex<jobs::Runs>,
     targets: Mutex<BTreeMap<String, BTreeMap<String, Arc<targets::Handle>>>>,
+    target_metrics: Arc<targets::TargetMetrics>,
     self_weak: Weak<Self>,
     watched_hold: Mutex<Option<String>>,
 }
@@ -216,6 +217,7 @@ impl Discovery {
             pools: Mutex::new(()),
             runs: Mutex::default(),
             targets: Default::default(),
+            target_metrics: Arc::default(),
             self_weak: weak.clone(),
             watched_hold: Mutex::default(),
         });
@@ -234,6 +236,17 @@ impl Discovery {
     }
     pub fn pending_count(&self) -> usize {
         self.pending.load(Ordering::Acquire)
+    }
+    pub fn lease_waiters(&self) -> usize {
+        self.target_metrics.lease_waiters.load(Ordering::Acquire)
+    }
+    pub fn scores_finished(&self) -> usize {
+        self.target_metrics.scores_finished.load(Ordering::Acquire)
+    }
+    pub fn score_rpc_timeouts(&self) -> usize {
+        self.target_metrics
+            .score_rpc_timeouts
+            .load(Ordering::Acquire)
     }
     fn providers(&self) -> Result<Providers> {
         Ok(self

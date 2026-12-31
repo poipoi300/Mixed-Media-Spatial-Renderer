@@ -21,20 +21,10 @@ use crate::spaces::SpaceMix;
 use crate::store::{lock_cancellable, MediaKind, SearchPath, Space, Vector};
 use crate::Runtime;
 
-/// How long a projection waits for a layout to be fitted. Small catalogs and
-/// layouts that the daemon remembers arrive sooner, so they appear without a
-/// detour through PCA. It is also how often a running fit updates the panel.
-const FIT_WAIT: Duration = Duration::from_secs(3);
-/// The same, when an earlier layout can be shown meanwhile.
-const REFIT_WAIT: Duration = Duration::from_millis(250);
 const FIT_POLL: Duration = Duration::from_millis(20);
-/// What the requests of one projection can take together, of the 25 seconds
-/// that the host gives it.
-pub(crate) const PROJECTION_BUDGET: Duration = Duration::from_secs(20);
-// The most that one request can take of it.
+// The most that one request can take of the projection budget.
 const SPACES_TIMEOUT: Duration = Duration::from_secs(5);
 const VECTORS_TIMEOUT: Duration = Duration::from_secs(12);
-const EXEMPLAR_TIMEOUT: Duration = Duration::from_secs(10);
 const CACHED_EXEMPLARS: usize = 16;
 const CACHED_VIEWS: usize = 64;
 
@@ -333,7 +323,16 @@ impl Fitter<'_> {
 
     /// Returns the fitted layout of this catalog, starting and briefly awaiting
     /// a fit when one is due.
-    pub fn manifold(&self, controls: &Controls, mut refit: bool) -> Result<Progress> {
+    pub fn manifold(&self, controls: &Controls, refit: bool) -> Result<Progress> {
+        self.manifold_with_wait(controls, refit, thread::sleep)
+    }
+
+    fn manifold_with_wait(
+        &self,
+        controls: &Controls,
+        mut refit: bool,
+        mut wait: impl FnMut(Duration),
+    ) -> Result<Progress> {
         let Some(method) = controls.active_manifold_method() else {
             return Ok(Progress::default());
         };
@@ -457,10 +456,11 @@ impl Fitter<'_> {
             };
             // A new view shows the earlier layout, or PCA, once the fit has
             // proved to be slow. Asking again for the same view waits for news.
+            let timings = self.runtime.timings;
             let is_over = match (is_repeated, &progress.fit) {
-                (true, _) => asked.elapsed() >= FIT_WAIT,
-                (false, Some(_)) => fitting.elapsed >= REFIT_WAIT,
-                (false, None) => fitting.elapsed >= FIT_WAIT,
+                (true, _) => asked.elapsed() >= timings.fit_wait,
+                (false, Some(_)) => fitting.elapsed >= timings.refit_wait,
+                (false, None) => fitting.elapsed >= timings.fit_wait,
             };
             let is_over = is_over || Instant::now() >= self.deadline;
             // The host only asks again once the readout has moved.
@@ -468,7 +468,7 @@ impl Fitter<'_> {
                 return Ok(progress);
             }
             refit = false;
-            thread::sleep(FIT_POLL);
+            wait(FIT_POLL);
             self.scope.check()?;
         }
     }
@@ -620,7 +620,10 @@ impl Fitter<'_> {
             &names(&example.positive),
             &paths,
             self.mix,
-            EXEMPLAR_TIMEOUT.min(self.deadline.saturating_duration_since(Instant::now())),
+            self.runtime
+                .timings
+                .exemplar_timeout
+                .min(self.deadline.saturating_duration_since(Instant::now())),
             align_modalities,
         )?;
         Ok(reply.map(|reply| ExemplarAxis {
@@ -698,6 +701,10 @@ mod tests {
         };
         let runtime = Runtime::new(
             (config, spatial_sdk::api::TextCommitMode::BlurOrIdle),
+            crate::Timings {
+                fit_wait: spatial_test_support::HANG_LIMIT,
+                ..crate::Timings::default()
+            },
             Arc::default(),
         );
         let space = Space {
@@ -755,9 +762,14 @@ mod tests {
             false,
             |_, _, reply| unanswered = Some(reply),
         );
-        let started = Instant::now();
-        let progress = fitter.manifold(&controls, false).unwrap();
+        let mut waits = 0usize;
+        let progress = fitter
+            .manifold_with_wait(&controls, false, |step| {
+                waits += 1;
+                panic!("expired projection waited for a fit ({step:?})");
+            })
+            .unwrap();
+        assert_eq!(waits, 0);
         assert_eq!(progress.fitting.map(|fitting| fitting.id), Some(1));
-        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

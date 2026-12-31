@@ -52,6 +52,7 @@ enum ChannelEventCmd {
 
 pub struct PluginServer {
     identity: PluginIdentity,
+    max_frame_bytes: usize,
     lifecycle: Arc<dyn PluginLifecycle>,
     target: Option<Arc<dyn SemanticTargetHandler>>,
     crawler: Option<Arc<dyn CrawlerHandler>>,
@@ -67,6 +68,7 @@ impl PluginServer {
     pub fn new(lifecycle: impl PluginLifecycle) -> Self {
         Self {
             identity: PluginIdentity::from_env(),
+            max_frame_bytes: MAX_FRAME_BYTES,
             lifecycle: Arc::new(lifecycle),
             crawler: None,
             target: None,
@@ -81,6 +83,14 @@ impl PluginServer {
 
     pub fn with_identity(mut self, identity: PluginIdentity) -> Self {
         self.identity = identity;
+        self
+    }
+
+    /// Lowers the outbound JSON-RPC frame size limit for tests exercising
+    /// `RpcError::FRAME_TOO_LARGE` without allocating a 64 MiB payload.
+    #[doc(hidden)]
+    pub fn with_max_frame_bytes(mut self, max_frame_bytes: usize) -> Self {
+        self.max_frame_bytes = max_frame_bytes.min(MAX_FRAME_BYTES);
         self
     }
 
@@ -142,7 +152,11 @@ impl PluginServer {
         let (resource_ctrl_tx, resource_ctrl_rx) = unbounded::<ResourceControlCmd>();
         let (channel_event_tx, channel_event_rx) = unbounded::<ChannelEventCmd>();
         let (finished, exits) = mpsc::channel();
-        let connection = Arc::new(Connection::new(outgoing, control));
+        let connection = Arc::new(Connection::with_max_frame_bytes(
+            outgoing,
+            control,
+            self.max_frame_bytes,
+        ));
         let writer_exit = finished.clone();
         thread::Builder::new()
             .name("plugin-rpc-writer".into())

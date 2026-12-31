@@ -164,7 +164,7 @@ jobs:
       SUFFIX: ${{ matrix.suffix }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89
+      - uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100
         with:
           targets: ${{ matrix.target }}
       - name: Build
@@ -209,7 +209,7 @@ jobs:
       VERSION: ${{ needs.meta.outputs.version }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89
+      - uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100
         with:
           targets: wasm32-unknown-unknown
       - name: Pack and verify deterministic viewer modules

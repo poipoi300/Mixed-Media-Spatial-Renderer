@@ -1,6 +1,6 @@
 # Benchmarking a catalog
 
-The Debug Tools pill benchmarks the catalog you actually have open, on your
+**Menu → Experimental → Developer** benchmarks the catalog you actually have open, on your
 hardware — as opposed to `tests/performance`, which measures synthetic fixtures
 from outside the process. Each run records, per frame: main-thread time
 attributed to each update stage (the same probe stamps the performance harness
@@ -14,7 +14,7 @@ tail frame times (`p95`, `p99`, `p99.9` 0.1% worst, `max`, and counts over
 `time_to_hero_ms`), mean perceptual quality, the slowest frames with their
 individual breakdowns, and the hardware counters — is written to
 `%LOCALAPPDATA%\spatial_viewer\benchmarks\benchmark-<unix-seconds>.json`
-(`$XDG_CONFIG_HOME/spatial_viewer/benchmarks/` elsewhere); the panel shows a
+(`$XDG_CONFIG_HOME/spatial_viewer/benchmarks/` elsewhere); the page shows a
 summary and the path.
 
 To script a run, use `--benchmark <seconds>`. The viewer loads the catalog,

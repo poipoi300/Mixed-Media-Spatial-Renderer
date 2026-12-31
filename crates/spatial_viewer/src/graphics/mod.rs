@@ -1,6 +1,7 @@
 //! The viewer owns rendering policy. Scenery supplies the landscape and
 //! consumes the effective lighting mode when building its scene entities.
 
+pub(crate) mod memory;
 #[cfg(feature = "solari")]
 mod radiance;
 
@@ -31,6 +32,7 @@ pub(crate) struct ResolveLighting;
 
 impl Plugin for GraphicsPlugin {
     fn build(&self, app: &mut App) {
+        memory::install(app);
         app.init_resource::<GraphicsSettings>()
             .init_resource::<GraphicsStatus>()
             .init_resource::<Lighting>()
@@ -373,7 +375,7 @@ mod tests {
     #[test]
     fn raster_build_never_installs_solari() {
         let reason = install_solari(
-            &mut App::new(),
+            &mut crate::test_fixtures::bare_app(),
             DeviceType::DiscreteGpu,
             WgpuFeatures::all(),
         )
@@ -390,7 +392,7 @@ mod tests {
         let mut settings = GraphicsSettings::default();
         settings.shadows = false;
         settings.toggle_solari();
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.init_resource::<Lighting>()
             .init_resource::<ExperimentalSettings>()
             .init_resource::<Assets<StandardMaterial>>()
@@ -403,13 +405,7 @@ mod tests {
             .add_systems(Update, configure_lighting);
         let camera = app
             .world_mut()
-            .spawn(FlyCamera {
-                yaw: 0.,
-                pitch: 0.,
-                sensitivity: 0.002,
-                velocity: Vec3::ZERO,
-                velocity_response: 6.5,
-            })
+            .spawn(crate::test_fixtures::fly_camera())
             .id();
         let check = |app: &mut App, ray_traced, shadow_maps| {
             app.update();
@@ -467,7 +463,7 @@ mod tests {
         let features = bevy::solari::prelude::SolariPlugins::required_wgpu_features();
         // A bare app has no RenderApp, shaders or mesh allocator. Even the
         // setup hooks must be skipped on this adapter.
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         assert!(install_solari(&mut app, DeviceType::IntegratedGpu, features).is_err());
         assert!(!app
             .world()

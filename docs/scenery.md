@@ -1,6 +1,6 @@
 # Scenery
 
-Open **Pause → Scenery**, choose **Sunset**, then **Horizon**. The camera
+Open **Menu → Scenery**, choose **Sunset**, then **Horizon**. The camera
 flies down to the water and looks across the collection toward the sun.
 Try **Overlook** to see the same pictures from above. **Return** takes you
 back to where you started, even after several changes of view.
@@ -11,7 +11,7 @@ angle each time you press it. Changing the light leaves the camera in place.
 
 Scenery starts off. The full controls live in the viewer. To keep a small
 panel of presets, tools and camera buttons on screen while flying, enable
-**Scenery** in **Pause → Plugins**, then confirm the permissions.
+**Scenery** in **Menu → Plugins**, then confirm the permissions.
 Disabling the panel keeps the scene.
 Choose **Off** to remove it and put the pictures back.
 
@@ -130,7 +130,7 @@ Default builds enable both `solari` and `dlss` after running
 the NVIDIA SDK, pass `--no-default-features --features solari` (or
 `--no-default-features` for raster only).
 
-Open **Pause → Settings → Graphics** to see the GPU in use and the
+Open **Menu → General → Graphics** to see the GPU in use and the
 current lighting mode. Enable **Solari ray-traced lighting** there, or
 pass `--solari` for one session. The viewer uses Solari when **Terrain**
 is on in **Scenery** and the catalog uses billboards. Turning off
@@ -156,7 +156,7 @@ viewer falls back to raster lighting if the resident material textures
 approach Solari's binding limit.
 
 All DLSS options (Super Resolution, Ray Reconstruction, and multi-pass
-DLSS 5 Neural Rendering) are viewer-owned and live in **Pause →
+DLSS 5 Neural Rendering) are viewer-owned and live in **Menu →
 Experimental** (see [DLSS.md](../DLSS.md#building)). On a supported GPU,
 choose a quality level and **Ray Reconstruction** in **Experimental**, or
 launch with `--scenery blood-moon --solari --dlss quality --dlss-feature rr`.

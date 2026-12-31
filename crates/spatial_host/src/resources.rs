@@ -1345,6 +1345,12 @@ impl ResourceTable {
         self.effective_cpu_limit = limit.max(1).min(self.cpu_workers);
     }
 
+    pub fn has_waiter(&self, plugin_id: &str) -> bool {
+        self.waiters
+            .iter()
+            .any(|waiter| waiter.caller.plugin_id == plugin_id)
+    }
+
     fn replace_viewers(&mut self, viewers: BTreeMap<u64, ViewerResourceState>) {
         let prev_committed = self.viewer_committed_vram_mib(0);
         self.viewers = viewers;
@@ -6561,7 +6567,7 @@ mod tests {
         );
         probe.set_active_interest(true);
         probe.request_refresh();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
         while backend.calls.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }

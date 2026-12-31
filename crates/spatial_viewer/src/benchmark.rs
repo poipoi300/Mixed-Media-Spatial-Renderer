@@ -211,9 +211,6 @@ pub fn sweep_camera_for_headless_benchmark(
         if dist_to_center > core_radius && headless.trajectory_elapsed_s < 4.5 {
             let heading = normalized_or_forward(to_center);
             transform.look_to(heading, Vec3::Y);
-            let (yaw, pitch) = crate::yaw_pitch_from_rotation(transform.rotation);
-            fly_camera.yaw = yaw;
-            fly_camera.pitch = pitch;
             let speed = extent * 0.35;
             fly_camera.velocity = heading * speed;
             transform.translation += heading * (speed * dt).min(dist_to_center);
@@ -248,9 +245,6 @@ pub fn sweep_camera_for_headless_benchmark(
             )
             .normalize_or(Vec3::NEG_Z);
             transform.look_to(look_dir, Vec3::Y);
-            let (yaw, pitch) = crate::yaw_pitch_from_rotation(transform.rotation);
-            fly_camera.yaw = yaw;
-            fly_camera.pitch = pitch;
         }
         return;
     }
@@ -271,9 +265,6 @@ pub fn sweep_camera_for_headless_benchmark(
     // would exercise none of them the way real navigation does.
     let heading = normalized_or_forward(to_target);
     transform.look_to(heading, Vec3::Y);
-    let (yaw, pitch) = crate::yaw_pitch_from_rotation(transform.rotation);
-    fly_camera.yaw = yaw;
-    fly_camera.pitch = pitch;
 
     let speed = extent * HEADLESS_SWEEP_EXTENTS_PER_SECOND;
     // The loader reads the camera's velocity for its lookahead, so it must
@@ -363,8 +354,8 @@ pub fn drive_headless_screenshot(
     // pose plus exactly `frames` steps -- independent of how long loading took.
     if let Some(sweep) = headless.sweep {
         if headless.frames_swept < sweep.frames {
-            if let Ok((mut transform, mut fly_camera)) = camera.single_mut() {
-                sweep.step(&mut transform, &mut fly_camera);
+            if let Ok((mut transform, _)) = camera.single_mut() {
+                sweep.step(&mut transform);
             }
             headless.frames_swept += 1;
             return;
@@ -476,11 +467,11 @@ impl ScreenshotSweep {
         Some(Self { motion, frames })
     }
 
-    fn step(&self, transform: &mut Transform, fly_camera: &mut FlyCamera) {
+    fn step(&self, transform: &mut Transform) {
         match self.motion {
             SweepMotion::Yaw(radians) => {
-                fly_camera.yaw += radians;
-                transform.rotation = crate::fly_camera_rotation(fly_camera.yaw, fly_camera.pitch);
+                transform.rotate_y(radians);
+                transform.rotation = transform.rotation.normalize();
             }
             SweepMotion::Strafe(units) => {
                 let right = transform.rotation * Vec3::X;
@@ -504,16 +495,17 @@ fn settle_progress(
         }
     }
     let has_rendered = crate::performance::has_billboard_texture(stats);
-    (
-        has_rendered,
-        has_rendered
-            && stats.in_flight == 0
-            && stats.upload_queue == 0
-            && stats.base_in_flight == 0
-            && !stats.base_busy
-            && stats.mid_in_flight == 0
-            && !stats.mid_busy,
-    )
+    (has_rendered, has_rendered && loader_quiet(stats))
+}
+
+/// No picture is being read, decoded or uploaded.
+pub(crate) fn loader_quiet(stats: &BillboardStats) -> bool {
+    stats.in_flight == 0
+        && stats.upload_queue == 0
+        && stats.base_in_flight == 0
+        && !stats.base_busy
+        && stats.mid_in_flight == 0
+        && !stats.mid_busy
 }
 
 fn no_usable_sidecars(
@@ -1014,6 +1006,10 @@ struct WorstFrame {
 }
 
 impl BenchmarkRun {
+    pub(crate) fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
     fn start(&mut self, duration: Duration, immediate: bool) {
         self.active = Some(ActiveRun {
             started: Instant::now(),
@@ -1995,6 +1991,17 @@ mod tests {
         assert_eq!(summary["peak"], json!(30.0));
         assert_eq!(summary["median"], json!(20.0));
         assert_eq!(summary["samples"], json!(3));
+    }
+
+    #[test]
+    fn a_long_sweep_leaves_a_unit_rotation() {
+        let sweep = ScreenshotSweep::parse("yaw:0.5", 6000).unwrap();
+        let mut pose =
+            Transform::from_rotation(crate::camera_look::fly_camera_rotation(0.7, -0.3) * 1.000_01);
+        for _ in 0..sweep.frames {
+            sweep.step(&mut pose);
+            assert!((pose.rotation.length() - 1.0).abs() < 3e-7);
+        }
     }
 
     #[test]

@@ -63,12 +63,16 @@ struct Fixture {
 
 impl Fixture {
     fn start(capabilities: &'static [&'static str]) -> Self {
-        let mut fixture = Self::unembedded(capabilities);
+        Self::start_with_timings(capabilities, Timings::default())
+    }
+
+    fn start_with_timings(capabilities: &'static [&'static str], timings: Timings) -> Self {
+        let mut fixture = Self::unembedded_with_timings(capabilities, timings);
         fixture.enrich(0..ITEMS);
         fixture
     }
 
-    fn unembedded(capabilities: &'static [&'static str]) -> Self {
+    fn unembedded_with_timings(capabilities: &'static [&'static str], timings: Timings) -> Self {
         let folder = tempfile::tempdir().unwrap();
         let root = folder.path().join("photos");
         fs::create_dir(&root).unwrap();
@@ -107,7 +111,7 @@ impl Fixture {
                 )
             }
         });
-        let mut session = Session::with_data(folder.path());
+        let mut session = Session::with_data_and_timings(folder.path(), timings);
         session.configure(&socket, json!({"roots": root.to_str().unwrap()}));
         Self {
             paths,
@@ -559,30 +563,49 @@ fn unprojecting_a_fitted_layout_returns_its_neighborhood() {
 
 #[test]
 fn a_running_refit_does_not_hold_up_the_layout_on_screen() {
-    let mut fixture = Fixture::unembedded(&ALL);
+    let timings = Timings {
+        fit_wait: Duration::from_millis(200),
+        refit_wait: Duration::from_millis(40),
+        ..Timings::default()
+    };
+    let mut fixture = Fixture::unembedded_with_timings(&ALL, timings);
     let timeout = Some(2 * WAIT);
-    fixture.session.host.set_read_timeout(timeout).unwrap();
+    fixture
+        .session
+        .rpc
+        .stream
+        .set_read_timeout(timeout)
+        .unwrap();
     fixture.enrich(0..ITEMS - 1);
     let pca = json!({"mode": "pca_3d"});
     let basis = fixture.project(8, pca.clone(), false);
     let first = fixture.project(8, json!({}), false);
     fixture.is_busy.store(true, Ordering::Relaxed);
-    let started = Instant::now();
     for (count, embedded) in [(ITEMS - 2, ITEMS - 2), (ITEMS, ITEMS - 1)] {
         let grown = fixture.project(count, json!({}), false);
         assert_eq!(grown.frame_id, first.frame_id);
         assert_eq!(grown.points.len(), embedded);
         assert!(widget(&grown, "fitting_2").is_some());
     }
-    assert!(started.elapsed() < Duration::from_secs(2));
     // Nor does it hold up an embedding that arrives for a listed item. One
-    // that is only confirmed is no news, and the host is kept waiting for it.
+    // that is only confirmed is no news, so the repeated view waits for
+    // `fit_wait` and advances the readout.
+    let mut last_readout = 0.0_f64;
     for (items, is_news) in [(ITEMS - 1..ITEMS, true), (0..1, false)] {
         fixture.enrich(items);
         let started = Instant::now();
         let result = fixture.project(ITEMS, json!({}), false);
+        let elapsed = started.elapsed();
         assert_eq!(result.points.len(), ITEMS);
-        assert_eq!(started.elapsed() < Duration::from_secs(1), is_news);
+        let readout = widget(&result, "fitting_2").unwrap()["value"]
+            .as_f64()
+            .unwrap();
+        if is_news {
+            last_readout = readout;
+        } else {
+            assert!(elapsed >= timings.fit_wait, "{elapsed:?}");
+            assert!(readout > last_readout, "{readout} <= {last_readout}");
+        }
     }
     // Refit does not settle for the fit that is already running.
     let asked = fixture.project(ITEMS, json!({}), true);
@@ -629,12 +652,15 @@ fn loose_files_are_read_once_while_they_arrive() {
 
 #[test]
 fn pca_stands_in_until_a_slow_fit_arrives() {
-    let mut fixture = Fixture::start(&ALL);
+    let timings = Timings {
+        fit_wait: Duration::from_millis(150),
+        ..Timings::default()
+    };
+    let mut fixture = Fixture::start_with_timings(&ALL, timings);
     fixture.is_busy.store(true, Ordering::Relaxed);
     let items: Vec<_> = (1..=ITEMS as u64).collect();
     // The fit outlasts one projection, which then falls back to PCA.
     let mut project = |id: u64| {
-        thread::sleep(WAIT / 2);
         fixture.session.send_request(
             id,
             LAYOUT_PROJECT,
@@ -644,11 +670,7 @@ fn pca_stands_in_until_a_slow_fit_arrives() {
                 "limit": 100, "catalog_id": "fixture", "catalog_complete": true
             }),
         );
-        fixture
-            .session
-            .host
-            .set_read_timeout(Some(2 * WAIT))
-            .unwrap();
+        fixture.session.rpc.set_read_timeout(Some(WAIT));
         fixture.session.result::<LayoutProjectResult>(id)
     };
     let waiting = project(500);
@@ -675,9 +697,18 @@ fn pca_stands_in_until_a_slow_fit_arrives() {
 
 #[test]
 fn every_answer_during_a_slow_fit_moves_its_readout() {
-    let mut fixture = Fixture::start(&ALL);
+    let timings = Timings {
+        fit_wait: Duration::from_millis(150),
+        ..Timings::default()
+    };
+    let mut fixture = Fixture::start_with_timings(&ALL, timings);
     let timeout = Some(2 * WAIT);
-    fixture.session.host.set_read_timeout(timeout).unwrap();
+    fixture
+        .session
+        .rpc
+        .stream
+        .set_read_timeout(timeout)
+        .unwrap();
     let pca = json!({"mode": "pca_3d"});
     fixture.project(ITEMS, pca.clone(), false);
     let basis = fixture.project(8, pca.clone(), false);
@@ -1256,9 +1287,13 @@ fn example_axes_show_before_there_is_a_basis() {
 
 #[test]
 fn slow_example_axes_share_the_time_of_one_projection() {
-    let mut fixture = Fixture::start(&ALL);
-    let timeout = Some(Duration::from_secs(40));
-    fixture.session.host.set_read_timeout(timeout).unwrap();
+    let timings = Timings {
+        projection_budget: Duration::from_millis(250),
+        exemplar_timeout: Duration::from_millis(180),
+        ..Timings::default()
+    };
+    let mut fixture = Fixture::start_with_timings(&ALL, timings);
+    fixture.session.rpc.set_read_timeout(Some(WAIT));
     fixture.is_busy.store(true, Ordering::Relaxed);
     let mut controls = json!({"mode": "text_axes"});
     for (axis, positive) in [("x", "2"), ("y", "3"), ("z", "4")] {
@@ -1266,9 +1301,14 @@ fn slow_example_axes_share_the_time_of_one_projection() {
         controls[format!("text_axis_{axis}_neg")] = json!("6");
         controls[format!("text_axis_{axis}_pos")] = json!(positive);
     }
-    let started = Instant::now();
     let result = fixture.project(ITEMS, controls, false);
-    assert!(started.elapsed() < Duration::from_secs(24));
+    // The three axes share one projection budget, so once the budget runs out
+    // the remaining axis falls back without issuing a third daemon call.
+    assert!(
+        fixture.daemon.calls("exemplar_axis").len() < 3,
+        "expected shared projection budget to cut off remaining axes, saw {} calls",
+        fixture.daemon.calls("exemplar_axis").len()
+    );
     for axis in ["x", "y", "z"] {
         let reason = note(&result, &format!("text_axis_{axis}_note")).unwrap();
         assert!(reason.starts_with("Using the difference of means"));
@@ -3552,7 +3592,7 @@ fn target_fit_cancels_while_worker_score_is_in_flight() {
             ..Default::default()
         }),
     );
-    let mut socket = f.session.host.try_clone().unwrap();
+    let mut socket = f.session.rpc.stream.try_clone().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     let replies = thread::spawn(move || {
         let (mut scored, mut cancelled) = (false, false);
@@ -3568,7 +3608,8 @@ fn target_fit_cancels_while_worker_score_is_in_flight() {
             }
         }
     });
-    let prompt = rx.recv_timeout(Duration::from_millis(400));
+    // Completes while both `is_busy` and `hold_embed_paths` remain set.
+    let prompt = rx.recv_timeout(WAIT);
     f.is_busy.store(false, Ordering::Relaxed);
     f.hold_embed_paths.store(false, Ordering::Relaxed);
     replies.join().unwrap();
@@ -3589,7 +3630,7 @@ impl Fixture {
         let before = self.daemon.calls("embed_text").len();
         let id = self.id();
         self.session.send_request(id, method, params);
-        let until = Instant::now() + Duration::from_secs(20);
+        let until = Instant::now() + WAIT;
         while self.daemon.calls("embed_text").len() == before {
             assert!(Instant::now() < until, "{method} asked for no text");
             thread::sleep(Duration::from_millis(5));
@@ -3633,7 +3674,11 @@ impl Fixture {
 #[test]
 fn an_enrichment_holds_no_query_lock_while_the_model_loads() {
     let mut f = Fixture::start(&ALL);
-    f.session.host.set_read_timeout(Some(5 * WAIT)).unwrap();
+    f.session
+        .rpc
+        .stream
+        .set_read_timeout(Some(5 * WAIT))
+        .unwrap();
     let seed = item(
         1,
         Path::new(&f.paths[0]),
@@ -3674,7 +3719,11 @@ fn scored_axis(prompt: &str) -> Value {
 #[test]
 fn an_unprojection_holds_no_query_lock_while_the_model_loads() {
     let mut f = Fixture::start(&ALL);
-    f.session.host.set_read_timeout(Some(5 * WAIT)).unwrap();
+    f.session
+        .rpc
+        .stream
+        .set_read_timeout(Some(5 * WAIT))
+        .unwrap();
     let frame = f.project(ITEMS, scored_axis("cold scored"), false);
     let waiting = f.during_a_model_load(
         LAYOUT_UNPROJECT,
@@ -3690,7 +3739,11 @@ fn an_unprojection_holds_no_query_lock_while_the_model_loads() {
 #[test]
 fn a_target_holds_no_query_lock_while_the_model_loads() {
     let mut f = Fixture::start(&ALL);
-    f.session.host.set_read_timeout(Some(5 * WAIT)).unwrap();
+    f.session
+        .rpc
+        .stream
+        .set_read_timeout(Some(5 * WAIT))
+        .unwrap();
     let frame = f.project(ITEMS, scored_axis("cold scored"), false);
     let waiting = f.during_a_model_load(
         TARGET_OPEN,

@@ -2,8 +2,8 @@ use bevy::{prelude::*, ui::FocusPolicy};
 
 use crate::hud_chrome::HudInk;
 use crate::hud_frame::{HUD_GAP, HUD_INSET, HUD_MAX_ASPECT};
-use crate::hud_style::{floating_drop_shadow, Chassis, LabelInk, TextRole};
-use crate::menu_style::spawn_small_key;
+use crate::hud_style::{floating_drop_shadow, Chassis, HudKey, LabelInk, TextRole};
+use crate::kit::{spawn_key, KeySize};
 use crate::{ButtonInteractionQuery, UiTextQuery, ViewerUiButton, ViewerUiText};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,16 +115,18 @@ pub(crate) fn spawn_hud_messages(parent: &mut ChildSpawnerCommands) {
                             HudInk::new(TextRole::Body, LabelInk::Secondary),
                             ViewerUiText::ScoreCounter,
                         ));
-                        spawn_small_key(
-                            navigation,
-                            ViewerUiButton::NavigateScores(ScoreNavigationRequest::Prev),
-                            "Prev",
-                        );
-                        spawn_small_key(
-                            navigation,
-                            ViewerUiButton::NavigateScores(ScoreNavigationRequest::Next),
-                            "Next",
-                        );
+                        for (request, label) in [
+                            (ScoreNavigationRequest::Prev, "Previous"),
+                            (ScoreNavigationRequest::Next, "Next"),
+                        ] {
+                            spawn_key(
+                                navigation,
+                                HudKey::raised(),
+                                KeySize::Row.node(),
+                                ViewerUiButton::NavigateScores(request),
+                                Text::new(label),
+                            );
+                        }
                     });
                 });
             crate::notices::spawn_viewer_notices(center);

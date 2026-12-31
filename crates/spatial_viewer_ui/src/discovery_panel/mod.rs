@@ -1,4 +1,4 @@
-//! Discover & Semantic Target-Vector modal (`PauseScreen::Discover`), capability-
+//! Discover & Semantic Target-Vector modal, capability-
 //! gated entry point, and three-anchor shell (Header tabs + persistent Undo strip +
 //! fixed-CTA Action bar) hosting the Target, Pools & Search, Review, and In-Modal
 //! Preview workspaces.
@@ -20,9 +20,9 @@ use bevy::window::PrimaryWindow;
 pub use state::{
     destination_leaf, DiscoverInWorld, DiscoverTileCommand, DiscoverUiPointer,
     DiscoverWorldCommand, DiscoveryUiAction, DiscoveryWorkspace, HeldDiscardState,
-    OriginalLoadStatus, Panel, PoolsUiState, PreviewKey, PreviewTextureBank, RetrySnapshot,
-    ReviewTileSize, ReviewUiState, SceneSeedSelection, TargetDirectionRow, TargetPhase,
-    TargetUiState, TargetViewportTexture, ViewportDrag,
+    OriginalLoadStatus, Panel, PanelButton, PoolsUiState, PreviewKey, PreviewTextureBank,
+    RetrySnapshot, ReviewTileSize, ReviewUiState, SceneSeedSelection, TargetDirectionRow,
+    TargetPhase, TargetUiState, TargetViewportTexture, ViewportDrag,
 };
 
 use crate::choice_control::{ComboOwner, DiscoverComboState, MenuCombobox};
@@ -35,8 +35,9 @@ use crate::hud_style::{
 use crate::input_bindings::{Action as KeyAction, ControlInput};
 use crate::menu_style::{
     key_node, menu_chassis, spawn_chip_with, spawn_key, spawn_menu_head_slots,
-    spawn_segmented_with, MenuInk, MenuText, SMALL_KEY_HEIGHT,
+    spawn_segmented_with, MenuInk, MenuText, RestingRim, SMALL_KEY_HEIGHT,
 };
+use crate::pause_window::PageListKey;
 use crate::set;
 use crate::{
     display_if, ButtonInteractionQuery, ControlPanelState, PauseMenuState, TextEntry,
@@ -172,6 +173,7 @@ impl Plugin for DiscoverPanelPlugin {
                     )
                         .chain(),
                     (
+                        pools::place_right_column,
                         pools::sync_layout_a,
                         pools::sync_layout_b,
                         pools::sync_pool_rows,
@@ -210,7 +212,7 @@ impl Plugin for DiscoverPanelPlugin {
     }
 }
 
-/// Spawns the capability-gated `Discover images…` key in the catalog options row.
+/// Spawns the capability-gated `Discover` key in the catalog options row.
 pub(crate) fn spawn_entry(row: &mut ChildSpawnerCommands) {
     spawn_key(
         row,
@@ -220,14 +222,14 @@ pub(crate) fn spawn_entry(row: &mut ChildSpawnerCommands) {
             margin: UiRect::left(Val::Px(6.0)),
             ..key_node()
         },
-        ViewerUiButton::Discover(Action::Open),
-        (Text::new("Discover images\u{2026}"), OpenLabel),
+        (ViewerUiButton::Discover(Action::Open), HoverTip::default()),
+        (Text::new("Discover"), OpenLabel),
     );
 }
 
 /// Spawns the complete Discover modal (`ViewerUiPanel::Discover`).
 pub(crate) fn spawn(overlay: &mut ChildSpawnerCommands) {
-    let (mut panel_node, chassis, shadow, panel_id, interaction, focus_policy) =
+    let (mut panel_node, chassis, shadow, panel_id, interaction, focus_policy, region) =
         menu_chassis(ViewerUiPanel::Discover, MODAL_MAX_WIDTH);
     panel_node.height = Val::Px(MODAL_MAX_HEIGHT);
     panel_node.max_height = Val::Percent(100.0);
@@ -240,6 +242,7 @@ pub(crate) fn spawn(overlay: &mut ChildSpawnerCommands) {
             panel_id,
             interaction,
             focus_policy,
+            region.keeping_arrows(),
         ))
         .with_children(|menu| {
             // Anchor 1: Header (26 px): lamp, DISCOVER, workspace tabs, grille, job chip, ×.
@@ -334,7 +337,7 @@ pub(crate) fn spawn(overlay: &mut ChildSpawnerCommands) {
                             ViewerUiButton::PauseResume,
                             HoverTip::new("Close Discover (Esc)"),
                             CloseKey,
-                            Outline::default(),
+                            RestingRim(Outline::default()),
                         ))
                         .with_child((
                             CloseMark,
@@ -478,6 +481,7 @@ pub fn input(
     mut ui_capture: Option<ResMut<crate::UiInputCapture>>,
     mut entry: ResMut<TextEntry>,
     mut controls: ResMut<ControlPanelState>,
+    mut focus: Option<ResMut<crate::MenuFocus>>,
     buttons: ButtonInteractionQuery,
 ) {
     let pressed_open = buttons.iter().any(|(interaction, button)| {
@@ -486,19 +490,43 @@ pub fn input(
             (Interaction::Pressed, ViewerUiButton::Discover(Action::Open))
         )
     });
-    if pressed_open && panel.available() {
-        controls.blur_text();
-        // The catalog control panel opens this key; collapse it so its tray
-        // does not cover the in-world gallery billboard.
-        controls.pill_expanded = false;
-        entry.cancel();
-        panel.open_plain();
-        crate::open_discovery_with_capture(
+    if pressed_open {
+        open(
+            &mut panel,
             &mut pause,
             in_world.as_deref(),
             ui_capture.as_deref_mut(),
+            &mut entry,
+            &mut controls,
+            focus.as_deref_mut(),
         );
     }
+}
+
+/// Opens Discover, when the catalog has something to discover with.
+pub(crate) fn open(
+    panel: &mut Panel,
+    pause: &mut PauseMenuState,
+    in_world: Option<&DiscoverInWorld>,
+    ui_capture: Option<&mut crate::UiInputCapture>,
+    entry: &mut TextEntry,
+    controls: &mut ControlPanelState,
+    focus: Option<&mut crate::MenuFocus>,
+) {
+    if !panel.available() {
+        return;
+    }
+    controls.blur_text();
+    // The catalog control panel holds this key; collapse it so its tray does
+    // not cover the in-world gallery billboard.
+    controls.pill_expanded = false;
+    entry.cancel();
+    // Discover's own keys work from the start, also when a key opened it.
+    if let Some(focus) = focus {
+        focus.leave();
+    }
+    panel.open_plain();
+    crate::open_discovery_with_capture(pause, in_world, ui_capture);
 }
 
 /// Collapses the right column's drawers each time Discover is asked for, as its
@@ -508,7 +536,6 @@ fn collapse_right_drawers(
     pause: Res<PauseMenuState>,
     mut answered: Local<u32>,
     navigation: Option<ResMut<crate::NavigationSettings>>,
-    debug: Option<ResMut<crate::DebugSettings>>,
     metrics: Option<ResMut<crate::PerformanceMetrics>>,
     plugins: Option<ResMut<crate::plugin_surfaces::PluginUiSurfaces>>,
 ) {
@@ -518,9 +545,6 @@ fn collapse_right_drawers(
     *answered = pause.discover_requests;
     if let Some(mut navigation) = navigation.filter(|it| it.speed_pill_expanded) {
         navigation.speed_pill_expanded = false;
-    }
-    if let Some(mut debug) = debug.filter(|it| it.debug_pill_expanded) {
-        debug.debug_pill_expanded = false;
     }
     if let Some(mut metrics) = metrics.filter(|it| it.metrics_pill_expanded) {
         metrics.metrics_pill_expanded = false;
@@ -536,7 +560,7 @@ fn collapse_right_drawers(
 /// drag bar's rim and grip are in the world.
 fn style_close_key(
     theme: Res<HudTheme>,
-    mut keys: Query<(&HudInteraction, &mut Outline), With<CloseKey>>,
+    mut keys: Query<(&HudInteraction, &mut RestingRim), With<CloseKey>>,
     mut marks: Query<&mut ImageNode, With<CloseMark>>,
 ) {
     for (state, mut rim) in &mut keys {
@@ -545,39 +569,40 @@ fn style_close_key(
         } else {
             (theme.ink.secondary, 0.45)
         };
-        rim.set_if_neq(Outline {
+        rim.set_if_neq(RestingRim(Outline {
             width: Val::Px(1.5),
             offset: Val::Px(-1.5),
             color: ui_color(ink.with_alpha(strength)),
-        });
+        }));
         for mut mark in &mut marks {
             set!(mark.color = ui_color(ink));
         }
     }
 }
 
-/// Entry-button visibility and pending count badge (`Discover images…  (128)`).
+/// Entry-button visibility and pending count badge (`Discover  (128)`).
 pub fn display(
     panel: Res<Panel>,
-    mut keys: Query<(&mut Node, &mut HudKey, &ViewerUiButton)>,
+    mut keys: Query<(&mut Node, &mut HudKey, &ViewerUiButton, Has<PageListKey>)>,
     mut labels: Query<&mut Text, With<OpenLabel>>,
 ) {
     if !panel.is_changed() {
         return;
     }
     let available = panel.available();
-    for (mut node, key, button) in &mut keys {
+    for (mut node, key, button, in_page_list) in &mut keys {
         if matches!(button, ViewerUiButton::Discover(Action::Open)) {
             key.map_unchanged(|key| &mut key.disabled)
                 .set_if_neq(!available);
-            set!(node.display = display_if(available));
+            // The page list keeps its places and only dims the key.
+            set!(node.display = display_if(available || in_page_list));
         }
     }
     let count = panel.effective_pending_count();
     let text = if count > 0 {
-        format!("Discover images\u{2026}  ({count})")
+        format!("Discover  ({count})")
     } else {
-        "Discover images\u{2026}".into()
+        "Discover".into()
     };
     for mut label in &mut labels {
         crate::set_text_if_neq(&mut label, &text);
@@ -842,7 +867,6 @@ pub fn apply_discover_pointer(
     pause: Res<PauseMenuState>,
     in_world: Option<Res<DiscoverInWorld>>,
     mut pointer: Option<ResMut<DiscoverUiPointer>>,
-    mouse: Option<Res<ButtonInput<MouseButton>>>,
     mut nodes: DiscoverPointerNodeQuery,
     clipping: Query<(&ComputedNode, &UiGlobalTransform, &Node)>,
     child_of: Query<&ChildOf, Without<OverrideClip>>,
@@ -856,27 +880,16 @@ pub fn apply_discover_pointer(
         .filter(|_| pause.discovering())
         .and_then(|pointer| pointer.cursor);
     let active = camera.is_some() && cursor.is_some();
-    let mouse_clicked = mouse
+    let button = pointer
         .as_deref()
-        .is_some_and(|mouse| mouse.just_pressed(MouseButton::Left));
-    let mouse_held = mouse
-        .as_deref()
-        .is_some_and(|mouse| mouse.pressed(MouseButton::Left));
-    let mouse_released = mouse
-        .as_deref()
-        .is_some_and(|mouse| mouse.just_released(MouseButton::Left));
+        .map_or(PanelButton::Up, |pointer| pointer.button);
 
     if let Some(pointer) = pointer.as_deref_mut() {
         pointer.released = None;
-        if camera.is_none() || !pause.discovering() {
+        if camera.is_none() || !pause.discovering() || button == PanelButton::Up {
             pointer.pressed = None;
-        } else if mouse_released {
+        } else if button == PanelButton::Released {
             pointer.released = pointer.pressed.take();
-        } else if !mouse_held {
-            pointer.pressed = None;
-        }
-        if !active && !pointer.ui_click && pointer.pressed.is_none() && pointer.released.is_none() {
-            pointer.over_ui = false;
         }
     }
 
@@ -959,7 +972,7 @@ pub fn apply_discover_pointer(
         return;
     }
 
-    hovered.sort_by(|left, right| right.stack_index.cmp(&left.stack_index));
+    hovered.sort_by_key(|left| std::cmp::Reverse(left.stack_index));
     let mut prefix_len = hovered.len();
     let mut pressed_target = None;
     for (index, hit) in hovered.iter().enumerate() {
@@ -973,7 +986,7 @@ pub fn apply_discover_pointer(
             break;
         }
     }
-    if mouse_clicked {
+    if button == PanelButton::Pressed {
         pointer.pressed = pressed_target;
     }
     if let Some(entity) = pointer.pressed {
@@ -981,18 +994,13 @@ pub fn apply_discover_pointer(
             pointer.pressed = None;
         }
     }
-    // A winning surface ray hit always claims pointer ownership across the
-    // whole gallery quad, even in the cut corners the scene shows through, so
-    // clicks and scroll never leak to pictures or fly speed behind it.
-    pointer.over_ui = true;
-
     for (index, hit) in hovered.iter().enumerate() {
         if !hit.has_interaction {
             continue;
         }
         let next = if index >= prefix_len {
             Interaction::None
-        } else if mouse_clicked {
+        } else if button == PanelButton::Pressed {
             Interaction::Pressed
         } else {
             Interaction::Hovered
@@ -1000,7 +1008,7 @@ pub fn apply_discover_pointer(
         if let Ok((_, _, _, _, _, _, Some(mut interaction), _)) = nodes.get_mut(hit.entity) {
             // Re-mark `Pressed` on every fresh click edge so fast consecutive-frame
             // double-clicks always trigger `Changed<Interaction>`.
-            if *interaction != next || (mouse_clicked && next == Interaction::Pressed) {
+            if *interaction != next || next == Interaction::Pressed {
                 *interaction = next;
             }
         }
@@ -1221,5 +1229,36 @@ mod tests {
             app.world().resource::<crate::UiInputCapture>().menu_open,
             "opening 2D Discover must set menu_open immediately in the same Update frame"
         );
+    }
+
+    #[test]
+    fn the_page_list_keeps_its_discover_key_when_nothing_can_be_searched() {
+        let mut app = App::new();
+        app.init_resource::<Panel>().add_systems(Update, display);
+        let action = ViewerUiButton::Discover(Action::Open);
+        let world = app.world_mut();
+        let listed = world.spawn((Node::default(), HudKey::flat(), action, PageListKey));
+        let listed = listed.id();
+        let elsewhere = world
+            .spawn((Node::default(), HudKey::raised(), action))
+            .id();
+        for can_search in [false, true] {
+            if can_search {
+                let mut panel = app.world_mut().resource_mut::<Panel>();
+                panel.offer.crawlers.push(spatial_api::CrawlerOffer {
+                    generation: (1, 1),
+                    plugin_id: "gallery".into(),
+                    label: "Gallery".into(),
+                });
+            }
+            app.update();
+            let world = app.world();
+            for key in [listed, elsewhere] {
+                assert_eq!(world.get::<HudKey>(key).unwrap().disabled, !can_search);
+            }
+            assert_eq!(world.get::<Node>(listed).unwrap().display, Display::Flex);
+            let display = world.get::<Node>(elsewhere).unwrap().display;
+            assert_eq!(display, display_if(can_search));
+        }
     }
 }

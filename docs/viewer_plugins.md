@@ -408,7 +408,7 @@ viewer_dispatch_actions = ["inspect_item"]
 
 ## Deterministic Packaging with `spatial_viewer_pack`
 
-Rust `1.89` with the `wasm32-unknown-unknown` target is pinned in
+Rust `1.100` with the `wasm32-unknown-unknown` target is pinned in
 `rust-toolchain.toml`. Use `spatial_viewer_pack` to produce reproducible,
 component-wrapped, pre-validated `.wasm` artifacts with zero host path leakage:
 
@@ -448,7 +448,8 @@ exceeds its memory/surface limits, or traps at runtime:
    keyboard/text focus, and cancels any queued or in-flight backend HTTP or
    action calls so stale responses cannot arrive later.
 3. A HUD notice alerts the user that the module was quarantined.
-4. **Pause → Plugins** displays live per-module badges (`Loaded`, `Compiling`,
+4. **Menu → Plugins** says on the plugin's row that a module was quarantined
+   and why. The row opens to live per-module badges (`Loaded`, `Compiling`,
    `Quarantined`, `Disabled`), surface tags (`UI`, `3D`, `2D Canvas`), fault
    diagnostics, recent bounded sandbox log lines, and a **Reload module**
    button. Quarantined modules never auto-restart in a crash loop; clicking
@@ -501,7 +502,7 @@ The [Scenery guest](../plugins/scenery/viewer-guest/src/lib.rs) builds
 a compact side panel from the five availability flags. It requests only
 `viewer_ui`, `viewer_input` and `viewer_scenery`. The packaged component
 and its SHA-256 digest live in [plugins/scenery](../plugins/scenery).
-It starts disabled. The viewer's **Pause → Scenery** screen works independently.
+It starts disabled. The viewer's **Menu → Scenery** page works independently.
 
 ### 4. `builtin:catalog-inspector` / `catalog-lens` (Hybrid)
 - **Files**: `plugins/catalog-inspector/spatial-plugin.toml`,

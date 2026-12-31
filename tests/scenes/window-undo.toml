@@ -1,0 +1,150 @@
+title = "Undo puts a live window back after resizing, moving, docking and deleting"
+
+[fixture]
+pictures = 2
+window = "Notes"
+
+[[steps]]
+settle = true
+[[steps]]
+click = "PauseMenu"
+[[steps]]
+click = "Windows"
+[[steps]]
+click = "SessionCommandEdit"
+[[steps]]
+type = "fixture-window"
+[[steps]]
+click = "Launch ahead"
+[[steps]]
+wait = "shown('window:Notes')"
+[[steps]]
+settle = true
+[[steps]]
+capture = "opened"
+[[steps]]
+remember = "start"
+
+[[steps]]
+drag = "window-edge:Notes/right"
+by = [90, 0]
+[[steps]]
+wait = "distance(thing('window:Notes').corners[1], thing('window:Notes', start).corners[1]) > 40"
+[[steps]]
+settle = true
+[[steps]]
+capture = "resized"
+[[steps]]
+check = "distance(thing('window:Notes').corners[0], thing('window:Notes', start).corners[0]) < 2"
+why = "The left edge stays while the right one is dragged"
+[[steps]]
+remember = "resized"
+
+[[steps]]
+drag = "window-bar:Notes"
+by = [-120, -60]
+[[steps]]
+settle = true
+[[steps]]
+capture = "moved"
+[[steps]]
+check = "distance(thing('window:Notes').at, thing('window:Notes', resized).at) > 0.2"
+[[steps]]
+remember = "moved"
+
+[[steps]]
+click = "window-bar:Notes"
+button = "right"
+[[steps]]
+click = "Dock to screen"
+[[steps]]
+settle = true
+[[steps]]
+capture = "docked"
+[[steps]]
+remember = "docked"
+
+[[steps]]
+drag = "window-bar:Notes"
+by = [0, -160]
+[[steps]]
+settle = true
+[[steps]]
+check = "distance(thing('window:Notes').at, thing('window:Notes', docked).at) < 0.01"
+why = "Dropped on the screen, it is back in its slot, which leaves nothing to undo"
+
+[[steps]]
+drag = "window-bar:Notes"
+by = [535, -300]
+[[steps]]
+settle = true
+[[steps]]
+check = "distance(thing('window:Notes').at, thing('window:Notes', docked).at) > 1"
+[[steps]]
+capture = "dragged-out"
+
+[[steps]]
+click = "window-bar:Notes"
+button = "right"
+[[steps]]
+click = "Delete"
+[[steps]]
+wait = "not shown('window:Notes')"
+
+[[steps]]
+key = "ctrl+z"
+[[steps]]
+wait = "shown('window:Notes')"
+[[steps]]
+settle = true
+[[steps]]
+capture = "undo-delete"
+
+[[steps]]
+key = "ctrl+z"
+[[steps]]
+settle = true
+[[steps]]
+capture = "undo-drag-out"
+[[steps]]
+check = "distance(thing('window:Notes').at, thing('window:Notes', docked).at) < 0.01"
+
+[[steps]]
+key = "ctrl+z"
+[[steps]]
+settle = true
+[[steps]]
+check = "distance(thing('window:Notes').at, thing('window:Notes', moved).at) < 0.01"
+why = "It is out of the row, where it was"
+
+[[steps]]
+key = "ctrl+z"
+[[steps]]
+settle = true
+[[steps]]
+check = "distance(thing('window:Notes').at, thing('window:Notes', resized).at) < 0.01"
+
+[[steps]]
+key = "ctrl+z"
+[[steps]]
+wait = "distance(thing('window:Notes').corners[1], thing('window:Notes', start).corners[1]) < 2"
+why = "The application takes its old size again"
+[[steps]]
+settle = true
+[[steps]]
+capture = "all-undone"
+[[steps]]
+check = "distance(thing('window:Notes').at, thing('window:Notes', start).at) < 0.01"
+
+[[steps]]
+key = "ctrl+y"
+[[steps]]
+wait = "distance(thing('window:Notes').corners[1], thing('window:Notes', resized).corners[1]) < 2"
+[[steps]]
+key = "ctrl+y"
+[[steps]]
+settle = true
+[[steps]]
+capture = "redone"
+[[steps]]
+check = "distance(thing('window:Notes').at, thing('window:Notes', moved).at) < 0.01"

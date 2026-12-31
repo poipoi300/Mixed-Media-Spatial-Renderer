@@ -1,0 +1,120 @@
+title = "A video plays, pauses and jumps from its strip"
+
+[fixture]
+pictures = 3
+videos = 1
+seconds = 20
+
+[[steps]]
+settle = true
+
+[[steps]]
+click = "picture:clip-1.mp4"
+
+[[steps]]
+key = "f"
+
+[[steps]]
+settle = true
+
+[[steps]]
+capture = "selected"
+
+[[steps]]
+check = "shown('strip:clip-1.mp4/PlayPauseButton')"
+why = "A selected video shows its strip"
+
+[[steps]]
+whole = "strip:clip-1.mp4/Panel"
+
+[[steps]]
+reachable = "strip:clip-1.mp4/PlayPauseButton"
+expect_failure = "Fitted to the view, a wide video's Play button is behind the HUD's dock at the bottom left"
+
+[[steps]]
+fly = "s"
+until = "center('strip:clip-1.mp4/PlayPauseButton')[1] < 520"
+why = "Back until the strip is clear of the dock"
+
+[[steps]]
+settle = true
+
+[[steps]]
+move = "picture:clip-1.mp4"
+at = [0.2, 0.3]
+
+[[steps]]
+settle = true
+
+[[steps]]
+move = "strip:clip-1.mp4/PlayPauseButton"
+
+[[steps]]
+settle = true
+
+[[steps]]
+check = "pointer.name == 'strip:clip-1.mp4/PlayPauseButton'"
+why = "Going from the picture to its Play button, the button stays under the pointer"
+
+[[steps]]
+click = "strip:clip-1.mp4/PlayPauseButton"
+
+[[steps]]
+wait = "videos['clip-1.mp4'].playing and videos['clip-1.mp4'].seconds > 0.3"
+
+[[steps]]
+capture = "playing"
+
+[[steps]]
+wait = "videos['clip-1.mp4'].seconds > 1.5"
+
+[[steps]]
+capture = "later"
+
+[[steps]]
+changed = ["playing", "later"]
+within = "picture:clip-1.mp4"
+ignoring = ["strip:clip-1.mp4/Panel"]
+why = "The picture moves, not only the clock"
+
+[[steps]]
+check = "selection.pictures == ['clip-1.mp4']"
+why = "Pressing the strip does not reach the picture behind it"
+
+[[steps]]
+click = "strip:clip-1.mp4/PlayPauseButton"
+
+[[steps]]
+wait = "not videos['clip-1.mp4'].playing"
+frames = 30
+
+[[steps]]
+settle = true
+
+[[steps]]
+capture = "paused"
+frames = 4
+
+[[steps]]
+steady = "paused"
+
+[[steps]]
+click = "strip:clip-1.mp4/TimelineTrack"
+at = [0.75, 0.5]
+
+[[steps]]
+wait = "abs(videos['clip-1.mp4'].seconds - 15) < 0.5"
+frames = 30
+why = "Three quarters along a 20 second clip"
+
+[[steps]]
+settle = true
+
+[[steps]]
+capture = "jumped"
+
+[[steps]]
+changed = ["paused", "jumped"]
+within = "picture:clip-1.mp4"
+ignoring = ["strip:clip-1.mp4/Panel"]
+why = "A paused video shows the moment it was moved to"

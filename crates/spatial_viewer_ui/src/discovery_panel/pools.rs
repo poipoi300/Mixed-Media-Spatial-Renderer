@@ -1,7 +1,7 @@
 //! Pools & Search workspace: Crawl pools tray (with shared `SourcesForm`
 //! `Add pool` drawer, saved pools + catalog-derived pools, inline E8 per-pool
 //! progress), Search-for tray (debounced live preview + resolved URLs),
-//! always-present Run tray (Doto count, 3 `DotMatrix::meter` bars, 24-cell
+//! always-present Run tray (Doto count, 3 progress bars, 24-cell
 //! read-only `Latest staged` strip), and Pools action bar.
 
 use bevy::prelude::*;
@@ -21,18 +21,21 @@ use super::state::{
 use crate::ellipsize::{ellipsize_for_fonts, EllipsisMode};
 use crate::hover_tip::HoverTip;
 use crate::hud_style::{
-    Chassis, DotMatrix, EngravedLabel, HudAccent, HudFonts, HudIcon, HudKey, HudTheme, HudToggle,
-    LabelInk, LampAnimation, LampTone, StatusLamp, TextRole,
+    Chassis, EngravedLabel, HudAccent, HudFonts, HudIcon, HudKey, HudTheme, HudToggle, LabelInk,
+    LampAnimation, LampTone, StatusLamp, TextRole,
+};
+use crate::kit::{
+    empty_note, section_label, spawn_progress_bar, switch, SwitchSize, PROGRESS_HEIGHT,
 };
 use crate::menu_style::{
     key_node, slider_drag_fraction, spawn_key, spawn_labeled_slider, spawn_menu_body, spawn_tray,
-    ActiveMenuSlider, FocusRing, MenuInk, MenuSlider, MenuText, SMALL_KEY_HEIGHT, TOGGLE_SIZE,
+    ActiveMenuSlider, FocusRing, MenuInk, MenuScrollBody, MenuSlider, MenuText, SMALL_KEY_HEIGHT,
 };
 use crate::set;
 use crate::sources_panel::{self, FormPurpose, SourcesForm};
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget};
-use crate::text_field_view::{spawn_text_field_viewport_with_extra, TextFieldBinding};
-use crate::{display_if, PauseMenuState, PauseScreen};
+use crate::text_field_view::{spawn_text_field_with, TextField, TextFieldBinding};
+use crate::{display_if, PauseMenuState, UiPointerInput};
 
 /// Pooled capacity for the read-only Latest staged strip (§7.3).
 pub const LATEST_STAGED_CAP: usize = 24;
@@ -47,6 +50,13 @@ const POOLS_EMPTY_HINT: &str =
 
 #[derive(Component)]
 pub struct PoolsWorkspaceRoot;
+
+/// What the scrolling bodies of the left and the right column hold.
+#[derive(Component)]
+pub(crate) struct PoolsColumns {
+    left: Entity,
+    right: Entity,
+}
 
 #[derive(Component)]
 pub struct PoolsLeftCol;
@@ -161,9 +171,6 @@ pub struct SearchQueryWell;
 pub struct SearchQueryText;
 
 #[derive(Component)]
-pub struct SearchQueryPlaceholder;
-
-#[derive(Component)]
 pub struct SearchPreviewLead;
 
 #[derive(Component)]
@@ -244,6 +251,8 @@ pub struct PoolsFooterPrimaryLabel;
 // ---------------------------------------------------------------------------
 
 pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
+    let mut left_content = Entity::PLACEHOLDER;
+    let mut right_content = Entity::PLACEHOLDER;
     body.spawn((
         Node {
             display: Display::None,
@@ -252,15 +261,13 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
             min_width: Val::Px(0.0),
             min_height: Val::Px(0.0),
             column_gap: Val::Px(12.0),
-            row_gap: Val::Px(10.0),
             flex_direction: FlexDirection::Row,
             ..default()
         },
-        ScrollPosition::default(),
         PoolsWorkspaceRoot,
     ))
     .with_children(|ws| {
-        // Left column: Crawl pools tray (flex 1.25 regular; top in compact).
+        // Left column: Crawl pools tray (flex 1.25 regular; the only column in compact).
         ws.spawn((
             Node {
                 flex_grow: 1.25,
@@ -274,12 +281,13 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
             PoolsLeftCol,
         ))
         .with_children(|left| {
-            spawn_menu_body(left, PauseScreen::Discover, |scroll| {
+            spawn_menu_body(left, MenuScrollBody::Discover, |scroll| {
+                left_content = scroll.target_entity();
                 spawn_pools_tray(scroll);
             });
         });
 
-        // Right column: Search for + Run tray (flex 1, max 560 px regular; below in compact).
+        // Right column: Search for + Run tray (flex 1, max 560 px regular; hidden in compact).
         ws.spawn((
             Node {
                 flex_grow: 1.0,
@@ -294,11 +302,16 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
             PoolsRightCol,
         ))
         .with_children(|right| {
-            spawn_menu_body(right, PauseScreen::Discover, |scroll| {
+            spawn_menu_body(right, MenuScrollBody::Discover, |scroll| {
+                right_content = scroll.target_entity();
                 spawn_search_tray(scroll);
                 spawn_run_tray(scroll);
             });
         });
+    })
+    .insert(PoolsColumns {
+        left: left_content,
+        right: right_content,
     });
 }
 
@@ -326,7 +339,7 @@ fn spawn_pools_tray(parent: &mut ChildSpawnerCommands) {
                 ..default()
             })
             .with_children(|head| {
-                head.spawn(EngravedLabel::new("Crawl pools").with_ink(LabelInk::Header));
+                head.spawn(section_label("Crawl pools"));
                 spawn_key(
                     head,
                     HudKey::raised(),
@@ -503,18 +516,14 @@ fn spawn_pool_row(parent: &mut ChildSpawnerCommands, from_catalog: bool, index: 
         ))
         .with_children(|row| {
             row.spawn((
-                Button,
-                Node {
-                    width: Val::Px(TOGGLE_SIZE.x),
-                    height: Val::Px(TOGGLE_SIZE.y),
-                    flex_shrink: 0.0,
-                    ..default()
-                },
-                HudToggle {
-                    on: false,
-                    accent: HudAccent::Hardware,
-                    disabled: false,
-                },
+                switch(
+                    SwitchSize::Page,
+                    HudToggle {
+                        on: false,
+                        accent: HudAccent::Hardware,
+                        disabled: false,
+                    },
+                ),
                 FocusRing::default(),
                 PoolRowToggle {
                     from_catalog,
@@ -646,55 +655,30 @@ fn spawn_search_tray(parent: &mut ChildSpawnerCommands) {
         .insert(SearchTrayRoot)
         .with_children(|tray| {
             // Query text field (`TextEntryTarget::DiscoveryQuery`).
-            tray.spawn((
-                Button,
-                Node {
-                    width: Val::Percent(100.0),
-                    height: Val::Px(30.0),
-                    padding: UiRect::horizontal(Val::Px(10.0)),
-                    column_gap: Val::Px(6.0),
-                    align_items: AlignItems::Center,
-                    overflow: Overflow::clip(),
-                    ..default()
-                },
-                Chassis::well(),
-                TextEntryBox(TextEntryTarget::DiscoveryQuery),
-                FocusRing::default(),
-                SearchQueryWell,
-            ))
-            .with_children(|well| {
-                well.spawn((
-                    ImageNode::new(HudIcon::Search.handle()),
-                    Node {
-                        width: Val::Px(14.0),
-                        height: Val::Px(14.0),
-                        flex_shrink: 0.0,
-                        ..default()
-                    },
-                ));
-                spawn_text_field_viewport_with_extra(
-                    well,
+            spawn_text_field_with(
+                tray,
+                TextField::new(
                     TextFieldBinding::Entry(TextEntryTarget::DiscoveryQuery),
-                    (
-                        Text::default(),
-                        MenuText::body(MenuInk::PRIMARY),
-                        SearchQueryText,
-                    ),
-                    |vp| {
-                        vp.spawn((
-                            Text::new("Search terms, used by pools with {query}"),
-                            TextLayout::new_with_no_wrap(),
-                            MenuText::body(MenuInk::MUTED),
-                            Node {
-                                position_type: PositionType::Absolute,
-                                left: Val::Px(0.0),
-                                ..default()
-                            },
-                            SearchQueryPlaceholder,
-                        ));
-                    },
-                );
-            });
+                    "Search terms, used by pools with {query}",
+                ),
+                (
+                    TextEntryBox(TextEntryTarget::DiscoveryQuery),
+                    SearchQueryWell,
+                ),
+                SearchQueryText,
+                |well| {
+                    well.spawn((
+                        ImageNode::new(HudIcon::Search.handle()),
+                        Node {
+                            width: Val::Px(14.0),
+                            height: Val::Px(14.0),
+                            flex_shrink: 0.0,
+                            ..default()
+                        },
+                    ));
+                },
+                |_| {},
+            );
 
             // Live preview lead + resolved URLs well.
             tray.spawn((
@@ -760,7 +744,7 @@ fn spawn_run_tray(parent: &mut ChildSpawnerCommands) {
                     RunStatusLamp,
                 ));
                 head.spawn((
-                    EngravedLabel::new("Budget").with_ink(LabelInk::Header),
+                    section_label("Budget"),
                     Node {
                         flex_grow: 1.0,
                         ..default()
@@ -775,7 +759,7 @@ fn spawn_run_tray(parent: &mut ChildSpawnerCommands) {
                 ));
             });
 
-            // Stats row: Doto staged count left + 3 DotMatrix::meter bars right.
+            // Stats row: Doto staged count left + 3 progress bars right.
             tray.spawn(Node {
                 width: Val::Percent(100.0),
                 align_items: AlignItems::Center,
@@ -829,16 +813,17 @@ fn spawn_run_tray(parent: &mut ChildSpawnerCommands) {
                                         ..default()
                                     },
                                 ));
-                                row.spawn((
+                                spawn_progress_bar(
+                                    row,
                                     Node {
                                         flex_grow: 1.0,
                                         min_width: Val::Px(40.0),
-                                        height: Val::Px(16.0),
+                                        height: Val::Px(PROGRESS_HEIGHT),
                                         ..default()
                                     },
-                                    DotMatrix::meter(0.0),
+                                    (),
                                     RunMeter(idx),
-                                ));
+                                );
                                 row.spawn((
                                     Text::new("0 / 0"),
                                     TextLayout::new_with_no_wrap(),
@@ -881,8 +866,7 @@ fn spawn_run_tray(parent: &mut ChildSpawnerCommands) {
             .with_children(|latest| {
                 latest.spawn(EngravedLabel::new("Latest staged").with_ink(LabelInk::Muted));
                 latest.spawn((
-                    Text::new("Nothing staged yet."),
-                    MenuText::body(MenuInk::MUTED),
+                    empty_note("Nothing staged yet."),
                     RunLatestEmptyHint,
                 ));
                 latest
@@ -986,18 +970,13 @@ pub(crate) fn spawn_footer(foot: &mut ChildSpawnerCommands) {
                 MenuText::new(TextRole::Control, MenuInk::SECONDARY),
             ));
             rank.spawn((
-                Button,
-                Node {
-                    width: Val::Px(TOGGLE_SIZE.x),
-                    height: Val::Px(TOGGLE_SIZE.y),
-                    flex_shrink: 0.0,
-                    ..default()
-                },
-                HudToggle {
-                    on: true,
-                    accent: HudAccent::Search,
-                    disabled: false,
-                },
+                switch(
+                    SwitchSize::Page,
+                    HudToggle {
+                        on: true,
+                        ..default()
+                    },
+                ),
                 FocusRing::default(),
                 PoolsFooterRankToggle,
             ));
@@ -1053,7 +1032,7 @@ pub(crate) fn handle_input(
     pause: Res<PauseMenuState>,
     discover_pointer: Option<Res<DiscoverUiPointer>>,
     active_slider: Option<Res<ActiveMenuSlider>>,
-    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    pointer: UiPointerInput,
     time: Option<Res<Time<Real>>>,
     mut text_entry: ResMut<TextEntry>,
     mut sources_form: Option<ResMut<SourcesForm>>,
@@ -1189,7 +1168,7 @@ pub(crate) fn handle_input(
                 interaction,
                 menu_slider,
                 Some(cursor),
-                Some(&mouse_buttons),
+                pointer.primary_pressed(),
                 active_slider.as_deref(),
                 discover_pointer.as_deref(),
             ) else {
@@ -1224,9 +1203,9 @@ pub(crate) fn handle_input(
             panel.set_shared_filters_local(next);
             panel.pools.filter_drag_dirty = true;
         }
-        if any_dragging && mouse_buttons.pressed(MouseButton::Left) {
+        if any_dragging && pointer.primary_pressed() {
             panel.pools.filter_drag_active = true;
-        } else if !mouse_buttons.pressed(MouseButton::Left)
+        } else if !pointer.primary_pressed()
             && (any_dragging || panel.pools.filter_drag_active || panel.pools.filter_drag_dirty)
         {
             panel.flush_shared_filter_drag(now);
@@ -1404,13 +1383,36 @@ pub fn request_start_search(panel: &mut Panel) {
 // Sync / Display
 // ---------------------------------------------------------------------------
 
+/// A narrow window has one column: Search and Run go below the pools, so
+/// that one bar scrolls all of it (§3.2).
+pub(crate) fn place_right_column(
+    mut commands: Commands,
+    panel: Res<Panel>,
+    columns: Query<&PoolsColumns>,
+    search: Query<(Entity, &ChildOf), With<SearchTrayRoot>>,
+    run: Query<Entity, With<RunTrayRoot>>,
+) {
+    let (Ok(columns), Ok((search, column)), Ok(run)) =
+        (columns.single(), search.single(), run.single())
+    else {
+        return;
+    };
+    let wanted = if panel.compact {
+        columns.left
+    } else {
+        columns.right
+    };
+    if column.parent() != wanted {
+        commands.entity(wanted).add_children(&[search, run]);
+    }
+}
+
 #[allow(clippy::type_complexity)]
 pub(crate) fn sync_layout_a(
     panel: Res<Panel>,
     pause: Res<PauseMenuState>,
     mut layout_a: ParamSet<(
         Query<&mut Node, With<PoolsWorkspaceRoot>>,
-        Query<&mut Node, With<PoolsLeftCol>>,
         Query<&mut Node, With<PoolsRightCol>>,
         Query<&mut Node, With<PoolsTrayRoot>>,
         Query<&mut Node, With<RunTrayRoot>>,
@@ -1435,69 +1437,23 @@ pub(crate) fn sync_layout_a(
     *was_shown = true;
     for mut node in &mut layout_a.p0() {
         set!(node.display = Display::Flex);
-        let dir = if panel.compact {
-            FlexDirection::Column
-        } else {
-            FlexDirection::Row
-        };
-        set!(node.flex_direction = dir);
-        let overflow = if panel.compact {
-            Overflow::scroll_y()
-        } else {
-            Overflow::DEFAULT
-        };
-        set!(node.overflow = overflow);
     }
 
     let compact = panel.compact;
-    // Regular: 2 columns side-by-side filling body height. Compact: Pools above Search & Run (§3.2).
     for mut node in &mut layout_a.p1() {
-        if compact {
-            set!(node.flex_grow = 0.0);
-            set!(node.flex_shrink = 0.0);
-            set!(node.flex_basis = Val::Auto);
-            set!(node.height = Val::Auto);
-            set!(node.min_height = Val::Auto);
-            set!(node.width = Val::Percent(100.0));
-        } else {
-            set!(node.flex_grow = 1.25);
-            set!(node.flex_shrink = 1.0);
-            set!(node.flex_basis = Val::Px(0.0));
-            set!(node.height = Val::Percent(100.0));
-            set!(node.min_height = Val::Px(0.0));
-            set!(node.width = Val::Auto);
-        }
+        set!(node.display = display_if(!compact));
     }
     for mut node in &mut layout_a.p2() {
-        if compact {
-            set!(node.flex_grow = 0.0);
-            set!(node.flex_shrink = 0.0);
-            set!(node.flex_basis = Val::Auto);
-            set!(node.max_width = Val::Percent(100.0));
-            set!(node.height = Val::Auto);
-            set!(node.min_height = Val::Auto);
-            set!(node.width = Val::Percent(100.0));
-        } else {
-            set!(node.flex_grow = 1.0);
-            set!(node.flex_shrink = 1.0);
-            set!(node.flex_basis = Val::Px(0.0));
-            set!(node.max_width = Val::Px(560.0));
-            set!(node.height = Val::Percent(100.0));
-            set!(node.min_height = Val::Px(0.0));
-            set!(node.width = Val::Auto);
-        }
+        set!(node.flex_grow = if compact { 0.0 } else { 1.0 });
+        set!(node.flex_shrink = if compact { 0.0 } else { 1.0 });
     }
     for mut node in &mut layout_a.p3() {
         set!(node.flex_grow = if compact { 0.0 } else { 1.0 });
         set!(node.flex_shrink = if compact { 0.0 } else { 1.0 });
     }
-    for mut node in &mut layout_a.p4() {
-        set!(node.flex_grow = if compact { 0.0 } else { 1.0 });
-        set!(node.flex_shrink = if compact { 0.0 } else { 1.0 });
-    }
 
     let total_pools = panel.pools.pools.len();
-    for mut node in &mut layout_a.p5() {
+    for mut node in &mut layout_a.p4() {
         // Hidden at 0 pools (drawer open by itself, nothing to close to, §7.1).
         set!(node.display = display_if(total_pools > 0));
     }
@@ -1788,7 +1744,6 @@ pub(crate) fn sync_search(
     mut search_q: ParamSet<(
         Query<&mut FocusRing, With<SearchQueryWell>>,
         Query<&mut Text, With<SearchQueryText>>,
-        Query<&mut Node, With<SearchQueryPlaceholder>>,
         Query<&mut Text, With<SearchPreviewLead>>,
         Query<&mut Node, With<SearchPreviewUrlsWell>>,
         Query<&mut Text, With<SearchPreviewUrlsText>>,
@@ -1798,9 +1753,6 @@ pub(crate) fn sync_search(
         return;
     }
     let editing_query = text_entry.editing() == Some(TextEntryTarget::DiscoveryQuery);
-    for mut ring in &mut search_q.p0() {
-        set!(ring.active = editing_query);
-    }
     let query_shown = if editing_query {
         text_entry
             .before_text(TextEntryTarget::DiscoveryQuery)
@@ -1814,22 +1766,19 @@ pub(crate) fn sync_search(
             text.0 = query_shown.clone();
         }
     }
-    for mut node in &mut search_q.p2() {
-        set!(node.display = display_if(panel.pools.query.is_empty() && !editing_query));
-    }
 
     let (lead_text, resolved_urls) = build_search_preview_copy(&panel.pools);
-    for mut text in &mut search_q.p3() {
+    for mut text in &mut search_q.p2() {
         if text.0 != lead_text {
             text.0 = lead_text.clone();
         }
     }
-    for mut node in &mut search_q.p4() {
+    for mut node in &mut search_q.p3() {
         set!(node.display = display_if(!resolved_urls.is_empty()));
     }
     if !resolved_urls.is_empty() {
         let joined = resolved_urls.join("\n");
-        for mut text in &mut search_q.p5() {
+        for mut text in &mut search_q.p4() {
             if text.0 != joined {
                 text.0 = joined.clone();
             }
@@ -1846,9 +1795,9 @@ pub(crate) fn sync_run_meters(
         Query<&mut EngravedLabel, With<RunHeading>>,
         Query<&mut Text, With<RunElapsedText>>,
         Query<&mut Text, With<RunStagedBigCount>>,
-        Query<(&RunMeter, &mut DotMatrix)>,
+        Query<(&RunMeter, &mut Node)>,
         Query<(&RunMeterReadout, &mut Text)>,
-        Query<&mut Text, With<RunMessageText>>,
+        Query<(&mut Text, &mut MenuText), With<RunMessageText>>,
     )>,
 ) {
     if !pause.discovering() || panel.workspace != DiscoveryWorkspace::Pools {
@@ -1957,8 +1906,8 @@ pub(crate) fn sync_run_meters(
             text.0 = staged_str.clone();
         }
     }
-    for (meter, mut dm) in &mut run_a.p4() {
-        crate::hud_style::set_slider_fraction(&mut dm, meters[meter.0.min(2)].0);
+    for (meter, mut node) in &mut run_a.p4() {
+        set!(node.width = Val::Percent(meters[meter.0.min(2)].0 * 100.0));
     }
     for (ro, mut text) in &mut run_a.p5() {
         let s = &meters[ro.0.min(2)].1;
@@ -1966,10 +1915,21 @@ pub(crate) fn sync_run_meters(
             text.0 = s.clone();
         }
     }
-    for mut text in &mut run_a.p6() {
+    let has_failed = panel
+        .pools
+        .job
+        .as_ref()
+        .is_some_and(|job| job.error.is_some());
+    for (mut text, mut style) in &mut run_a.p6() {
         if text.0 != msg_str {
             text.0 = msg_str.clone();
         }
+        let ink = if has_failed {
+            MenuInk::Error
+        } else {
+            MenuInk::SECONDARY
+        };
+        set!(style.ink = Some(ink));
     }
 }
 

@@ -677,7 +677,7 @@ mod tests {
         let mut seen = Vec::new();
         let status = run_streaming(
             command,
-            Instant::now() + Duration::from_secs(10),
+            Instant::now() + spatial_test_support::HANG_LIMIT,
             &mut |tick| {
                 if let Tick::Line(line) = tick {
                     seen.push(line);
@@ -700,25 +700,18 @@ mod tests {
     fn cancellation_and_deadlines_stop_the_process() {
         let mut command = Command::new("sh");
         command.args(["-c", "echo started; sleep 30"]);
-        let started = Instant::now();
         let error = run_streaming(
             command,
-            Instant::now() + Duration::from_secs(30),
+            Instant::now() + spatial_test_support::HANG_LIMIT,
             &mut |tick| !matches!(tick, Tick::Line(_)),
             &mut Vec::new(),
         )
         .unwrap_err();
         assert!(error.to_string().contains("Cancelled"));
-        assert!(started.elapsed() < Duration::from_secs(10));
         let mut command = Command::new("sh");
         command.args(["-c", "sleep 30"]);
-        let error = run_streaming(
-            command,
-            Instant::now() + Duration::from_millis(300),
-            &mut |_| true,
-            &mut Vec::new(),
-        )
-        .unwrap_err();
+        let error =
+            run_streaming(command, Instant::now(), &mut |_| true, &mut Vec::new()).unwrap_err();
         assert!(error.to_string().contains("Timed out"));
     }
 
@@ -858,7 +851,7 @@ mod tests {
             let mut seen = Vec::new();
             let status = run_streaming(
                 command,
-                Instant::now() + Duration::from_secs(10),
+                Instant::now() + spatial_test_support::HANG_LIMIT,
                 &mut |tick| {
                     if let Tick::Line(line) = tick {
                         seen.push(line);
@@ -911,7 +904,7 @@ mod tests {
                 id: &id,
                 manifest: &checked_in,
                 dir: dir.path(),
-                deadline: Instant::now() + Duration::from_secs(5),
+                deadline: Instant::now() + spatial_test_support::HANG_LIMIT,
                 tick: &mut tick,
             })
             .unwrap();

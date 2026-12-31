@@ -2132,7 +2132,7 @@ mod tests {
             "filter-only save must omit `pools` so the newly added pool is preserved: {sent_json}"
         );
         let msg =
-            t.rx.recv_timeout(std::time::Duration::from_secs(2))
+            t.rx.recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
                 .unwrap();
         reply(&mut p, &mut t, msg);
         assert!(!p.pools.pools_save_in_flight);
@@ -2460,7 +2460,15 @@ mod tests {
     }
 
     fn r2_pump(p: &mut Panel, t: &mut DiscoveryClientTask, c: &SpatialApiClient) {
-        while let Ok(r) = t.rx.recv_timeout(std::time::Duration::from_millis(600)) {
+        while t.axis_in_flight
+            || t.set_in_flight
+            || t.fit_poll_in_flight
+            || t.state_poll_in_flight
+            || !t.pending_pools_saves.is_empty()
+        {
+            let r =
+                t.rx.recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
+                    .expect("in-flight discovery request timed out");
             handle_reply(r, p, t, Some(c), Some("s"), None, 0.0);
             r2_dispatch(p, t, c);
         }
@@ -2571,7 +2579,7 @@ mod tests {
             None,
             0.0,
         );
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        r2_pump(&mut p, &mut t, &c);
         assert!(
             !log.lock().unwrap().is_empty(),
             "newest direction never sent"
@@ -2584,30 +2592,16 @@ mod tests {
     fn f1_aim_during_cancel_restore_stays_in_displayed_frame() {
         let (c, _log) = r2_provider();
         let (mut p, mut t) = r2_open();
-        // Start instant UMAP switch (seq 1), then cancel back to PCA (seq 2) before reply.
+        // Start instant UMAP switch (seq 1), then cancel back to PCA (seq 2) before handling reply.
         r2_edit(&mut p, r2_axes("umap", ""));
         r2_dispatch(&mut p, &mut t, &c);
+        let first_reply =
+            t.rx.recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
+                .unwrap();
         p.target.axis_request_seq += 1;
         p.target.axis_commit_in_flight = false;
-        let cancel_seq = p.target.axis_request_seq;
         // Receive the superseded UMAP reply (host installed frame 2) while restore starts.
-        let mut umap_reply = info("a");
-        umap_reply.frame_revision = 2;
-        umap_reply.axes = r2_axes("umap", "");
-        handle_reply(
-            ClientReply::TargetAxesUpdated {
-                session_id: "s".into(),
-                request_seq: cancel_seq - 1,
-                target_id: "a".into(),
-                result: Ok(Box::new(umap_reply)),
-            },
-            &mut p,
-            &mut t,
-            Some(&c),
-            Some("s"),
-            None,
-            0.0,
-        );
+        handle_reply(first_reply, &mut p, &mut t, Some(&c), Some("s"), None, 0.0);
         // Displayed frame is still PCA (frame 1); aiming right now MUST tag frame 1!
         assert_eq!(p.target.current_frame_revision(), 1);
         p.target.set_live_direction([1.0, 0.0, 0.0]);
@@ -2666,7 +2660,7 @@ mod tests {
         r2_edit(&mut p, r2_axes("umap", ""));
         r2_dispatch(&mut p, &mut t, &c);
         let first_reply =
-            t.rx.recv_timeout(std::time::Duration::from_millis(600))
+            t.rx.recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
                 .unwrap();
         // Cancel before handling the reply.
         p.target.axis_request_seq += 1;

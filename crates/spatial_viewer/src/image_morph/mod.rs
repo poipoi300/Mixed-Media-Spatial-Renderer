@@ -45,12 +45,12 @@ use self::{
 use crate::{
     apply_billboard_visibility,
     billboard_menu::apply_billboard_menu_commands,
-    folders::{animate_retiring_billboards, face_camera, BillboardGrowth},
+    folders::{animate_retiring_billboards, face_camera},
+    hover_growth::{BillboardGrowth, HoverGrowth},
     image_loading::{BillboardPoint, ImageLoadingState, MediaBillboard},
-    manual_spacing::{
-        BillboardHit, ImagePointIndex, SelectionState, HIGHLIGHT_COLOR, HIGHLIGHT_RIM_FRACTION,
-    },
+    manual_spacing::{ImagePointIndex, SelectionState, HIGHLIGHT_COLOR, HIGHLIGHT_RIM_FRACTION},
     point_cloud::{update_view_bounds, ViewBounds},
+    scene_pointer::BillboardHit,
     session_stream::report_session_viewport,
     splat::SplatActive,
     tier_classifier::BillboardTierStore,
@@ -173,6 +173,11 @@ impl ImageMorph {
         Some(run.items[*run.item_of.get(&image_id)?].half_extent)
     }
 
+    /// Another one whenever [`Self::half_extent_of`] an item may be.
+    pub(crate) fn sizes_revision(&self) -> Option<(u64, u64)> {
+        self.run.as_ref().map(|run| run.fit_revision())
+    }
+
     pub(crate) fn is_offered(&self) -> bool {
         self.offered
     }
@@ -196,28 +201,36 @@ impl ImageMorph {
     }
 
     /// The nearest item under a ray, of all a morph shows.
-    pub(crate) fn nearest_hit(&self, origin: Vec3, direction: Vec3) -> Option<BillboardHit> {
+    pub(crate) fn nearest_hit(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        growth: Option<&HoverGrowth>,
+    ) -> Option<BillboardHit> {
         let run = self.run.as_ref()?;
         let (camera, facing) = self.turned.as_ref()?;
+        let half_extent = |item: &run::Item| {
+            item.half_extent * growth.map_or(1.0, |growth| growth.reach(item.image_id))
+        };
         run.items
             .iter()
             .zip(&run.shown)
             .filter(|(item, position)| {
                 let offset = **position - origin;
                 let aside = offset - direction * offset.dot(direction);
-                aside.length_squared() <= item.half_extent.length_squared()
+                aside.length_squared() <= half_extent(item).length_squared()
             })
             .filter_map(|(item, &position)| {
                 let mut place = Transform::from_translation(position);
                 face_camera(&mut place, camera, facing);
                 let (distance, _) =
-                    ray_rect_hit(origin, direction, &place.into(), item.half_extent)?;
+                    ray_rect_hit(origin, direction, &place.into(), half_extent(item))?;
                 Some(BillboardHit {
                     image_id: item.image_id,
                     distance,
                 })
             })
-            .min_by(|left, right| left.distance.total_cmp(&right.distance))
+            .min_by(BillboardHit::order)
     }
 
     fn activity(&self) -> MorphActivity {
@@ -593,6 +606,7 @@ fn draw_mosaic(
     mut bounds: ResMut<ViewBounds>,
     facing: Res<BillboardFacingSettings>,
     selection: Res<SelectionState>,
+    growth: Res<HoverGrowth>,
     scene: Res<ExplorerScene>,
     camera: ViewCamera,
     billboards: Query<(&MediaBillboard, &Transform, &BillboardGrowth), Without<FlyCamera>>,
@@ -666,8 +680,9 @@ fn draw_mosaic(
         .zip(&run.shown)
         .map(|(item, position)| {
             let selected = selection.is_selected(item.image_id);
+            let size = growth.factor(item.image_id);
             position
-                .extend(if selected { -1.0 } else { 1.0 })
+                .extend(if selected { -size } else { size })
                 .to_array()
         })
         .collect();

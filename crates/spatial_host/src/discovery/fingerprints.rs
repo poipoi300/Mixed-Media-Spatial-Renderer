@@ -267,7 +267,7 @@ fn discovery_same_inode_size_and_mtime_rewrite_cannot_suppress_unique_candidate(
         cache
             .compare(
                 vec![path.clone()],
-                Duration::from_secs(2),
+                spatial_test_support::HANG_LIMIT,
                 || false,
                 |_, _| {},
             )
@@ -323,7 +323,7 @@ fn discovery_overlapping_fingerprint_pass_returns_cached_digests() {
     let warm = cache
         .compare(
             vec![path.clone()],
-            Duration::from_secs(2),
+            spatial_test_support::HANG_LIMIT,
             || false,
             |_, _| {},
         )
@@ -333,7 +333,12 @@ fn discovery_overlapping_fingerprint_pass_returns_cached_digests() {
     // Hold the pass mutex to simulate another comparison pass already in flight.
     let _busy = cache.pass.lock().unwrap();
     let overlap = cache
-        .compare(vec![path], Duration::from_secs(2), || false, |_, _| {})
+        .compare(
+            vec![path],
+            spatial_test_support::HANG_LIMIT,
+            || false,
+            |_, _| {},
+        )
         .unwrap();
     assert!(overlap.partial);
     assert!(overlap.digests.contains(&digest(&bytes)));

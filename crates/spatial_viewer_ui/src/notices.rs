@@ -30,7 +30,7 @@ impl ViewerNotices {
             .retain(|(_, shown_at)| shown_at.is_some_and(|at| now - at < NOTICE_SECONDS));
     }
 
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         self.messages
             .iter()
             .map(|(message, _)| message.as_str())

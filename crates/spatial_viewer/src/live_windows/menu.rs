@@ -9,10 +9,11 @@ use spatial_viewer_ui::{
     PauseMenuState,
 };
 
-use super::input::LiveWindowPointer;
+use super::arrangement::{LiveRow, Wish};
 use super::keyboard::LiveWindowKeyboard;
-use super::placement::{dock, undock, ViewPose};
-use super::{remove_window, window_geometry, LiveScreen, LiveWindow, LiveWindowAssets};
+use super::placement::{dock, ViewPose};
+use super::{remove_window, window_geometry, LiveWindow, WindowEdit};
+use crate::arrangement_history::ArrangementHistory;
 use crate::fit_view::{fly_to_pose, CameraFlight};
 use crate::manual_spacing::SelectionState;
 use crate::FlyCamera;
@@ -68,47 +69,57 @@ pub(super) fn live_window_menu_systems(
 
 /// The delete key deletes the selected windows, outside a menu and a press.
 /// (It deletes the selected folders too; see `crate::folders`.)
-fn delete_selected_windows(
+pub(super) fn delete_selected_windows(
     mut commands: Commands,
     input: ControlInput,
     pause_menu: Res<PauseMenuState>,
     mut selection: ResMut<SelectionState>,
-    windows: Query<(), With<LiveWindow>>,
-    mut screens: Query<&mut LiveScreen>,
+    windows: Query<&LiveWindow>,
+    mut history: ResMut<ArrangementHistory>,
+    mut row: ResMut<LiveRow>,
     mut keyboard: ResMut<LiveWindowKeyboard>,
-    mut pointer: ResMut<LiveWindowPointer>,
 ) {
     if pause_menu.paused || selection.pressing() || !input.just_pressed(Action::DeleteFolder) {
         return;
     }
-    let deleted: Vec<Entity> = selection
-        .selected_placeables()
-        .filter(|entity| windows.contains(*entity))
-        .collect();
-    for &window in &deleted {
-        remove_window(
-            window,
-            &mut commands,
-            &mut screens,
-            &mut keyboard,
-            &mut pointer,
-        );
+    let mut deleted = Vec::new();
+    let stood = row.stand.clone();
+    for entity in selection.selected_placeables() {
+        if let Ok(window) = windows.get(entity) {
+            deleted.push((entity, window, last_wish(window, &row)));
+        }
     }
+    for (entity, window, wish) in &deleted {
+        let client = window.client();
+        remove_window(*entity, client, &mut commands, &mut row, &mut keyboard);
+        let wishes = [Some(wish.clone()), None];
+        for edit in WindowEdit::window(client, &window.title, wishes, &stood, &row) {
+            history.selected(edit);
+        }
+    }
+    let deleted: Vec<Entity> = deleted.iter().map(|(entity, ..)| *entity).collect();
     selection.deselect_placeables(deleted);
+}
+
+/// What a window comes back with.
+fn last_wish(window: &LiveWindow, row: &LiveRow) -> Wish {
+    Wish {
+        place: window.place(row),
+        size: Some(window.wished_size()),
+    }
 }
 
 fn apply_live_window_menu_commands(
     mut commands: Commands,
-    assets: Res<LiveWindowAssets>,
     view: ViewPose,
     target: Res<LiveWindowMenuTarget>,
     mut menu: ResMut<ContextMenu<LiveWindowMenuCommand>>,
     windows: Query<(&LiveWindow, &GlobalTransform)>,
     camera: Query<&Transform, With<FlyCamera>>,
     mut flight: ResMut<CameraFlight>,
-    mut screens: Query<&mut LiveScreen>,
+    mut history: ResMut<ArrangementHistory>,
+    mut row: ResMut<LiveRow>,
     mut keyboard: ResMut<LiveWindowKeyboard>,
-    mut pointer: ResMut<LiveWindowPointer>,
 ) {
     for command in menu.take_activated() {
         let Some(window) = target.0 else {
@@ -117,6 +128,9 @@ fn apply_live_window_menu_commands(
         let Ok((live, pose)) = windows.get(window) else {
             continue;
         };
+        let client = live.client();
+        let before = last_wish(live, &row);
+        let stood = row.stand.clone();
         match command {
             LiveWindowMenuCommand::FitOneToOne => {
                 let (Some(view), Ok(camera)) = (view.geometry(), camera.single()) else {
@@ -134,29 +148,35 @@ fn apply_live_window_menu_commands(
                 let at = content_center + front * view.one_to_one_distance();
                 fly_to_pose(&mut flight, camera, at, rotation);
             }
-            LiveWindowMenuCommand::PinHere => undock(window, &mut screens),
+            LiveWindowMenuCommand::PinHere => row.remove(client),
             LiveWindowMenuCommand::DockToScreen => {
                 let Some(view) = view.geometry() else {
                     continue;
                 };
-                dock(
-                    window,
-                    None,
-                    &window_geometry(live.frame_size),
-                    &view,
-                    &mut screens,
-                    &mut commands,
-                    &assets,
-                );
+                let geometry = window_geometry(live.frame_size);
+                dock(client, None, &geometry, &view, &mut row);
             }
-            LiveWindowMenuCommand::Delete => remove_window(
-                window,
-                &mut commands,
-                &mut screens,
-                &mut keyboard,
-                &mut pointer,
-            ),
+            LiveWindowMenuCommand::Delete => {
+                remove_window(window, client, &mut commands, &mut row, &mut keyboard);
+                let wishes = [Some(before), None];
+                history.window(WindowEdit::window(
+                    client,
+                    &live.title,
+                    wishes,
+                    &stood,
+                    &row,
+                ));
+                continue;
+            }
         }
+        let wishes = [before.place, live.place(&row)].map(|place| Some(Wish { place, size: None }));
+        history.window(WindowEdit::window(
+            client,
+            &live.title,
+            wishes,
+            &stood,
+            &row,
+        ));
     }
 }
 

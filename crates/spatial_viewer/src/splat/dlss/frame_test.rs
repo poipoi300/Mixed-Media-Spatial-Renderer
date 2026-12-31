@@ -14,7 +14,7 @@ static VALIDATION_LOG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 fn dlss_reads_the_current_frame() {
     assert!(std::env::var_os("DLSS_SDK").is_some());
     assert!(wgpu::InstanceFlags::default().contains(wgpu::InstanceFlags::VALIDATION));
-    App::new().add_plugins(LogPlugin {
+    crate::test_fixtures::bare_app().add_plugins(LogPlugin {
         filter: "wgpu_hal::vulkan::instance=info".into(),
         custom_layer: |_| {
             use fmt::MakeWriter;

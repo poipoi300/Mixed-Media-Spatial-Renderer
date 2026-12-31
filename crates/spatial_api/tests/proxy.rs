@@ -4,7 +4,6 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
-use std::time::Duration;
 
 use spatial_api::SpatialApiClient;
 
@@ -27,7 +26,7 @@ fn host_requests_bypass_configured_proxies() {
     let server = std::thread::spawn(move || {
         let (mut socket, _) = host.accept().unwrap();
         socket
-            .set_read_timeout(Some(Duration::from_secs(10)))
+            .set_read_timeout(Some(spatial_test_support::HANG_LIMIT))
             .unwrap();
         let mut reader = BufReader::new(socket.try_clone().unwrap());
         let mut head = String::new();

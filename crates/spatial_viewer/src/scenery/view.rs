@@ -126,7 +126,7 @@ mod tests {
 
     #[test]
     fn low_sun_and_moon_clear_the_pass_but_high_sun_lights_the_visible_faces() {
-        let mut scene = crate::tests::test_scene();
+        let mut scene = crate::test_fixtures::empty_scene();
         let unit = scene.billboard_world_size;
         for radius in [0., 3.5, 32., 256.] {
             let half = Vec3::X * radius * unit;
@@ -173,7 +173,7 @@ mod tests {
 
     #[test]
     fn camera_stops_clear_of_a_wall_of_pictures_even_while_they_fall() {
-        let mut scene = crate::tests::test_scene();
+        let mut scene = crate::test_fixtures::empty_scene();
         let unit = scene.billboard_world_size;
         let half = Vec3::new(24., 24., 0.) * unit;
         scene.bounds = spatial_geometry::bounds_of([-half, half]);
@@ -193,7 +193,7 @@ mod tests {
 
     #[test]
     fn the_views_face_the_catalog_from_above_the_water_at_every_tide() {
-        let scene = crate::tests::test_scene();
+        let scene = crate::test_fixtures::empty_scene();
         let mut settings = ScenerySettings::default();
         settings.apply_preset(Preset::Sunset);
         let basin = Basin::new(scene.bounds, scene.billboard_world_size);

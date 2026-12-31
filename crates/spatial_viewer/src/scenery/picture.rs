@@ -16,6 +16,7 @@ use bevy::{
     },
     winit::{EventLoopProxyWrapper, WinitUserEvent},
 };
+use spatial_api::resample::downsample_rgba8_linear_antiring;
 use spatial_viewer_ui::{
     scenery::{SceneryRequest, ScenerySettings, SceneryStatus},
     ViewerNotices,
@@ -85,8 +86,9 @@ fn read(path: Option<PathBuf>, dialog: bool, limit: u32) -> Outcome {
     let scale = ((MAX_PIXELS as f64 / (f64::from(w) * f64::from(h))).sqrt())
         .min(f64::from(limit.min(MAX_SIDE)) / f64::from(w.max(h)));
     if scale < 1.0 {
-        let size = |x| ((f64::from(x) * scale).round() as u32).max(1);
-        pixels = image::imageops::thumbnail(&pixels, size(w), size(h));
+        let [to_w, to_h] = [w, h].map(|x| ((f64::from(x) * scale).round() as u32).max(1));
+        let scaled = downsample_rgba8_linear_antiring(&pixels, w, h, to_w, to_h);
+        pixels = image::RgbaImage::from_raw(to_w, to_h, scaled).expect("four bytes a pixel");
     }
     let mut image = Image::new(
         Extent3d {
@@ -214,6 +216,21 @@ mod tests {
         let (loaded, image) = result.unwrap().unwrap();
         assert_eq!(loaded, requested);
         assert!(image.width().max(image.height()) <= 2);
+    }
+
+    #[test]
+    fn a_large_picture_is_scaled_in_linear_light_and_a_small_one_not_at_all() {
+        let dir = std::env::temp_dir().join(format!("viewer-backdrop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("lines.png");
+        let picture = crate::test_fixtures::checks_and_holes(64);
+        picture.save(&file).unwrap();
+        let [small, whole] =
+            [16, 64].map(|side| read(Some(file.clone()), false, side).unwrap().unwrap().1);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        assert_eq!(whole.data.as_deref(), Some(picture.as_raw().as_slice()));
+        crate::test_fixtures::assert_scaled_in_linear_light(&small.data.unwrap(), 16);
     }
 
     #[test]

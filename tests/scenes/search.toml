@@ -1,0 +1,91 @@
+title = "Search, and stepping through the matches"
+
+[fixture]
+pictures = 12
+
+[[steps]]
+settle = true
+
+[[steps]]
+click = "ToggleSearchPill"
+
+[[steps]]
+click = "FocusSearch"
+
+[[steps]]
+type = "ar"
+
+[[steps]]
+wait = "search.query == 'ar' and search.matches == 4"
+frames = 60
+why = "harbour, orchard, market and quarry, as the letters are typed"
+
+[[steps]]
+capture = "typed"
+
+[[steps]]
+readable = "ToggleSearchPill"
+in = "typed"
+
+[[steps]]
+click = "NextSearchMatch"
+
+[[steps]]
+move = [560, 40]
+why = "Off the panel, so it looks the same in both pictures"
+
+[[steps]]
+settle = true
+
+[[steps]]
+capture = "first"
+
+[[steps]]
+check = "search.current == 0 and selection.pictures == ['harbour.png']"
+
+[[steps]]
+whole = "picture:harbour.png"
+why = "A step brings the match entirely into view"
+
+[[steps]]
+sharp = "picture:harbour.png"
+in = "first"
+
+[[steps]]
+remember = "at_first"
+
+[[steps]]
+click = "NextSearchMatch"
+
+[[steps]]
+settle = true
+
+[[steps]]
+capture = "second"
+
+[[steps]]
+check = "distance(camera.at, at_first.camera.at) > 1"
+why = "A step goes to the match"
+
+[[steps]]
+check = "search.current == 1"
+
+[[steps]]
+click = "PrevSearchMatch"
+
+[[steps]]
+move = [560, 40]
+
+[[steps]]
+settle = true
+
+[[steps]]
+capture = "first-again"
+
+[[steps]]
+check = "search.current == 0"
+
+[[steps]]
+unchanged = ["first", "first-again"]
+within = "picture:harbour.png"
+why = "Stepping back shows the match exactly as before"

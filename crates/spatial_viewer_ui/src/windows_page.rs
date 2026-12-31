@@ -8,10 +8,12 @@ use bevy::prelude::*;
 
 use crate::hud_style::{floating_drop_shadow, Chassis, HudKey, TextRole};
 use crate::menu_style::{
-    key_node, menu_chassis, spawn_key, spawn_key_row, spawn_menu_body, spawn_menu_head,
-    spawn_menu_text, well_row, KeyRow, MenuInk, MenuText, SMALL_KEY_HEIGHT,
+    color_status_lines, key_node, spawn_key, spawn_key_row, spawn_menu_body, spawn_menu_text,
+    well_row, KeyRow, MenuInk, MenuScrollBody, MenuText, StatusInkQuery, StatusLine,
+    SMALL_KEY_HEIGHT,
 };
-use crate::text_field_view::{spawn_text_field_viewport, TextFieldBinding};
+use crate::pause_window::spawn_page;
+use crate::text_field_view::{spawn_text_field, TextField, TextFieldBinding};
 use crate::{
     set_button_color, set_field, set_text_if_neq, Action, ButtonInteractionQuery, ControlBindings,
     PauseMenuState, PauseScreen, TextEntry, TextEntryBox, TextEntryTarget, UiButtonColorQuery,
@@ -41,11 +43,11 @@ pub enum WindowPlacement {
 #[derive(Resource, Default)]
 pub struct WindowPicker {
     entries: Vec<WindowPickerEntry>,
-    status: String,
+    status: StatusLine,
     list_requested: bool,
     placement_requested: Option<(usize, WindowPlacement)>,
     session_supported: bool,
-    session_status: String,
+    session_status: StatusLine,
     session_command: String,
     start_session_requested: bool,
     launch_requested: Option<(String, WindowPlacement)>,
@@ -53,21 +55,30 @@ pub struct WindowPicker {
 
 impl WindowPicker {
     /// Replaces the list, in the order placement requests refer to it.
-    pub fn show(&mut self, entries: Vec<WindowPickerEntry>, status: String) {
+    pub fn show(&mut self, entries: Vec<WindowPickerEntry>, status: impl Into<StatusLine>) {
         self.entries = entries;
-        self.status = status;
+        self.status = status.into();
     }
 
     /// Replaces the line above the list, keeping the list.
-    pub fn set_status(&mut self, status: String) {
-        self.status = status;
+    pub fn set_status(&mut self, status: impl Into<StatusLine>) {
+        self.status = status.into();
     }
 
     /// Configures whether the built-in unprivileged Wayland session bar is
     /// shown and its status line (for example its `WAYLAND_DISPLAY` socket).
-    pub fn set_session_state(&mut self, supported: bool, status: String) {
+    pub fn set_session_state(&mut self, supported: bool, status: impl Into<StatusLine>) {
         self.session_supported = supported;
-        self.session_status = status;
+        self.session_status = status.into();
+    }
+
+    /// How starting the session went: the line that describes it, or an error.
+    pub fn show_session_start(&mut self, started: Result<String, String>) {
+        let status = started.map_or_else(
+            |error| StatusLine::error(format!("Could not start viewer session: {error}")),
+            StatusLine::from,
+        );
+        self.set_session_state(true, status);
     }
 
     /// The screen opened or asked for a fresh list.
@@ -92,34 +103,28 @@ impl WindowPicker {
     }
 }
 
-pub(crate) fn spawn_windows_screen(overlay: &mut ChildSpawnerCommands) {
-    overlay
-        .spawn(menu_chassis(ViewerUiPanel::PauseWindows, 640.0))
-        .with_children(|screen| {
-            spawn_menu_head(screen, "Windows", &[]);
-            spawn_menu_body(screen, PauseScreen::Windows, |body| {
-                spawn_session_bar(body);
-                spawn_menu_text(body, ViewerUiText::WindowListStatus, MenuInk::SECONDARY);
-                body.spawn(Node {
-                    flex_direction: FlexDirection::Column,
-                    row_gap: Val::Px(4.0),
-                    ..default()
-                })
-                .with_children(|rows| {
-                    for row_index in 0..WINDOW_PICKER_ROWS {
-                        spawn_window_row(rows, row_index);
-                    }
-                });
+pub(crate) fn spawn_windows_page(pages: &mut ChildSpawnerCommands) {
+    spawn_page(pages, PauseScreen::Windows, |screen| {
+        spawn_menu_body(screen, MenuScrollBody::Page(PauseScreen::Windows), |body| {
+            spawn_session_bar(body);
+            spawn_menu_text(body, ViewerUiText::WindowListStatus, MenuInk::SECONDARY);
+            body.spawn(Node {
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(4.0),
+                ..default()
+            })
+            .with_children(|rows| {
+                for row_index in 0..WINDOW_PICKER_ROWS {
+                    spawn_window_row(rows, row_index);
+                }
             });
-            spawn_key_row(
-                screen,
-                &[
-                    (ViewerUiButton::PauseBack, "Back"),
-                    (ViewerUiButton::RefreshWindowList, "Refresh"),
-                ],
-                KeyRow::Raised,
-            );
         });
+        spawn_key_row(
+            screen,
+            &[(ViewerUiButton::RefreshWindowList, "Refresh")],
+            KeyRow::Raised,
+        );
+    });
 }
 
 fn spawn_session_bar(parent: &mut ChildSpawnerCommands) {
@@ -142,31 +147,19 @@ fn spawn_session_bar(parent: &mut ChildSpawnerCommands) {
                 MenuText::new(TextRole::Mono, MenuInk::SECONDARY),
                 ViewerUiText::WindowSessionStatus,
             ));
-            bar.spawn((
-                Button,
-                Node {
-                    width: Val::Percent(100.0),
-                    min_height: Val::Px(SMALL_KEY_HEIGHT),
-                    padding: UiRect::horizontal(Val::Px(10.0)),
-                    align_items: AlignItems::Center,
-                    overflow: Overflow::clip(),
-                    ..default()
-                },
-                Chassis::well(),
-                ViewerUiButton::SessionCommandEdit,
-                TextEntryBox(TextEntryTarget::SessionCommand),
-            ))
-            .with_children(|well| {
-                spawn_text_field_viewport(
-                    well,
+            spawn_text_field(
+                bar,
+                TextField::new(
                     TextFieldBinding::Entry(TextEntryTarget::SessionCommand),
-                    (
-                        Text::default(),
-                        MenuText::new(TextRole::Mono, MenuInk::PRIMARY),
-                        ViewerUiText::WindowSessionCommandValue,
-                    ),
-                );
-            });
+                    "Type a command, such as foot, firefox or krita",
+                )
+                .mono(),
+                (
+                    ViewerUiButton::SessionCommandEdit,
+                    TextEntryBox(TextEntryTarget::SessionCommand),
+                ),
+                ViewerUiText::WindowSessionCommandValue,
+            );
             bar.spawn(Node {
                 flex_wrap: FlexWrap::Wrap,
                 column_gap: Val::Px(6.0),
@@ -271,14 +264,21 @@ pub(crate) fn spawn_window_keyboard_hint(parent: &mut ChildSpawnerCommands) {
         ));
 }
 
-/// Opening the screen asks for the list; picking a row closes the menu, so
+/// Opening the page asks for the list; picking a row closes the menu, so
 /// the window is in view as it arrives.
 pub fn handle_window_picker_buttons(
     mut pause_menu: ResMut<PauseMenuState>,
     mut picker: ResMut<WindowPicker>,
     mut text_entry: ResMut<TextEntry>,
+    mut was_open: Local<bool>,
     interaction_query: ButtonInteractionQuery,
 ) {
+    let open = pause_menu.shows(PauseScreen::Windows);
+    let just_opened = open && !*was_open;
+    *was_open = open;
+    if just_opened {
+        picker.list_requested = true;
+    }
     if let Some(typed) = text_entry.text(TextEntryTarget::SessionCommand) {
         picker.session_command = typed.to_owned();
     }
@@ -295,10 +295,6 @@ pub fn handle_window_picker_buttons(
             continue;
         }
         match *button {
-            ViewerUiButton::PauseWindows => {
-                pause_menu.open_windows();
-                picker.list_requested = true;
-            }
             ViewerUiButton::RefreshWindowList => picker.list_requested = true,
             ViewerUiButton::PlaceWindow(row_index, placement)
                 if row_index < picker.entries.len() =>
@@ -343,10 +339,11 @@ pub fn update_window_picker_text(
     mut initialized: Local<bool>,
     mut was_open: Local<bool>,
     mut text_query: UiTextQuery,
+    mut inks: StatusInkQuery,
 ) {
     let open = pause_menu
         .as_deref()
-        .is_none_or(|menu| menu.paused && menu.screen == PauseScreen::Windows);
+        .is_none_or(|menu| menu.shows(PauseScreen::Windows));
     let just_opened = open && !*was_open;
     let hint_changed = window_focus.is_changed() || bindings.is_changed();
     let page_changed = open && (just_opened || picker.is_changed() || text_entry.is_changed());
@@ -357,29 +354,30 @@ pub fn update_window_picker_text(
     *initialized = true;
     *was_open = open;
 
+    if open {
+        color_status_lines(&mut inks, |kind| match kind {
+            ViewerUiText::WindowListStatus => Some(&picker.status),
+            ViewerUiText::WindowSessionStatus => Some(&picker.session_status),
+            _ => None,
+        });
+    }
     let editing_command = text_entry.before_text(TextEntryTarget::SessionCommand);
     for (mut text, text_kind) in &mut text_query {
         match *text_kind {
             ViewerUiText::WindowListStatus if open => {
                 let hidden = picker.entries.len().saturating_sub(WINDOW_PICKER_ROWS);
                 let value = if hidden > 0 {
-                    format!("{} (+{hidden} more not shown)", picker.status)
+                    format!("{} (+{hidden} more not shown)", picker.status.text)
                 } else {
-                    picker.status.clone()
+                    picker.status.text.clone()
                 };
                 set_text_if_neq(&mut text, value);
             }
             ViewerUiText::WindowSessionStatus if open => {
-                set_text_if_neq(&mut text, &picker.session_status);
+                set_text_if_neq(&mut text, &picker.session_status.text);
             }
             ViewerUiText::WindowSessionCommandValue if open => {
-                let value = if let Some(editing) = editing_command {
-                    editing
-                } else if picker.session_command.is_empty() {
-                    "Click to type a command (e.g. foot, firefox, krita)…"
-                } else {
-                    picker.session_command.as_str()
-                };
+                let value = editing_command.unwrap_or(&picker.session_command);
                 set_text_if_neq(&mut text, value);
             }
             ViewerUiText::WindowRowTitle(row_index) if open => {
@@ -424,7 +422,7 @@ pub fn update_window_picker_panels(
     mut was_open: Local<bool>,
     mut panel_query: UiPanelQuery,
 ) {
-    let open = pause_menu.paused && pause_menu.screen == PauseScreen::Windows;
+    let open = pause_menu.shows(PauseScreen::Windows);
     let open_edge = open != *was_open;
     let changed =
         pause_menu.is_changed() || window_focus.is_changed() || (open && picker.is_changed());
@@ -436,9 +434,6 @@ pub fn update_window_picker_panels(
 
     for (mut node, panel) in &mut panel_query {
         match *panel {
-            ViewerUiPanel::PauseWindows => {
-                set_field(&mut node, |node| &mut node.display, crate::display_if(open));
-            }
             ViewerUiPanel::WindowSessionBar if open => {
                 set_field(
                     &mut node,
@@ -479,8 +474,7 @@ pub fn update_window_picker_button_colors(
     for (button, interaction, color) in &mut button_query {
         if matches!(
             button,
-            ViewerUiButton::PauseWindows
-                | ViewerUiButton::RefreshWindowList
+            ViewerUiButton::RefreshWindowList
                 | ViewerUiButton::PlaceWindow(..)
                 | ViewerUiButton::LaunchSessionApp(..)
                 | ViewerUiButton::StartWindowSession
@@ -510,6 +504,17 @@ mod tests {
     }
 
     #[test]
+    fn a_session_that_starts_after_all_takes_the_error_away() {
+        let mut picker = WindowPicker::default();
+        picker.show(Vec::new(), "No windows");
+        picker.show_session_start(Err("no display".to_owned()));
+        assert!(picker.session_status.is_error);
+        picker.show_session_start(Ok("Viewer session: wayland-2".to_owned()));
+        assert_eq!(picker.session_status, "Viewer session: wayland-2".into());
+        assert_eq!(picker.status, "No windows".into());
+    }
+
+    #[test]
     fn requests_are_taken_once() {
         let mut picker = WindowPicker {
             list_requested: true,
@@ -533,6 +538,26 @@ mod tests {
             Some(("foot".to_owned(), WindowPlacement::AddToScreen))
         );
         assert_eq!(picker.take_launch_request(), None);
+    }
+
+    #[test]
+    fn the_list_is_asked_for_each_time_the_page_opens() {
+        let mut app = App::new();
+        app.init_resource::<PauseMenuState>()
+            .init_resource::<WindowPicker>()
+            .init_resource::<TextEntry>()
+            .add_systems(Update, handle_window_picker_buttons);
+        let mut asked = |change: fn(&mut PauseMenuState)| {
+            change(&mut app.world_mut().resource_mut::<PauseMenuState>());
+            app.update();
+            let mut picker = app.world_mut().resource_mut::<WindowPicker>();
+            picker.take_list_request()
+        };
+        assert!(!asked(|menu| menu.open_page(PauseScreen::Scenery)));
+        assert!(asked(|menu| menu.open_page(PauseScreen::Windows)));
+        assert!(!asked(|_| {}), "once");
+        assert!(!asked(PauseMenuState::escape_pressed));
+        assert!(asked(PauseMenuState::escape_pressed), "the page used last");
     }
 
     #[test]

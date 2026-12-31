@@ -278,12 +278,12 @@ fn image_problem(error: &anyhow::Error, path: &Path, name: &str) -> Reason {
                 (UnsupportedErrorKind::Format(_), Some(format)) => Reason::new(
                     format!("{format} files are not supported"),
                     format!(
-                        "The viewer opens PNG, JPEG, WebP and BMP images, but not {format} files."
+                        "The viewer opens PNG, JPEG, WebP, BMP and GIF images, but not {format} files."
                     ),
                 ),
                 (UnsupportedErrorKind::Format(_), None) => Reason::new(
                     "File type is not supported",
-                    "The viewer opens PNG, JPEG, WebP and BMP images. This is another type of file.",
+                    "The viewer opens PNG, JPEG, WebP, BMP and GIF images. This is another type of file.",
                 ),
                 (_, format) => {
                     let format = format.unwrap_or_else(|| name.to_owned());
@@ -633,7 +633,12 @@ mod tests {
             (
                 "moving.gif",
                 Some(b"GIF89a\x01\0\x01\0\0\0\0;"),
-                "GIF files are not supported",
+                "Image is damaged or incomplete",
+            ),
+            (
+                "scan.tiff",
+                Some(b"II*\0\x08\0\0\0"),
+                "TIFF files are not supported",
             ),
             (
                 "scan.heic",

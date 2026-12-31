@@ -88,8 +88,9 @@ fn basalt_tungsten() -> Theme {
         ink: InkTokens {
             primary: ink,
             secondary: hex(0x8f949f),
-            // Raised from the prototype's #5b5f69 to meet 3:1 contrast.
-            muted: hex(0x777c87),
+            // Raised from the prototype's #5b5f69 to meet 4.5:1 in cards and
+            // wells, and 3:1 on the chassis.
+            muted: hex(0x7a7f8a),
             disabled: hex(0x5b5f69),
             inverse: hex(0x20160d),
         },

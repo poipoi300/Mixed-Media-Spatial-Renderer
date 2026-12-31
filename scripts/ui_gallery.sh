@@ -3,12 +3,13 @@
 # headless sway compositor so it never touches the user's live desktop or audio.
 #
 # Usage:
-#   ./scripts/ui_gallery.sh [--bin <path>] [--out <dir>] [--res WxH]
+#   ./scripts/ui_gallery.sh [--bin <path>] [--out <dir>] [--res WxH] [--scale N]
 #
 # Defaults:
 #   --bin  builds and runs `spatial_viewer` from `target/debug/spatial_viewer`
 #   --out  `target/ui-gallery`
-#   --res  `1600x1000`
+#   --res  `1600x1000`, in physical pixels
+#   --scale  `1`, the display's scale
 #
 # Exit codes:
 #   0   gallery captured and verified
@@ -20,6 +21,7 @@ VIEWER_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 BIN=""
 OUT_DIR="$VIEWER_ROOT/target/ui-gallery"
 RES="1600x1000"
+SCALE="1"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -35,8 +37,12 @@ while [[ $# -gt 0 ]]; do
       RES="$2"
       shift 2
       ;;
+    --scale)
+      SCALE="$2"
+      shift 2
+      ;;
     -h|--help)
-      sed -n '2,15p' "$0"
+      sed -n '2,16p' "$0"
       exit 0
       ;;
     *)
@@ -112,7 +118,7 @@ fi
 
 cat >"$RT_DIR/sway.conf" <<EOF
 xwayland disable
-output HEADLESS-1 mode $RES
+output HEADLESS-1 mode $RES scale $SCALE
 default_border none
 for_window [app_id=".*"] fullscreen enable
 EOF

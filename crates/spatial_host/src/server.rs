@@ -291,6 +291,45 @@ impl Host {
         &self.scheduler
     }
 
+    #[doc(hidden)]
+    pub fn discovery_lease_waiters(&self) -> usize {
+        self.sessions.discovery().lease_waiters()
+    }
+
+    #[doc(hidden)]
+    pub fn discovery_scores_finished(&self) -> usize {
+        self.sessions.discovery().scores_finished()
+    }
+
+    #[doc(hidden)]
+    pub fn discovery_score_rpc_timeouts(&self) -> usize {
+        self.sessions.discovery().score_rpc_timeouts()
+    }
+
+    #[doc(hidden)]
+    pub fn has_resource_waiter(&self, plugin_id: &str) -> bool {
+        self.scheduler.has_resource_waiter(plugin_id)
+    }
+
+    #[doc(hidden)]
+    pub fn set_session_dwell_manual_debounce(
+        &self,
+        session_id: &str,
+        debounce: Duration,
+    ) -> Result<()> {
+        self.sessions
+            .set_dwell_manual_debounce(session_id, debounce)
+    }
+
+    #[doc(hidden)]
+    pub fn session_dwell_plugin_state(
+        &self,
+        session_id: &str,
+        plugin_id: &str,
+    ) -> Result<(bool, usize)> {
+        self.sessions.dwell_plugin_state(session_id, plugin_id)
+    }
+
     pub fn serve(self: Arc<Self>, server: &Server, listen: SocketAddr) {
         for request in server.incoming_requests() {
             let host = Arc::clone(&self);

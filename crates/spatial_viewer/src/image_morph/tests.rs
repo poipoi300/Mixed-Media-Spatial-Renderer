@@ -3,20 +3,18 @@ use std::{collections::HashMap, path::Path, sync::Arc, time::Instant};
 use bevy::{ecs::system::RunSystemOnce, time::TimeUpdateStrategy};
 use image::{Rgba, RgbaImage};
 use spatial_api::{
-    PluginRuntimeKind, PointStatus, ViewerModuleDescriptor, ViewerModuleLimits, ViewerSurfaceKind,
+    PluginRuntimeKind, ViewerModuleDescriptor, ViewerModuleLimits, ViewerSurfaceKind,
 };
 use spatial_morph::{Target, THUMBNAIL_CELLS};
 use spatial_viewer_sandbox::{ModuleKey, ModuleStatus};
 use spatial_viewer_ui::{
-    ControlBindings, ControlInputState, ControlPanelState, HudVisibility, PauseMenuState,
-    PluginUiEvent, PluginUiEvents, PluginUiNode, PluginUiSurfaces, PluginUiWidget, PluginsPanel,
-    TextEntry, TypingFocus, UiInputCapture, ViewerNotices,
+    PauseMenuState, PluginUiEvent, PluginUiEvents, PluginUiNode, PluginUiSurfaces, PluginUiWidget,
 };
 
 use super::*;
 use crate::{
-    fit_view::CameraFlight, folders::BillboardHover, image_loading::make_test_resident,
-    viewer_plugins::ViewerPluginsPlugin, BILLBOARD_WORLD_SIZE,
+    fit_view::CameraFlight, image_loading::make_test_resident, viewer_plugins::ViewerPluginsPlugin,
+    BILLBOARD_WORLD_SIZE,
 };
 
 const USE_SELECTED_BUTTON: &str = "10";
@@ -62,30 +60,15 @@ fn noise(seed: usize) -> f32 {
 }
 
 pub(crate) fn scattered(count: usize) -> Vec<BillboardPoint> {
-    (0..count)
-        .map(|index| BillboardPoint {
-            semantic_target_eligible: false,
-            image_id: index + 1,
-            point_key: Some(format!("key-{index}").into()),
-            status: PointStatus::Ready,
-            path: format!("/pictures/{index}.png").into(),
-            display_face_path: Some(format!("/pictures/{index}.png").into()),
-            position: (Vec3::new(noise(index * 3), noise(index * 3 + 1), noise(index * 3 + 2))
-                - 0.5)
-                * 60.0,
-            metric_position: None,
-            scale: 1.0,
-            score: None,
-            is_query: false,
-            is_video: false,
-            duration_seconds: None,
-            source_size: Some(UVec2::new(300, 400)),
-            coordinate_labels: [None, None, None],
-            media_rev: 0,
-            primary_rev: 0,
-            tile: None,
-        })
-        .collect()
+    crate::test_fixtures::points(count, |index, point| {
+        let path: Arc<str> = format!("/pictures/{index}.png").into();
+        point.point_key = Some(format!("key-{index}").into());
+        point.path = path.clone();
+        point.display_face_path = Some(path);
+        point.position =
+            (Vec3::new(noise(index * 3), noise(index * 3 + 1), noise(index * 3 + 2)) - 0.5) * 60.0;
+        point.source_size = Some(UVec2::new(300, 400));
+    })
 }
 
 fn viewpoint(position: Vec3) -> Viewpoint {
@@ -131,7 +114,10 @@ fn running(points: &[BillboardPoint], from: Vec3) -> (Run, Thumbnails) {
 fn play(run: &mut Run, thumbnails: &Thumbnails, mut each_frame: impl FnMut(&Run)) {
     let started = Instant::now();
     while run.stage().is_some() || run.is_moving() {
-        assert!(started.elapsed().as_secs() < 120, "the morph never ends");
+        assert!(
+            started.elapsed() < crate::test_fixtures::TEST_HANG_TIMEOUT,
+            "the morph never ends"
+        );
         run.exchange(1.0 / 60.0, thumbnails);
         run.advance(1.0 / 60.0);
         each_frame(run);
@@ -298,21 +284,21 @@ fn a_new_layout_changes_where_items_return_to() {
     // One item moves, another goes, one comes and all are renumbered.
     let mut laid_out: Vec<BillboardPoint> = points
         .iter()
-        .map(|point| BillboardPoint {
-            image_id: point.image_id + 1000,
-            ..point.clone()
+        .map(|point| {
+            crate::test_fixtures::clone_point(point, |next| {
+                next.image_id = point.image_id + 1000;
+            })
         })
         .collect();
     run.adopt(&laid_out, 1);
     assert_eq!(run.likeness, likeness, "the picture is still the same");
     laid_out[1].position = Vec3::new(5.0, 6.0, 7.0);
     laid_out.remove(0);
-    laid_out.push(BillboardPoint {
-        image_id: 1,
-        point_key: Some("new".into()),
-        position: Vec3::splat(9.0),
-        ..points[0].clone()
-    });
+    laid_out.push(crate::test_fixtures::clone_point(&points[0], |next| {
+        next.image_id = 1;
+        next.point_key = Some("new".into());
+        next.position = Vec3::splat(9.0);
+    }));
     assert!(!run.shows(&laid_out, 1));
     run.adopt(&laid_out, 2);
     assert!(run.shows(&laid_out, 2));
@@ -381,13 +367,13 @@ fn a_ray_hits_the_nearest_item_whether_or_not_it_is_loaded() {
                 depth(left).total_cmp(&depth(right))
             })
             .map(|point| point.image_id);
-        let hit = morph.nearest_hit(camera.translation, direction);
+        let hit = morph.nearest_hit(camera.translation, direction, None);
         assert_eq!(hit.map(|hit| hit.image_id), expected);
         hits += usize::from(expected.is_some());
         blocked += usize::from(expected.is_some_and(|hit| hit != aimed_at.image_id));
     }
     assert!(hits > 100 && hits < 400 && blocked > 10, "{hits} {blocked}");
-    let away = morph.nearest_hit(camera.translation, camera.back().into());
+    let away = morph.nearest_hit(camera.translation, camera.back().into(), None);
     assert!(away.is_none());
 }
 
@@ -461,75 +447,43 @@ fn app_with_plugin(folder: &Folder) -> (App, ModuleKey) {
         point.path = file.to_string_lossy().into();
         point.display_face_path = Some(point.path.clone());
     }
-    let mut scene = crate::tests::test_scene();
+    let mut scene = crate::test_fixtures::empty_scene();
     scene.image_points = points.clone();
 
-    let mut app = App::new();
-    app.add_plugins(MinimalPlugins)
-        .insert_resource(TimeUpdateStrategy::ManualDuration(
-            std::time::Duration::from_millis(64),
-        ))
-        .add_message::<bevy::input::mouse::MouseWheel>()
-        .add_message::<crate::billboard_menu::WorldRightClick>()
-        .init_resource::<ButtonInput<KeyCode>>()
-        .init_resource::<ButtonInput<MouseButton>>()
-        .init_resource::<ControlBindings>()
-        .init_resource::<ControlInputState>()
-        .init_resource::<TypingFocus>()
-        .init_resource::<UiInputCapture>()
-        .init_resource::<Assets<Image>>()
-        .init_resource::<Assets<Mesh>>()
-        .init_resource::<Assets<StandardMaterial>>()
-        .init_resource::<Assets<MosaicMaterial>>()
-        .init_resource::<Assets<ShaderStorageBuffer>>()
-        .init_resource::<Mosaic>()
-        .init_resource::<ViewBounds>()
-        .init_resource::<PauseMenuState>()
-        .insert_resource(crate::audio_stream::AudioPlaybackState::without_output())
-        .insert_resource(crate::media_settings::MediaSettings::in_memory())
-        .insert_resource(spatial_viewer_ui::AudioSettings::with_volume(1.0))
-        .init_resource::<HudVisibility>()
-        .init_resource::<PluginsPanel>()
-        .init_resource::<ViewerNotices>()
-        .init_resource::<CameraFlight>()
-        .init_resource::<BillboardHover>()
-        .init_resource::<SelectionState>()
-        .init_resource::<TextEntry>()
-        .insert_resource(ClearColor(Color::BLACK))
-        .insert_resource(ImagePointIndex::new(&points))
-        .insert_resource(NavigationTargets::from_positions([]))
-        .insert_resource(ControlPanelState::new(Default::default()))
-        .insert_resource(BillboardFacingSettings {
-            axis: BillboardFacingAxis::All,
-        })
-        .insert_resource({
-            let loading = ImageLoadingState::new(points.clone(), 1 << 30, 1, 0);
-            let mut tiers = BillboardTierStore::default();
-            tiers.rebuild_for_points(&points, loading.any_scored(), |point| {
-                loading.point_texture_bytes(point)
-            });
-            tiers
-        })
-        .insert_resource(ImageLoadingState::new(points, 1 << 30, 1, 0))
-        .insert_resource(scene)
-        .add_plugins(ViewerPluginsPlugin::headless_sync());
+    let mut app = crate::test_fixtures::scene_app_with(scene);
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(64),
+    ))
+    .init_resource::<Assets<MosaicMaterial>>()
+    .init_resource::<Assets<ShaderStorageBuffer>>()
+    .init_resource::<Mosaic>()
+    .insert_resource(crate::audio_stream::AudioPlaybackState::without_output())
+    .insert_resource(spatial_viewer_ui::AudioSettings::with_volume(1.0))
+    .insert_resource(ClearColor(Color::BLACK))
+    .insert_resource({
+        let loading = ImageLoadingState::new(points.clone(), 1 << 30, 1, 0);
+        let mut tiers = BillboardTierStore::default();
+        tiers.rebuild_for_points(&points, loading.any_scored(), |point| {
+            loading.point_texture_bytes(point)
+        });
+        tiers
+    })
+    .insert_resource(ImageLoadingState::new(points, 1 << 30, 1, 0))
+    .add_plugins((
+        crate::scene_pointer::ScenePointerPlugin,
+        ViewerPluginsPlugin::headless_sync(),
+    ));
     add_systems(&mut app);
     app.world_mut().resource_mut::<ImageMorph>().thumbnails =
         Thumbnails::with_cache_file(folder.0.join("thumbnails.bin"));
-    app.world_mut().spawn((
-        FlyCamera {
-            yaw: 0.0,
-            pitch: 0.0,
-            sensitivity: 0.002,
-            velocity: Vec3::ZERO,
-            velocity_response: 6.5,
-        },
+    crate::test_fixtures::camera_at(
         Transform::from_xyz(0.0, 8.0, 90.0).looking_at(Vec3::ZERO, Vec3::Y),
-        Projection::Perspective(PerspectiveProjection {
-            aspect_ratio: 16.0 / 9.0,
-            ..default()
-        }),
-    ));
+    )
+    .with_perspective(PerspectiveProjection {
+        aspect_ratio: 16.0 / 9.0,
+        ..default()
+    })
+    .spawn(app.world_mut());
 
     let wasm = std::fs::read(
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -553,15 +507,9 @@ fn app_with_plugin(folder: &Folder) -> (App, ModuleKey) {
 }
 
 fn update_until(app: &mut App, what: &str, done: impl Fn(&ImageMorph) -> bool) {
-    let started = Instant::now();
-    loop {
-        app.update();
-        if done(app.world().resource::<ImageMorph>()) {
-            return;
-        }
-        assert!(started.elapsed().as_secs() < 120, "never happened: {what}");
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    crate::test_fixtures::advance_frames_until(app, what, |app| {
+        done(app.world().resource::<ImageMorph>())
+    });
 }
 
 fn click(app: &mut App, key: &ModuleKey, button: &str) {
@@ -707,6 +655,8 @@ fn navigation_follows_what_is_shown(app: &mut App) {
     app.world_mut()
         .run_system_once(crate::teleport_on_arrow_keys)
         .unwrap();
+    // The step replaces the flight, which would carry the camera on.
+    assert!(!app.world().resource::<CameraFlight>().is_active());
     let step = camera(app).translation - before.translation;
     let focus = before.translation + before.forward() * BILLBOARD_WORLD_SIZE * 1.5;
     let nearest = |to: Vec3| {
@@ -752,12 +702,13 @@ fn reaches_picture(app: &mut App, image_id: usize, aside: Vec2) -> bool {
             move |billboards: Query<(&MediaBillboard, &GlobalTransform, &Visibility)>,
                   morph: Res<ImageMorph>| {
                 let mut depth = 0.0;
-                while let Some(hit) = crate::manual_spacing::nearest_picture_hit(
+                while let Some(hit) = crate::scene_pointer::nearest_picture_hit(
                     origin + place.forward() * depth,
                     *place.forward(),
                     BILLBOARD_WORLD_SIZE,
                     &billboards,
-                    &morph,
+                    Some(&morph),
+                    None,
                 ) {
                     depth += hit.distance;
                     if hit.image_id == image_id || depth > 0.1 {
@@ -1015,10 +966,9 @@ fn a_morph_follows_the_catalog_and_ends_with_it() {
 
     // New metadata for an item does not send the loader to the layout's place.
     let point = app.world().resource::<ExplorerScene>().image_points[11].clone();
-    let next = BillboardPoint {
-        coordinate_labels: [Some("new".into()), None, None],
-        ..point.clone()
-    };
+    let next = crate::test_fixtures::clone_point(&point, |next| {
+        next.coordinate_labels = [Some("new".into()), None, None];
+    });
     app.world_mut()
         .resource_mut::<ImageLoadingState>()
         .patch_point_metadata(&point, &next);
@@ -1027,10 +977,10 @@ fn a_morph_follows_the_catalog_and_ends_with_it() {
     // Nothing of what was morphed is left in another catalog.
     let others: Vec<BillboardPoint> = scattered(5)
         .into_iter()
-        .map(|point| BillboardPoint {
-            image_id: point.image_id + 1000,
-            point_key: Some(format!("other-{}", point.image_id).into()),
-            ..point
+        .map(|mut point| {
+            point.image_id += 1000;
+            point.point_key = Some(format!("other-{}", point.image_id - 1000).into());
+            point
         })
         .collect();
     let mut scene = app.world_mut().resource_mut::<ExplorerScene>();
@@ -1044,6 +994,53 @@ fn a_morph_follows_the_catalog_and_ends_with_it() {
     assert!(!in_flight(&mut app));
     assert!(!app.world().resource::<ImageMorph>().is_displacing());
     assert_eq!(loader_places(&app), catalog_places(&app));
+}
+
+#[test]
+fn search_outlines_and_hover_follow_items_through_a_morph() {
+    use crate::hover_growth::HoverGrowth;
+    use crate::search_outline::tests::{add_outlines, framed, search_pictures};
+
+    let folder = Folder(std::env::temp_dir().join(format!("morph_search_{}", std::process::id())));
+    let (mut app, key) = app_with_plugin(&folder);
+    add_outlines(&mut app);
+    let ids: Vec<usize> = catalog_places(&app).into_keys().collect();
+    search_pictures(&mut app, ids.iter().copied());
+    app.update();
+    let outlined = |app: &App| -> HashMap<usize, Vec3> {
+        let framed = framed(app).into_iter();
+        framed.map(|(id, (center, _))| (id, center)).collect()
+    };
+    assert_eq!(outlined(&app), catalog_places(&app));
+    start_with_last_item(&mut app, &key);
+    for _ in 0..5 {
+        app.update();
+        if app.world().resource::<ImageMorph>().is_displacing() {
+            assert_eq!(outlined(&app), shown_places(&app));
+        }
+    }
+    update_until(&mut app, "a finished morph", |morph| {
+        morph.activity() == MorphActivity::Holding
+    });
+    assert_eq!(outlined(&app), shown_places(&app));
+
+    // Under the pointer an item is as large as it is drawn, and any other one
+    // its own size.
+    let world = app.world();
+    let morph = world.resource::<ImageMorph>();
+    let (id, place) = morph.shown().next().unwrap();
+    let half = morph.half_extent_of(id).unwrap();
+    let (camera, facing) = morph.turned.as_ref().unwrap();
+    let mut pose = Transform::from_translation(place);
+    face_camera(&mut pose, camera, facing);
+    let beside = pose.transform_point(Vec3::new(half.x * 1.05, 0.0, 0.01));
+    let toward = *pose.forward();
+    let is_hit = |hovered| {
+        let growth = HoverGrowth::grown(id, 1.1, hovered);
+        let hit = morph.nearest_hit(beside, toward, Some(&growth));
+        hit.is_some_and(|hit| hit.image_id == id && hit.distance < 0.1)
+    };
+    assert!(is_hit(true) && !is_hit(false));
 }
 
 #[test]
@@ -1120,10 +1117,9 @@ fn the_layout_comes_back_when_the_plugin_goes_away() {
 
     // A picture that cannot be read is reported without where it is.
     let mut target = app.world().resource::<ExplorerScene>().image_points[240].clone();
-    let missing = BillboardPoint {
-        display_face_path: Some("/secret/place/missing.png".into()),
-        ..target.clone()
-    };
+    let missing = crate::test_fixtures::clone_point(&target, |next| {
+        next.display_face_path = Some("/secret/place/missing.png".into());
+    });
     let mut morph = app.world_mut().resource_mut::<ImageMorph>();
     morph.use_item(Some(&missing));
     update_until(&mut app, "an error", |morph| {
@@ -1194,11 +1190,10 @@ fn landed_morph_updates_tier_store_positions_and_metadata_patch_preserves_them()
     // in BOTH `ImageLoadingState` and `BillboardTierStore`.
     let prev = app.world().resource::<ExplorerScene>().image_points[11].clone();
     assert_eq!(prev.position, homes[&prev.image_id]);
-    let next = BillboardPoint {
-        score: Some(0.95),
-        coordinate_labels: [Some("patched".into()), None, None],
-        ..prev.clone()
-    };
+    let next = crate::test_fixtures::clone_point(&prev, |next| {
+        next.score = Some(0.95);
+        next.coordinate_labels = [Some("patched".into()), None, None];
+    });
     {
         let world = app.world_mut();
         let mut queue = bevy::ecs::world::CommandQueue::default();
@@ -1268,7 +1263,7 @@ file movie.mp4
     .unwrap();
     assert!(crate::media_probe::probe_video_target(&movie).is_ok());
     assert!(crate::media_probe::probe_video_target(&list).is_err());
-    assert!(crate::media_decode::single_video_preview(&list, 128).is_err());
+    assert!(crate::media_decode::single_video_preview(&list, 128, None).is_err());
 }
 
 #[test]
@@ -1345,7 +1340,7 @@ fn video_plays_every_frame_in_the_live_view_and_restores_the_layout() {
         if seen.last() != Some(&number) {
             seen.push(number);
         }
-        assert!(started.elapsed().as_secs() < 10);
+        assert!(started.elapsed() < crate::test_fixtures::TEST_HANG_TIMEOUT);
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     assert_eq!(seen, [1, 2, 3, 4, 5]);

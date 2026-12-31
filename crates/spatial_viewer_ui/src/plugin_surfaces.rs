@@ -18,27 +18,31 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use bevy::ecs::system::SystemParam;
-use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
+use bevy::input::mouse::MouseWheel;
 use bevy::prelude::*;
 use bevy::ui::widget::NodeImageMode;
 use bevy::ui::{FocusPolicy, RelativeCursorPosition};
 use bevy::window::PrimaryWindow;
 use spatial_theme::{Gradient, Rgba, Theme};
 
-use crate::hud_chrome::READOUT_WIDTH;
+use crate::ellipsize::{ellipsize_with, EllipsisMode};
+use crate::hud_chrome::{spawn_expand_arrow, ExpandArrowTarget, READOUT_WIDTH};
 use crate::hud_frame::{
     hud_dock_rect, hud_gizmo_rect, hud_safe_frame, pause_menu_captures_input, HUD_GAP, HUD_INSET,
 };
 use crate::hud_style::{
     chassis_drop_shadow, set_slider_fraction, ui_color, Chassis, DotMatrix, HudFonts,
-    HudInteraction, HudKey, HudKeyLabel, HudTheme, HudToggle, TextRole,
+    HudInteraction, HudKey, HudKeyLabel, HudSegmented, HudTheme, HudToggle, TextRole,
 };
 use crate::input_bindings::{PluginKeyboardFocus, UiPointerInput};
+use crate::kit::{fixed_choice, segment_node, switch, track_node, FitText, KeySize, SwitchSize};
 use crate::text_entry::{
     ActivePluginTextInput, PluginTextEntryBox, TextEntry, TextEntryBox, TextEntryTarget,
     MAX_PLUGIN_SURFACE_CHARS,
 };
-use crate::text_field_view::{spawn_text_field_viewport, TextFieldBinding};
+use crate::text_field_view::{
+    spawn_text_field, TextField, TextFieldBinding, TextFieldEntities, TextFieldViewport,
+};
 use crate::{
     cursor_fraction, display_if, set_field, HudVisibility, PauseMenuState, UiInputCapture,
     ViewerUiPanel, PLUGIN_HUD_Z_INDEX,
@@ -394,7 +398,7 @@ impl PluginUiPanelSpec {
         } else {
             alias
         };
-        let title = sanitize_single_line(&self.title, MAX_LABEL_CHARS);
+        let title = single_line_label(&self.title);
         if title.is_empty() || title.eq_ignore_ascii_case(&alias) {
             format!("Plugin \u{00b7} {alias}")
         } else {
@@ -469,6 +473,13 @@ impl PluginUiSurfaces {
             Some(&collapsed) => !collapsed,
             None => spec.expanded,
         }
+    }
+
+    /// Whether `module_key` has a panel and its body is expanded.
+    pub(crate) fn is_expanded(&self, module_key: &str) -> bool {
+        self.panels
+            .get(module_key)
+            .is_some_and(|spec| self.is_panel_expanded(spec))
     }
 
     /// Toggles the host-owned collapse override for `module_key`.
@@ -706,6 +717,15 @@ fn sanitize_single_line(input: &str, max_chars: usize) -> String {
         out.push(ch);
     }
     out.trim().to_owned()
+}
+
+/// `input` as a label: one line, cut between characters as people see them,
+/// with an ellipsis, when it is too long.
+fn single_line_label(input: &str) -> String {
+    // Enough over the limit to tell that it is.
+    let line = sanitize_single_line(input, 2 * MAX_LABEL_CHARS);
+    let count = |text: &str| text.chars().count() as f32;
+    ellipsize_with(&line, MAX_LABEL_CHARS as f32, EllipsisMode::End, count).0
 }
 
 fn is_forbidden_char(ch: char) -> bool {
@@ -963,7 +983,6 @@ pub struct PluginTextInputControl {
     module_key: String,
     node_id: String,
     value: String,
-    placeholder: String,
     max_len: u32,
     enabled: bool,
 }
@@ -1234,7 +1253,6 @@ struct SpawnedNodeRecord {
 struct SpawnedPanelRecord {
     root: Entity,
     header_text: Entity,
-    collapse_label: Entity,
     body: Entity,
     anchor: PluginPanelAnchor,
     spec: PluginUiPanelSpec,
@@ -1287,7 +1305,9 @@ impl Plugin for PluginSurfacesPlugin {
             .init_resource::<PluginUiRuntimeState>()
             .add_systems(
                 PreUpdate,
-                update_plugin_surface_pointer_capture.after(crate::update_ui_input_capture),
+                update_plugin_surface_pointer_capture
+                    .in_set(crate::UiInputCaptureSystems)
+                    .after(crate::update_ui_input_capture),
             )
             .add_systems(
                 Update,
@@ -1629,6 +1649,7 @@ pub struct PluginPatchQueries<'w, 's> {
     button_controls_q: Query<'w, 's, &'static mut PluginButtonControl>,
     select_controls_q: Query<'w, 's, &'static mut PluginSelectControl>,
     text_input_controls_q: Query<'w, 's, &'static mut PluginTextInputControl>,
+    text_fields_q: Query<'w, 's, &'static mut TextFieldViewport>,
     canvases_q: Query<'w, 's, &'static mut PluginPixelCanvas>,
     backgrounds_q: Query<'w, 's, &'static mut BackgroundColor>,
     borders_q: Query<'w, 's, &'static mut BorderColor>,
@@ -1817,12 +1838,6 @@ pub fn sync_plugin_ui_surfaces(
                     resolved_theme,
                 );
                 color.set_if_neq(TextColor(ui_color(ink)));
-            }
-            if let Ok((mut text, _, _)) = patch.texts_q.get_mut(record.collapse_label) {
-                let glyph = if expanded { "\u{2212}" } else { "+" };
-                if text.0 != glyph {
-                    text.0 = glyph.to_owned();
-                }
             }
 
             patch_node_in_place(
@@ -2013,13 +2028,7 @@ pub fn handle_plugin_ui_interactions(
 ) {
     let has_right_click = right_clicks.read().count() > 0
         && !capture.as_deref().is_some_and(|cap| cap.context_menu_open);
-    let wheel_delta: f32 = wheel
-        .read()
-        .map(|ev| match ev.unit {
-            MouseScrollUnit::Line => ev.y,
-            MouseScrollUnit::Pixel => ev.y / 28.0,
-        })
-        .sum();
+    let wheel_delta: f32 = wheel.read().map(crate::wheel_notches).sum();
 
     if plugin_hud_suspended(pause_menu.as_deref(), capture.as_deref(), hud.as_deref()) {
         if let Some(cap) = capture.as_deref_mut() {
@@ -2030,11 +2039,14 @@ pub fn handle_plugin_ui_interactions(
 
     let left_just_pressed = pointer.primary_just_pressed();
     let left_just_released = pointer.primary_just_released();
+    let scene_holds_pointer = capture
+        .as_deref()
+        .is_some_and(|capture| capture.scene_holds_pointer);
 
     // Report pointer ownership across panels, canvases, and every child interactive widget.
     // Preserve 3D plugin surface pointer capture set during `PreUpdate`
     // (`update_plugin_surface_pointer_capture` resets it fresh each frame before
-    // `track_plugin_3d_pointer` runs).
+    // the scene's pointer is resolved).
     let over_plugin_surface = widgets
         .interactive
         .iter()
@@ -2314,7 +2326,8 @@ pub fn handle_plugin_ui_interactions(
             .map(|p| Vec2::new(p.x.clamp(0.0, 1.0), p.y.clamp(0.0, 1.0)));
         // Rely strictly on `Interaction` so higher-Z `FocusPolicy::Block` occluders
         // and hidden HUD layers cannot leak pointer or scroll events into a canvas.
-        let hovered = *interaction != Interaction::None;
+        // What is dragged from the scene over it keeps the pointer.
+        let hovered = *interaction != Interaction::None && !scene_holds_pointer;
         let canvas_key = (
             canvas.module_key.clone(),
             canvas.node_id.clone(),
@@ -2453,20 +2466,15 @@ pub fn handle_plugin_ui_interactions(
     }
 }
 
-/// Renders the live [`TextEntry`] buffer (with a trailing `|` caret) into the
-/// active plugin `TextInput` node each frame, and restores resting value or
-/// placeholder text immediately on blur/cancel/submit.
+/// Puts the resting value back into a plugin `TextInput` the moment its edit
+/// ends. While it is edited, `sync_text_field_views` shows the live text.
 pub fn sync_active_plugin_text_display(
-    theme: Option<Res<HudTheme>>,
     text_entry: Option<Res<TextEntry>>,
     active_text: Option<Res<ActivePluginTextInput>>,
     mut runtime: ResMut<PluginUiRuntimeState>,
     controls_q: Query<&PluginTextInputControl>,
-    mut texts_q: Query<(&mut Text, &mut TextColor)>,
+    mut texts_q: Query<&mut Text>,
 ) {
-    let default_theme = Theme::default();
-    let resolved_theme: &Theme = theme.as_deref().map_or(&default_theme, |t| &t.0);
-
     let live_owner = active_text
         .as_deref()
         .and_then(|active| active.0.clone())
@@ -2475,67 +2483,23 @@ pub fn sync_active_plugin_text_display(
                 .as_deref()
                 .is_some_and(|entry| entry.text(TextEntryTarget::PluginSurface).is_some())
         });
-
-    if runtime.displayed_text_owner != live_owner {
-        if let Some((prev_mod, prev_node)) = runtime.displayed_text_owner.take() {
-            if let Some(record) = runtime
-                .panels
-                .get(&prev_mod)
-                .and_then(|panel| panel.nodes.get(&prev_node))
-            {
-                if let NodePartEntities::TextInput { button, text } = record.parts {
-                    if let (Ok(ctrl), Ok((mut t, mut c))) =
-                        (controls_q.get(button), texts_q.get_mut(text))
-                    {
-                        let shown = if ctrl.value.is_empty() {
-                            ctrl.placeholder.clone()
-                        } else {
-                            ctrl.value.clone()
-                        };
-                        if t.0 != shown {
-                            t.0 = shown;
-                        }
-                        let tone = if ctrl.value.is_empty() {
-                            PluginUiTone::Muted
-                        } else {
-                            PluginUiTone::Primary
-                        };
-                        let ink = resolve_tone_color(tone, record.surface, resolved_theme);
-                        c.set_if_neq(TextColor(ui_color(ink)));
-                    }
-                }
-            }
-        }
+    if runtime.displayed_text_owner == live_owner {
+        return;
     }
-
-    if let Some((module_key, node_id)) = live_owner {
-        if let Some(before) = text_entry
-            .as_deref()
-            .and_then(|entry| entry.before_text(TextEntryTarget::PluginSurface))
+    if let Some((prev_mod, prev_node)) = runtime.displayed_text_owner.take() {
+        if let Some(NodePartEntities::TextInput { button, text }) = runtime
+            .panels
+            .get(&prev_mod)
+            .and_then(|panel| panel.nodes.get(&prev_node))
+            .map(|record| &record.parts)
         {
-            if let Some(record) = runtime
-                .panels
-                .get(&module_key)
-                .and_then(|panel| panel.nodes.get(&node_id))
+            if let (Ok(control), Ok(mut shown)) = (controls_q.get(*button), texts_q.get_mut(*text))
             {
-                if let NodePartEntities::TextInput { text, .. } = record.parts {
-                    if let Ok((mut t, mut c)) = texts_q.get_mut(text) {
-                        if t.0 != before {
-                            t.0.clear();
-                            t.0.push_str(before);
-                        }
-                        let ink = resolve_tone_color(
-                            PluginUiTone::Primary,
-                            record.surface,
-                            resolved_theme,
-                        );
-                        c.set_if_neq(TextColor(ui_color(ink)));
-                    }
-                }
+                crate::set_text_if_neq(&mut shown, control.value.as_str());
             }
-            runtime.displayed_text_owner = Some((module_key, node_id));
         }
     }
+    runtime.displayed_text_owner = live_owner;
 }
 
 // ---------------------------------------------------------------------------
@@ -2614,7 +2578,6 @@ fn spawn_panel(
     }
 
     let mut header_text = Entity::PLACEHOLDER;
-    let mut collapse_label = Entity::PLACEHOLDER;
     let mut body = Entity::PLACEHOLDER;
     let mut nodes_map = HashMap::new();
     let mut node_budget = MAX_PLUGIN_UI_NODES_PER_PANEL;
@@ -2639,28 +2602,10 @@ fn spawn_panel(
                     width: Val::Percent(100.0),
                     min_height: Val::Px(24.0),
                     align_items: AlignItems::Center,
-                    justify_content: JustifyContent::SpaceBetween,
                     column_gap: Val::Px(8.0),
                     ..default()
                 })
                 .with_children(|header| {
-                    let header_ink = resolve_tone_color(
-                        PluginUiTone::Header,
-                        PluginUiSurfaceStyle::Chassis,
-                        theme,
-                    );
-                    header_text = header
-                        .spawn((
-                            Text::new(spec.host_header_text()),
-                            fonts.text_font(theme, TextRole::Label),
-                            TextColor(ui_color(header_ink)),
-                            Node {
-                                flex_shrink: 1.0,
-                                overflow: Overflow::clip_x(),
-                                ..default()
-                            },
-                        ))
-                        .id();
                     header
                         .spawn((
                             Button,
@@ -2678,14 +2623,29 @@ fn spawn_panel(
                                 module_key: spec.module_key.clone(),
                             },
                         ))
-                        .with_children(|btn| {
-                            collapse_label = btn
-                                .spawn((
-                                    Text::new(if expanded { "\u{2212}" } else { "+" }),
-                                    HudKeyLabel,
-                                ))
-                                .id();
+                        .with_children(|key| {
+                            let target = ExpandArrowTarget::PluginPanel(spec.module_key.clone());
+                            spawn_expand_arrow(key, target);
                         });
+                    let header_ink = resolve_tone_color(
+                        PluginUiTone::Header,
+                        PluginUiSurfaceStyle::Chassis,
+                        theme,
+                    );
+                    header_text = header
+                        .spawn((
+                            Text::new(spec.host_header_text()),
+                            fonts.text_font(theme, TextRole::Label),
+                            TextColor(ui_color(header_ink)),
+                            Node {
+                                flex_grow: 1.0,
+                                flex_shrink: 1.0,
+                                min_width: Val::Px(0.0),
+                                overflow: Overflow::clip_x(),
+                                ..default()
+                            },
+                        ))
+                        .id();
                 });
 
             // Panel body container holding the plugin's retained widget tree.
@@ -2724,7 +2684,6 @@ fn spawn_panel(
     SpawnedPanelRecord {
         root,
         header_text,
-        collapse_label,
         body,
         anchor: spec.anchor,
         spec: spec.clone(),
@@ -2953,7 +2912,7 @@ fn spawn_widget_node(
                 .with_children(|badge| {
                     text_entity = badge
                         .spawn((
-                            Text::new(sanitize_single_line(text, MAX_LABEL_CHARS)),
+                            Text::new(single_line_label(text)),
                             fonts.text_font(theme, TextRole::Label),
                             TextColor(ui_color(color)),
                         ))
@@ -2987,14 +2946,14 @@ fn spawn_widget_node(
                 .with_children(|row| {
                     label_entity = row
                         .spawn((
-                            Text::new(sanitize_single_line(label, MAX_LABEL_CHARS)),
+                            Text::new(single_line_label(label)),
                             fonts.text_font(theme, TextRole::Label),
                             TextColor(ui_color(label_ink)),
                         ))
                         .id();
                     value_entity = row
                         .spawn((
-                            Text::new(sanitize_single_line(value, MAX_LABEL_CHARS)),
+                            Text::new(single_line_label(value)),
                             fonts.text_font(theme, TextRole::Mono),
                             TextColor(ui_color(value_ink)),
                         ))
@@ -3026,11 +2985,7 @@ fn spawn_widget_node(
                     Button,
                     Node {
                         display,
-                        min_height: Val::Px(26.0),
-                        padding: UiRect::horizontal(Val::Px(10.0)),
-                        justify_content: JustifyContent::Center,
-                        align_items: AlignItems::Center,
-                        ..default()
+                        ..KeySize::Drawer.node()
                     },
                     HudKey::raised()
                         .with_selected(*active)
@@ -3044,10 +2999,7 @@ fn spawn_widget_node(
                 ))
                 .with_children(|btn| {
                     label_entity = btn
-                        .spawn((
-                            Text::new(sanitize_single_line(label, MAX_LABEL_CHARS)),
-                            HudKeyLabel,
-                        ))
+                        .spawn((Text::new(single_line_label(label)), HudKeyLabel))
                         .id();
                 })
                 .id();
@@ -3084,18 +3036,14 @@ fn spawn_widget_node(
                 .with_children(|row| {
                     toggle_entity = row
                         .spawn((
-                            Button,
-                            Node {
-                                width: Val::Px(28.0),
-                                height: Val::Px(18.0),
-                                flex_shrink: 0.0,
-                                ..default()
-                            },
-                            HudToggle {
-                                on: *checked,
-                                disabled: !*enabled,
-                                ..default()
-                            },
+                            switch(
+                                SwitchSize::Drawer,
+                                HudToggle {
+                                    on: *checked,
+                                    disabled: !*enabled,
+                                    ..default()
+                                },
+                            ),
                             PluginSurfaceInteractive,
                             PluginToggleControl {
                                 module_key: module_key.to_owned(),
@@ -3107,7 +3055,7 @@ fn spawn_widget_node(
                         .id();
                     label_entity = row
                         .spawn((
-                            Text::new(sanitize_single_line(label, MAX_LABEL_CHARS)),
+                            Text::new(single_line_label(label)),
                             fonts.text_font(theme, TextRole::Body),
                             TextColor(ui_color(label_ink)),
                         ))
@@ -3162,7 +3110,7 @@ fn spawn_widget_node(
                     .with_children(|head| {
                         label_entity = head
                             .spawn((
-                                Text::new(sanitize_single_line(label, MAX_LABEL_CHARS)),
+                                Text::new(single_line_label(label)),
                                 fonts.text_font(theme, TextRole::Label),
                                 TextColor(ui_color(label_ink)),
                             ))
@@ -3244,32 +3192,30 @@ fn spawn_widget_node(
                 .with_children(|col| {
                     label_entity = col
                         .spawn((
-                            Text::new(sanitize_single_line(label, MAX_LABEL_CHARS)),
+                            Text::new(single_line_label(label)),
                             fonts.text_font(theme, TextRole::Label),
                             TextColor(ui_color(label_ink)),
                         ))
                         .id();
-                    if options_capped.len() <= 3 {
-                        col.spawn(Node {
-                            width: Val::Percent(100.0),
-                            column_gap: Val::Px(4.0),
-                            flex_wrap: FlexWrap::Wrap,
-                            ..default()
-                        })
+                    if let [only] = options_capped {
+                        let label = Text::new(single_line_label(only));
+                        let fit = FitText::to_ancestor(TextRole::Body, 1, 0.0);
+                        option_labels.push(col.spawn(fixed_choice(fit)).insert(label).id());
+                    } else if options_capped.len() <= 3 {
+                        col.spawn((
+                            track_node(Node {
+                                width: Val::Percent(100.0),
+                                ..default()
+                            }),
+                            HudSegmented::default(),
+                        ))
                         .with_children(|row| {
                             for (idx, opt) in options_capped.iter().enumerate() {
                                 let mut opt_label = Entity::PLACEHOLDER;
                                 let btn = row
                                     .spawn((
                                         Button,
-                                        Node {
-                                            min_height: Val::Px(24.0),
-                                            padding: UiRect::horizontal(Val::Px(8.0)),
-                                            justify_content: JustifyContent::Center,
-                                            align_items: AlignItems::Center,
-                                            flex_grow: 1.0,
-                                            ..default()
-                                        },
+                                        segment_node(KeySize::Drawer, true),
                                         HudKey::flat()
                                             .with_selected(idx == selected_idx)
                                             .with_disabled(!*enabled),
@@ -3283,13 +3229,7 @@ fn spawn_widget_node(
                                     ))
                                     .with_children(|btn_parent| {
                                         opt_label = btn_parent
-                                            .spawn((
-                                                Text::new(sanitize_single_line(
-                                                    opt,
-                                                    MAX_LABEL_CHARS,
-                                                )),
-                                                HudKeyLabel,
-                                            ))
+                                            .spawn((Text::new(single_line_label(opt)), HudKeyLabel))
                                             .id();
                                     })
                                     .id();
@@ -3315,13 +3255,7 @@ fn spawn_widget_node(
                             let prev_btn = row
                                 .spawn((
                                     Button,
-                                    Node {
-                                        width: Val::Px(24.0),
-                                        height: Val::Px(24.0),
-                                        justify_content: JustifyContent::Center,
-                                        align_items: AlignItems::Center,
-                                        ..default()
-                                    },
+                                    KeySize::Row.square(),
                                     HudKey::raised().with_disabled(!*enabled),
                                     PluginSurfaceInteractive,
                                     PluginSelectControl {
@@ -3336,10 +3270,7 @@ fn spawn_widget_node(
                             option_buttons.push(prev_btn);
                             value_text = Some(
                                 row.spawn((
-                                    Text::new(sanitize_single_line(
-                                        &options_capped[selected_idx],
-                                        MAX_LABEL_CHARS,
-                                    )),
+                                    Text::new(single_line_label(&options_capped[selected_idx])),
                                     fonts.text_font(theme, TextRole::Control),
                                     TextColor(ui_color(value_ink)),
                                 ))
@@ -3348,13 +3279,7 @@ fn spawn_widget_node(
                             let next_btn = row
                                 .spawn((
                                     Button,
-                                    Node {
-                                        width: Val::Px(24.0),
-                                        height: Val::Px(24.0),
-                                        justify_content: JustifyContent::Center,
-                                        align_items: AlignItems::Center,
-                                        ..default()
-                                    },
+                                    KeySize::Row.square(),
                                     HudKey::raised().with_disabled(!*enabled),
                                     PluginSurfaceInteractive,
                                     PluginSelectControl {
@@ -3394,32 +3319,20 @@ fn spawn_widget_node(
             enabled,
         } => {
             let clean_val = sanitize_single_line(value, MAX_PLUGIN_SURFACE_CHARS);
-            let clean_placeholder = sanitize_single_line(placeholder, MAX_LABEL_CHARS);
-            let shown_text = if clean_val.is_empty() {
-                clean_placeholder.clone()
-            } else {
-                clean_val.clone()
-            };
-            let ink_tone = if clean_val.is_empty() {
-                PluginUiTone::Muted
-            } else {
-                PluginUiTone::Primary
-            };
-            let ink = resolve_tone_color(ink_tone, PluginUiSurfaceStyle::Sunken, theme);
-            let mut text_entity = Entity::PLACEHOLDER;
-            let root = parent
-                .spawn((
-                    Button,
-                    Node {
-                        display,
-                        width: Val::Percent(100.0),
-                        min_height: Val::Px(26.0),
-                        padding: UiRect::horizontal(Val::Px(8.0)),
-                        align_items: AlignItems::Center,
-                        overflow: Overflow::clip(),
-                        ..default()
+            let clean_placeholder = single_line_label(placeholder);
+            let TextFieldEntities { well, text } = spawn_text_field(
+                parent,
+                TextField::new(
+                    TextFieldBinding::PluginSurface {
+                        module_key: module_key.to_owned(),
+                        node_id: node.id.clone(),
                     },
-                    Chassis::well(),
+                    clean_placeholder,
+                )
+                .mono()
+                .value(clean_val.clone())
+                .hidden_if(display == Display::None),
+                (
                     PluginSurfaceInteractive,
                     TextEntryBox(TextEntryTarget::PluginSurface),
                     PluginTextEntryBox {
@@ -3430,36 +3343,19 @@ fn spawn_widget_node(
                         module_key: module_key.to_owned(),
                         node_id: node.id.clone(),
                         value: clean_val,
-                        placeholder: clean_placeholder,
                         max_len: (*max_len).clamp(1, MAX_PLUGIN_SURFACE_CHARS as u32),
                         enabled: *enabled,
                     },
-                ))
-                .with_children(|well| {
-                    text_entity = spawn_text_field_viewport(
-                        well,
-                        TextFieldBinding::PluginSurface {
-                            module_key: module_key.to_owned(),
-                            node_id: node.id.clone(),
-                        },
-                        (
-                            Text::new(shown_text),
-                            fonts.text_font(theme, TextRole::Mono),
-                            TextColor(ui_color(ink)),
-                        ),
-                    );
-                })
-                .id();
+                ),
+                (),
+            );
             records.insert(
                 node.id.clone(),
                 SpawnedNodeRecord {
-                    root,
+                    root: well,
                     tag,
                     surface: PluginUiSurfaceStyle::Sunken,
-                    parts: NodePartEntities::TextInput {
-                        button: root,
-                        text: text_entity,
-                    },
+                    parts: NodePartEntities::TextInput { button: well, text },
                 },
             );
         }
@@ -3493,7 +3389,7 @@ fn spawn_widget_node(
                         .with_children(|head| {
                             label_entity = Some(
                                 head.spawn((
-                                    Text::new(sanitize_single_line(label_text, MAX_LABEL_CHARS)),
+                                    Text::new(single_line_label(label_text)),
                                     fonts.text_font(theme, TextRole::Label),
                                     TextColor(ui_color(label_ink)),
                                 ))
@@ -3742,7 +3638,7 @@ fn patch_node_in_place(
                 border.set_if_neq(BorderColor::all(ui_color(ink.with_alpha(0.45))));
             }
             if let Ok((mut t, mut f, mut c)) = patch.texts_q.get_mut(*entity) {
-                let next = sanitize_single_line(text, MAX_LABEL_CHARS);
+                let next = single_line_label(text);
                 if t.0 != next {
                     t.0 = next;
                 }
@@ -3758,7 +3654,7 @@ fn patch_node_in_place(
             },
         ) => {
             if let Ok((mut t, mut f, mut c)) = patch.texts_q.get_mut(*label_ent) {
-                let next = sanitize_single_line(label, MAX_LABEL_CHARS);
+                let next = single_line_label(label);
                 if t.0 != next {
                     t.0 = next;
                 }
@@ -3767,7 +3663,7 @@ fn patch_node_in_place(
                 c.set_if_neq(TextColor(ui_color(ink)));
             }
             if let Ok((mut t, mut f, mut c)) = patch.texts_q.get_mut(*val_ent) {
-                let next = sanitize_single_line(value, MAX_LABEL_CHARS);
+                let next = single_line_label(value);
                 if t.0 != next {
                     t.0 = next;
                 }
@@ -3796,7 +3692,7 @@ fn patch_node_in_place(
                 ctrl.enabled = *enabled;
             }
             if let Ok((mut t, _, _)) = patch.texts_q.get_mut(*label_ent) {
-                let next = sanitize_single_line(label, MAX_LABEL_CHARS);
+                let next = single_line_label(label);
                 if t.0 != next {
                     t.0 = next;
                 }
@@ -3826,7 +3722,7 @@ fn patch_node_in_place(
                 ctrl.enabled = *enabled;
             }
             if let Ok((mut t, mut f, mut c)) = patch.texts_q.get_mut(*label_ent) {
-                let next = sanitize_single_line(label, MAX_LABEL_CHARS);
+                let next = single_line_label(label);
                 if t.0 != next {
                     t.0 = next;
                 }
@@ -3855,7 +3751,7 @@ fn patch_node_in_place(
             let clamped = finite_clamped(*value, min, max, min);
             let frac = slider_fraction(clamped, min, max);
             if let Ok((mut t, mut f, mut c)) = patch.texts_q.get_mut(*label_ent) {
-                let next = sanitize_single_line(label, MAX_LABEL_CHARS);
+                let next = single_line_label(label);
                 if t.0 != next {
                     t.0 = next;
                 }
@@ -3899,7 +3795,7 @@ fn patch_node_in_place(
             },
         ) => {
             if let Ok((mut t, mut f, mut c)) = patch.texts_q.get_mut(*label_ent) {
-                let next = sanitize_single_line(label, MAX_LABEL_CHARS);
+                let next = single_line_label(label);
                 if t.0 != next {
                     t.0 = next;
                 }
@@ -3929,7 +3825,7 @@ fn patch_node_in_place(
                 for (idx, lbl_ent) in option_labels.iter().enumerate() {
                     if let Some(opt) = options_capped.get(idx) {
                         if let Ok((mut t, _, _)) = patch.texts_q.get_mut(*lbl_ent) {
-                            let next = sanitize_single_line(opt, MAX_LABEL_CHARS);
+                            let next = single_line_label(opt);
                             if t.0 != next {
                                 t.0 = next;
                             }
@@ -3958,7 +3854,7 @@ fn patch_node_in_place(
                 if let Some(val_ent) = value_text {
                     if let Ok((mut t, mut f, mut c)) = patch.texts_q.get_mut(*val_ent) {
                         if let Some(opt) = options_capped.get(selected_idx) {
-                            let next = sanitize_single_line(opt, MAX_LABEL_CHARS);
+                            let next = single_line_label(opt);
                             if t.0 != next {
                                 t.0 = next;
                             }
@@ -3983,33 +3879,20 @@ fn patch_node_in_place(
             },
         ) => {
             let clean_val = sanitize_single_line(value, MAX_PLUGIN_SURFACE_CHARS);
-            let clean_placeholder = sanitize_single_line(placeholder, MAX_LABEL_CHARS);
+            let clean_placeholder = single_line_label(placeholder);
             if let Ok(mut ctrl) = patch.text_input_controls_q.get_mut(*btn_ent) {
                 ctrl.value.clone_from(&clean_val);
-                ctrl.placeholder.clone_from(&clean_placeholder);
                 ctrl.max_len = (*max_len).clamp(1, MAX_PLUGIN_SURFACE_CHARS as u32);
                 ctrl.enabled = *enabled;
             }
-            let is_editing = active_text_node_id == Some(node.id.as_str());
-            if let Ok((mut t, mut f, mut c)) = patch.texts_q.get_mut(*text_ent) {
-                f.set_if_neq(fonts.text_font(theme, TextRole::Mono));
-                if !is_editing {
-                    let is_empty = clean_val.is_empty();
-                    let shown = if is_empty {
-                        clean_placeholder
-                    } else {
-                        clean_val
-                    };
-                    if t.0 != shown {
-                        t.0 = shown;
-                    }
-                    let tone = if is_empty {
-                        PluginUiTone::Muted
-                    } else {
-                        PluginUiTone::Primary
-                    };
-                    let ink = resolve_tone_color(tone, record.surface, theme);
-                    c.set_if_neq(TextColor(ui_color(ink)));
+            for mut field in &mut patch.text_fields_q {
+                if field.text == *text_ent {
+                    field.set_hint(&clean_placeholder);
+                }
+            }
+            if active_text_node_id != Some(node.id.as_str()) {
+                if let Ok((mut text, ..)) = patch.texts_q.get_mut(*text_ent) {
+                    crate::set_text_if_neq(&mut text, clean_val);
                 }
             }
         }
@@ -4028,7 +3911,7 @@ fn patch_node_in_place(
             let clamped = finite_clamped(*fraction, 0.0, 1.0, 0.0);
             if let (Some(text), Some(ent)) = (label, label_ent) {
                 if let Ok((mut t, mut f, mut c)) = patch.texts_q.get_mut(*ent) {
-                    let next = sanitize_single_line(text, MAX_LABEL_CHARS);
+                    let next = single_line_label(text);
                     if t.0 != next {
                         t.0 = next;
                     }
@@ -4162,6 +4045,7 @@ fn format_slider_value(value: f32, unit: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::input::mouse::MouseScrollUnit;
     use spatial_theme::ThemeRegistry;
 
     fn test_app() -> App {
@@ -4541,7 +4425,7 @@ mod tests {
             app.add_systems(PreUpdate, crate::update_ui_input_capture);
             let mut menu = app.world_mut().resource_mut::<PauseMenuState>();
             menu.escape_pressed();
-            menu.open_plugins();
+            menu.open_page(crate::PauseScreen::Plugins);
             app.update();
 
             let host_display = if with_column {
@@ -4646,6 +4530,41 @@ mod tests {
     }
 
     #[test]
+    fn a_panel_folds_with_the_chevron_of_the_other_panels_on_its_left() {
+        use crate::hud_chrome::ExpandArrowTarget;
+        const KEY: &str = "minimap::radar";
+        let mut app = test_app();
+        let images = Assets::<Image>::default();
+        app.world_mut()
+            .resource_mut::<PluginUiSurfaces>()
+            .upsert_panel(all_14_widgets_spec(images.reserve_handle()));
+        app.update();
+
+        let world = app.world_mut();
+        let (arrow, target) = world
+            .query::<(Entity, &ExpandArrowTarget)>()
+            .single(world)
+            .expect("one chevron");
+        assert_eq!(*target, ExpandArrowTarget::PluginPanel(KEY.to_owned()));
+        let key = world.get::<ChildOf>(arrow).unwrap().parent();
+        assert_eq!(
+            world
+                .get::<PluginPanelCollapseButton>(key)
+                .unwrap()
+                .module_key,
+            KEY
+        );
+        let header = world.get::<ChildOf>(key).unwrap().parent();
+        assert_eq!(world.get::<Children>(header).unwrap().first(), Some(&key));
+
+        let was_expanded = world.resource::<PluginUiSurfaces>().is_expanded(KEY);
+        world.entity_mut(key).insert(Interaction::Pressed);
+        app.update();
+        let surfaces = app.world().resource::<PluginUiSurfaces>();
+        assert_eq!(surfaces.is_expanded(KEY), !was_expanded);
+    }
+
+    #[test]
     fn interactive_button_toggle_slider_and_select_emit_events() {
         let mut app = test_app();
         let images = Assets::<Image>::default();
@@ -4726,6 +4645,92 @@ mod tests {
         let events = world.resource_mut::<PluginUiEvents>().drain();
         assert!(events.is_empty(), "drag restarted after pause: {events:?}");
         assert_eq!(world.resource::<PluginKeyboardFocus>().holder, None);
+    }
+
+    #[test]
+    fn a_select_with_one_option_is_text_with_nothing_to_press() {
+        let mut app = test_app();
+        // Named anew, then given a second option and only one again.
+        for options in [&["Radar"][..], &["Sonar"], &["Radar", "Sonar"], &["Radar"]] {
+            app.world_mut()
+                .resource_mut::<PluginUiSurfaces>()
+                .upsert_panel(PluginUiPanelSpec {
+                    module_key: "mod::one".to_owned(),
+                    plugin_alias: "one".to_owned(),
+                    title: "One".to_owned(),
+                    anchor: PluginPanelAnchor::LeftStack,
+                    max_size: Vec2::new(300.0, 300.0),
+                    collapsible: true,
+                    expanded: true,
+                    visible: true,
+                    root: PluginUiNode::new(
+                        "select",
+                        PluginUiWidget::Select {
+                            label: "Mode".to_owned(),
+                            options: options.iter().map(|&option| option.to_owned()).collect(),
+                            selected: 0,
+                            enabled: true,
+                        },
+                    ),
+                });
+            app.update();
+            app.update();
+            let world = app.world_mut();
+            let controls = world.query::<&PluginSelectControl>().iter(world).count();
+            assert_eq!(
+                controls,
+                if options.len() == 1 { 0 } else { 2 },
+                "{options:?}"
+            );
+            let texts: Vec<_> = world
+                .query::<&Text>()
+                .iter(world)
+                .map(|text| text.0.clone())
+                .collect();
+            assert!(texts.iter().any(|text| text == options[0]), "{texts:?}");
+        }
+    }
+
+    #[test]
+    fn a_label_too_long_is_cut_between_whole_characters() {
+        const FLAG: &str = "\u{1F1E8}\u{1F1E6}";
+        let mut app = test_app();
+        let room = MAX_LABEL_CHARS - 1;
+        // As created, and named anew. A bidi mark is no part of the length.
+        for letter in ["a", "b"] {
+            let start = letter.repeat(room - 1);
+            let only = format!("\u{202E}{start}{FLAG}{}", letter.repeat(MAX_LABEL_CHARS));
+            app.world_mut()
+                .resource_mut::<PluginUiSurfaces>()
+                .upsert_panel(PluginUiPanelSpec {
+                    module_key: "mod::long".to_owned(),
+                    plugin_alias: "long".to_owned(),
+                    title: "Long".to_owned(),
+                    anchor: PluginPanelAnchor::LeftStack,
+                    max_size: Vec2::new(300.0, 300.0),
+                    collapsible: true,
+                    expanded: true,
+                    visible: true,
+                    root: PluginUiNode::new(
+                        "select",
+                        PluginUiWidget::Select {
+                            label: "Mode".to_owned(),
+                            options: vec![only],
+                            selected: 0,
+                            enabled: true,
+                        },
+                    ),
+                });
+            app.update();
+            app.update();
+            let world = app.world_mut();
+            let shown: Vec<_> = world
+                .query_filtered::<&Text, With<FitText>>()
+                .iter(world)
+                .map(|text| text.0.clone())
+                .collect();
+            assert_eq!(shown, [format!("{start}\u{2026}")]);
+        }
     }
 
     #[test]
@@ -5321,6 +5326,8 @@ mod tests {
 
     #[test]
     fn in_place_patching_updates_canvas_layout_theme_live_caret_and_extreme_slider_bounds() {
+        use bevy::ecs::system::RunSystemOnce;
+
         // Extreme slider spans must never yield Inf or NaN.
         assert_eq!(normalized_slider_bounds(-f32::MAX, f32::MAX), (0.0, 1.0));
         let snapped = snap_slider_value(0.5, -f32::MAX, f32::MAX, 1e-30);
@@ -5381,6 +5388,9 @@ mod tests {
         app.world_mut().resource_mut::<TextEntry>().paste("x");
         *app.world_mut().get_mut::<Interaction>(inp_btn).unwrap() = Interaction::None;
         app.update();
+        app.world_mut()
+            .run_system_once(crate::text_field_view::sync_text_field_views)
+            .unwrap();
         assert_eq!(app.world().get::<Text>(inp_text).unwrap().0, "x");
 
         // Patch layout gap, canvas surface_id/interactive, BiDi-only TextInput value, and theme.
@@ -5422,17 +5432,15 @@ mod tests {
         assert_eq!(canvas_ctrl.surface_id, 42);
         assert!(!canvas_ctrl.interactive);
 
-        // BiDi-only value sanitizes to empty -> displays placeholder with Muted tone!
-        assert_eq!(app.world().get::<Text>(inp_text).unwrap().0, "Filter...");
-        let expected_muted = ui_color(resolve_tone_color(
-            PluginUiTone::Muted,
-            PluginUiSurfaceStyle::Sunken,
-            &custom_theme,
-        ));
-        assert_eq!(
-            app.world().get::<TextColor>(inp_text).unwrap().0,
-            expected_muted
-        );
+        // BiDi-only value sanitizes to empty, so the box shows its hint.
+        assert_eq!(app.world().get::<Text>(inp_text).unwrap().0, "");
+        let world = app.world_mut();
+        let hint = world
+            .query::<&TextFieldViewport>()
+            .iter(world)
+            .find(|field| field.text == inp_text)
+            .map(|field| field.hint().to_owned());
+        assert_eq!(hint.as_deref(), Some("Filter..."));
         assert_eq!(
             app.world().get::<BackgroundColor>(div_ent).unwrap().0,
             expected_divider_bg
@@ -5510,5 +5518,29 @@ mod tests {
             )),
             "WorldRightClick must deliver paired secondary click to hovered canvas: {events:?}"
         );
+
+        // While the scene holds the pointer, a right-click and the wheel are
+        // for what it holds.
+        for held in [true, false] {
+            app.world_mut()
+                .resource_mut::<UiInputCapture>()
+                .scene_holds_pointer = held;
+            app.world_mut().write_message(crate::WorldRightClick);
+            app.world_mut().write_message(MouseWheel {
+                unit: MouseScrollUnit::Line,
+                x: 0.0,
+                y: 1.0,
+                window: Entity::PLACEHOLDER,
+            });
+            app.update();
+            let events = app.world_mut().resource_mut::<PluginUiEvents>().drain();
+            let reached = events.iter().any(|event| {
+                matches!(
+                    event,
+                    PluginUiEvent::CanvasPointerDown { .. } | PluginUiEvent::CanvasScroll { .. }
+                )
+            });
+            assert_eq!(reached, !held, "{events:?}");
+        }
     }
 }

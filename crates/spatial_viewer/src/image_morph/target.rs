@@ -9,13 +9,11 @@ use bevy::{
     prelude::*,
     winit::{EventLoopProxyWrapper, WinitUserEvent},
 };
+use spatial_api::resample::downsample_rgba8_linear_antiring;
 use spatial_morph::Target;
 use spatial_viewer_sandbox::MorphTarget;
 
-use super::{
-    thumbnails::{content_of, Face},
-    video::Clip,
-};
+use super::{thumbnails::Face, video::Clip};
 use crate::{
     broken_files::is_not_found,
     components::VIDEOS_NEED_FFMPEG,
@@ -118,16 +116,15 @@ fn read_video(file: &Path, key: Option<Arc<str>>) -> Result<ChosenTarget, String
         let path = std::fs::canonicalize(file)?;
         anyhow::ensure!(path.is_file(), "Choose a local video file.");
         let (info, pixel_aspect, start) = probe_video_target(&path)?;
-        let mut still = single_video_preview(&path, VIDEO_STILL_SIDE)?;
         let video = info.video.as_ref().expect("probed video track");
+        let still = single_video_preview(&path, VIDEO_STILL_SIDE, video.chroma)?;
         let size = UVec2::new(video.width, video.height);
-        let (crop, displayed) = atlas_content_geometry(&still, Some(size));
+        let (_, displayed) = atlas_content_geometry(&still, Some(size));
         let pixel_aspect = if displayed == size {
             pixel_aspect
         } else {
             pixel_aspect.recip()
         };
-        still.content = crop;
         Ok((
             Clip {
                 path,
@@ -136,9 +133,9 @@ fn read_video(file: &Path, key: Option<Arc<str>>) -> Result<ChosenTarget, String
                 pixel_aspect,
                 settings_key: key.unwrap_or_else(|| file.to_string_lossy().into()),
                 info: Arc::new(info),
-                passthrough: super::video::passthrough_args(),
+                passthrough: crate::video_frame::passthrough_args(),
             },
-            content_of(&still),
+            (still.rgba, still.content.size()),
         ))
     };
     let (clip, (pixels, size)) = read().map_err(|error| {
@@ -165,7 +162,7 @@ pub(super) fn read_file(file: &Path) -> Result<ChosenTarget, String> {
         .to_ascii_lowercase();
     let mut target = match extension.as_str() {
         "mp4" | "m4v" | "mov" | "mkv" | "webm" | "avi" | "ogv" => read_video(file, None)?,
-        "png" | "jpg" | "jpeg" | "webp" | "bmp" => read_image(file)?,
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" => read_image(file)?,
         _ => read_image(file).or_else(|_| read_video(file, None))?,
     };
     target.folder = file.parent().map(Path::to_path_buf);
@@ -204,9 +201,13 @@ fn describe(label: String, rgba: &[u8], size: UVec2) -> Result<ChosenTarget, Str
 fn preview(label: String, rgba: &[u8], pixels: UVec2, size: UVec2) -> Result<MorphTarget, String> {
     let scale = (PREVIEW_SIDE as f32 / size.max_element() as f32).min(1.0);
     let preview_size = (size.as_vec2() * scale).round().as_uvec2().max(UVec2::ONE);
-    let preview = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(pixels.x, pixels.y, rgba)
-        .map(|picture| image::imageops::thumbnail(&picture, preview_size.x, preview_size.y))
+    let length = pixels.x as usize * pixels.y as usize * 4;
+    let rgba = rgba
+        .get(..length)
+        .filter(|rgba| !rgba.is_empty())
         .ok_or_else(|| format!("{label} is empty."))?;
+    let preview =
+        downsample_rgba8_linear_antiring(rgba, pixels.x, pixels.y, preview_size.x, preview_size.y);
     Ok(MorphTarget {
         revision: 0,
         label,
@@ -214,7 +215,7 @@ fn preview(label: String, rgba: &[u8], pixels: UVec2, size: UVec2) -> Result<Mor
         height: size.y,
         preview_width: preview_size.x,
         preview_height: preview_size.y,
-        preview_rgba: preview.into_raw().into(),
+        preview_rgba: preview.into(),
     })
 }
 
@@ -235,5 +236,20 @@ mod tests {
             assert_eq!(shown.preview_rgba.len() as u32, preview.0 * preview.1 * 4);
         }
         assert!(describe("p".into(), &[], UVec2::ZERO).is_err());
+    }
+
+    #[test]
+    fn a_preview_is_scaled_in_linear_light_and_a_small_picture_not_at_all() {
+        use crate::test_fixtures::{assert_scaled_in_linear_light, checks_and_holes};
+
+        let preview = |side: u32| {
+            let picture = checks_and_holes(side);
+            let target = describe("p".into(), &picture, UVec2::splat(side)).unwrap();
+            (picture.into_raw(), target.description.preview_rgba)
+        };
+        let (picture, shown) = preview(PREVIEW_SIDE);
+        assert_eq!(picture[..], shown[..]);
+        let (_, shown) = preview(PREVIEW_SIDE * 4);
+        assert_scaled_in_linear_light(&shown, PREVIEW_SIDE);
     }
 }

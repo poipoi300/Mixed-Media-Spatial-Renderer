@@ -68,6 +68,14 @@ impl BindingEditor {
         self.capturing.is_some() || self.ended_this_frame
     }
 
+    /// Forgets that a capture ended in the last frame. Written only when it
+    /// changes, so the sheet redraws only then.
+    pub(super) fn begin_frame(editor: &mut ResMut<Self>) {
+        if editor.ended_this_frame {
+            editor.ended_this_frame = false;
+        }
+    }
+
     fn end(&mut self) {
         self.capturing = None;
         self.pending = None;
@@ -96,10 +104,6 @@ pub fn capture_binding(
     mut editor: ResMut<BindingEditor>,
     mut bindings: ResMut<ControlBindings>,
 ) {
-    // Written only when it changes, so the sheet redraws only then.
-    if editor.ended_this_frame {
-        editor.ended_this_frame = false;
-    }
     if editor.capturing.is_none() {
         return;
     }
@@ -192,6 +196,9 @@ mod tests {
             .init_resource::<ButtonInput<MouseButton>>()
             .init_resource::<BindingEditor>()
             .init_resource::<ControlBindings>()
+            .add_systems(PreUpdate, |mut editor: ResMut<BindingEditor>| {
+                BindingEditor::begin_frame(&mut editor);
+            })
             .add_systems(Update, capture_binding);
         // A real clock's first update only starts it.
         app.world_mut()

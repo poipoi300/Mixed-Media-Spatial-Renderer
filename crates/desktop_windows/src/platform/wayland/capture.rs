@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -20,13 +20,32 @@ pub(super) struct CaptureState {
     pub(super) stop: AtomicBool,
     pub(super) refresh: AtomicBool,
     focused: AtomicBool,
+    resizable: AtomicBool,
+    pending_size: Mutex<Option<[u32; 2]>>,
 }
 
 impl CaptureState {
     fn update_focus(&self, niri: &Niri, id: u64) -> Result<(), Error> {
-        let focused = niri.window_focus(id)?.ok_or(Error::WindowClosed)?;
-        self.focused.store(focused, Ordering::Release);
+        let window = niri
+            .all_windows()?
+            .into_iter()
+            .find(|w| w.id == id)
+            .ok_or(Error::WindowClosed)?;
+        self.observe_window(&window);
         Ok(())
+    }
+
+    fn observe_window(&self, window: &super::niri::Window) {
+        self.focused.store(window.is_focused, Ordering::Release);
+        self.resizable.store(
+            window.is_floating && window.workspace_id.is_some() && window.layout.is_some(),
+            Ordering::Release,
+        );
+    }
+
+    fn resize_failed(&self) {
+        // The next successful poll re-evaluates the window's capabilities.
+        self.resizable.store(false, Ordering::Release);
     }
 }
 
@@ -46,6 +65,24 @@ enum CaptureSource {
 }
 
 impl CaptureSession {
+    #[cfg(feature = "test-support")]
+    pub(crate) fn for_tests() -> Self {
+        Self(CaptureBackend::Worker {
+            state: Arc::new(CaptureState {
+                resizable: AtomicBool::new(true),
+                ..Default::default()
+            }),
+            worker: None,
+        })
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn fix_size_for_tests(&self) {
+        if let CaptureBackend::Worker { state, .. } = &self.0 {
+            state.resize_failed();
+        }
+    }
+
     pub(crate) fn start(
         window: RawWindowId,
         options: &CaptureOptions,
@@ -122,6 +159,30 @@ impl CaptureSession {
         }
     }
 
+    pub(crate) fn resize_limits(&self) -> Option<crate::ResizeLimits> {
+        match &self.0 {
+            CaptureBackend::Embedded(capture) => capture.resize_limits(),
+            CaptureBackend::Worker { state, .. } => state
+                .resizable
+                .load(Ordering::Acquire)
+                .then(crate::ResizeLimits::default),
+        }
+    }
+
+    pub(crate) fn request_resize(
+        &self,
+        size: [u32; 2],
+        final_request: Option<u64>,
+    ) -> Result<(), Error> {
+        match &self.0 {
+            CaptureBackend::Embedded(capture) => capture.request_resize(size, final_request),
+            CaptureBackend::Worker { state, .. } => {
+                *state.pending_size.lock().unwrap_or_else(|p| p.into_inner()) = Some(size);
+                Ok(())
+            }
+        }
+    }
+
     pub(crate) fn is_focused(&self) -> bool {
         match &self.0 {
             CaptureBackend::Worker { state, .. } => state.focused.load(Ordering::Acquire),
@@ -191,6 +252,18 @@ fn receive(
     let deadline = Instant::now() + FRAME_TIMEOUT;
     let mut received_video = false;
     while !state.stop.load(Ordering::Acquire) && !state.refresh.swap(false, Ordering::AcqRel) {
+        // Keep IPC off the viewer thread. Only the most recent size matters.
+        let requested = state
+            .pending_size
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(size) = requested {
+            if let Err(error) = niri.resize(id, size) {
+                log::warn!("niri resize failed for window {id}: {error}");
+                state.resize_failed();
+            }
+        }
         received_video |= stream.iterate()?;
         if received_video {
             if let Some(ready) = ready.take() {
@@ -233,5 +306,26 @@ mod tests {
             })),
             Err(Error::UnsupportedFeature(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::*;
+
+    #[test]
+    fn a_fresh_niri_poll_recovers_from_a_failed_resize() {
+        let state = CaptureState::default();
+        let window = serde_json::from_value(serde_json::json!({
+            "id": 5, "is_focused": false, "is_floating": true, "workspace_id": 1,
+            "layout": { "window_size": [640, 480] }
+        }))
+        .unwrap();
+        state.observe_window(&window);
+        assert!(state.resizable.load(Ordering::Acquire));
+        state.resize_failed();
+        assert!(!state.resizable.load(Ordering::Acquire));
+        state.observe_window(&window);
+        assert!(state.resizable.load(Ordering::Acquire));
     }
 }

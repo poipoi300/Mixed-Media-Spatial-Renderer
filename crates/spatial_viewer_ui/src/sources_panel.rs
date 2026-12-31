@@ -1,4 +1,4 @@
-//! The catalog options screen's sources: the ordered list the next load
+//! The Sources page's sources: the ordered list the next load
 //! reads, and a form, drawn from the host's source schemas, that adds to it.
 //!
 //! Nothing here knows what a source is. The host publishes one schema per
@@ -23,17 +23,18 @@ use spatial_api::{
 
 use crate::choice_control::{
     choice_active, choice_form, choice_key_enabled, choice_option_label, choice_press, field_form,
-    spawn_choice_parts, ChoiceForm, ChoiceKeys, ComboChoices, ComboOwner, FieldForm, FieldPart,
-    KeyState, MenuCombobox, NO_OPTIONS,
+    field_hint, spawn_choice_parts, ChoiceForm, ChoiceKeys, ComboChoices, ComboOwner, FieldForm,
+    FieldPart, KeyState, MenuCombobox,
 };
 use crate::hud_style::{Chassis, TextRole};
+use crate::kit::spawn_step_keys;
 use crate::menu_style::{
     spawn_key_row, spawn_menu_text, spawn_small_key, well_row, KeyRow, MenuInk, MenuText,
-    SMALL_KEY_HEIGHT,
+    StatusLine, SMALL_KEY_HEIGHT,
 };
 use crate::plugins_panel::{config_fields, field_text, stepped, ConfigField, FieldKind};
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget};
-use crate::text_field_view::{spawn_text_field_viewport, TextFieldBinding};
+use crate::text_field_view::{spawn_text_field, FieldWidth, TextField, TextFieldBinding};
 use crate::{
     display_if, truncate_path_label, StartMenuState, Step, ViewerUiButton, ViewerUiPanel,
     ViewerUiText,
@@ -140,7 +141,7 @@ pub struct SourcesForm {
     request_id: u64,
     editing_field: Option<usize>,
     validating: Option<ValidationTicket>,
-    status: String,
+    status: StatusLine,
     requests: VecDeque<SourcesRequest>,
     accepted: Vec<(ValidationTicket, SourceEntry)>,
 }
@@ -182,7 +183,7 @@ impl SourcesForm {
         self.selected = 0;
         self.fields.clear();
         self.editing_field = None;
-        self.status.clear();
+        self.status = StatusLine::default();
     }
     fn key(&self, plugin: &str) -> FormKey {
         FormKey {
@@ -290,7 +291,7 @@ impl SourcesForm {
             self.state = SchemaState::Failed;
             self.error = Some(message);
         } else {
-            self.status = message;
+            self.status = StatusLine::error(message);
         }
     }
 
@@ -336,7 +337,7 @@ impl SourcesForm {
         if let Some(id) = self.selected_plugin().map(str::to_owned) {
             self.remembered_plugin.insert(self.purpose, id);
         }
-        self.status.clear();
+        self.status = StatusLine::default();
         self.refresh_fields();
     }
 
@@ -506,7 +507,7 @@ impl SourcesForm {
         if edits.is_empty() {
             self.drafts.remove(&plugin);
         }
-        self.status.clear();
+        self.status = StatusLine::default();
     }
 
     /// A step key of the visible field `index`.
@@ -566,7 +567,7 @@ impl SourcesForm {
             return;
         }
         let Some(plugin_id) = self.selected_plugin().map(str::to_owned) else {
-            self.status = "Pick a source type first.".to_owned();
+            self.status = "Pick a source type first.".into();
             return;
         };
         let visible = self.visible_fields();
@@ -574,7 +575,7 @@ impl SourcesForm {
             .iter()
             .map(|field| (field.id.clone(), self.effective(field)))
             .collect();
-        self.status = "Checking...".to_owned();
+        self.status = "Checking...".into();
         self.request_id += 1;
         let ticket = ValidationTicket {
             key: self.key(&plugin_id),
@@ -603,9 +604,11 @@ impl SourcesForm {
         }
         self.validating = None;
         if !response.valid {
-            self.status = response
-                .error
-                .unwrap_or_else(|| "The host did not accept this source.".to_owned());
+            self.status = StatusLine::error(
+                response
+                    .error
+                    .unwrap_or_else(|| "The host did not accept this source.".to_owned()),
+            );
             return;
         }
         self.accepted.push((
@@ -621,7 +624,7 @@ impl SourcesForm {
         } else {
             "Source added."
         }
-        .to_owned();
+        .into();
         if let Some(edits) = self.drafts.get_mut(&ticket.key) {
             let text_ids: Vec<String> = self
                 .fields
@@ -669,18 +672,18 @@ impl SourcesForm {
     }
 
     /// The line under the form's keys.
-    pub fn status_line(&self) -> String {
+    pub(crate) fn shown_status(&self) -> StatusLine {
         if !self.connected {
-            return "Not connected to a server: only folders can be added.".to_owned();
+            return "Not connected to a server: only folders can be added.".into();
         }
         match self.state {
-            SchemaState::NotAsked | SchemaState::Loading => "Loading source types...".to_owned(),
-            SchemaState::Failed => format!(
+            SchemaState::NotAsked | SchemaState::Loading => "Loading source types...".into(),
+            SchemaState::Failed => StatusLine::error(format!(
                 "Source types unavailable: {}",
                 self.error.as_deref().unwrap_or("unknown error")
-            ),
+            )),
             SchemaState::Loaded if self.schemas.is_empty() => {
-                "This server offers no other source types.".to_owned()
+                "This server offers no other source types.".into()
             }
             SchemaState::Loaded => self.status.clone(),
         }
@@ -773,7 +776,7 @@ pub(crate) fn spawn_source_list(parent: &mut ChildSpawnerCommands) {
         parent,
         &[
             (ViewerUiButton::StartAddFolder, "Add folder"),
-            (ViewerUiButton::StartClearFolders, "Clear all sources"),
+            (ViewerUiButton::StartClearFolders, "Remove all"),
         ],
         KeyRow::Raised,
     );
@@ -881,6 +884,9 @@ pub(crate) fn spawn_form(parent: &mut ChildSpawnerCommands, add_label: &str) {
     );
 }
 
+/// Narrowest a field of the source form gets, beside its label.
+const FIELD_MIN_WIDTH: f32 = 180.0;
+
 fn spawn_source_field(parent: &mut ChildSpawnerCommands, field_index: usize) {
     parent
         .spawn((
@@ -906,9 +912,9 @@ fn spawn_source_field(parent: &mut ChildSpawnerCommands, field_index: usize) {
                     row.spawn((
                         Text::default(),
                         MenuText::body(MenuInk::PRIMARY),
+                        // A long label wraps and leaves the field its width.
                         Node {
                             min_width: Val::Px(96.0),
-                            flex_shrink: 0.0,
                             ..default()
                         },
                         ViewerUiText::SourceFieldLabel(field_index),
@@ -918,41 +924,23 @@ fn spawn_source_field(parent: &mut ChildSpawnerCommands, field_index: usize) {
                         justify_content: JustifyContent::FlexStart,
                         align_items: AlignItems::Center,
                         column_gap: Val::Px(4.0),
-                        min_width: Val::Px(0.0),
-                        flex_shrink: 1.0,
+                        min_width: Val::Px(FIELD_MIN_WIDTH),
                         ..default()
                     })
                     .with_children(|controls| {
-                        controls
-                            .spawn((
-                                Button,
-                                Node {
-                                    display: Display::None,
-                                    flex_grow: 1.0,
-                                    min_width: Val::Px(160.0),
-                                    flex_shrink: 1.0,
-                                    min_height: Val::Px(SMALL_KEY_HEIGHT),
-                                    padding: UiRect::horizontal(Val::Px(10.0)),
-                                    align_items: AlignItems::Center,
-                                    overflow: Overflow::clip(),
-                                    ..default()
-                                },
-                                Chassis::well(),
+                        spawn_text_field(
+                            controls,
+                            TextField::new(TextFieldBinding::SourceField(field_index), "")
+                                .mono()
+                                .in_row(FieldWidth::Rest(FIELD_MIN_WIDTH))
+                                .hidden_if(true),
+                            (
                                 ViewerUiButton::SourceFieldEdit(field_index),
                                 TextEntryBox(TextEntryTarget::SourceField),
                                 ViewerUiPanel::SourceFieldPart(field_index, FieldPart::Well),
-                            ))
-                            .with_children(|well| {
-                                spawn_text_field_viewport(
-                                    well,
-                                    TextFieldBinding::SourceField(field_index),
-                                    (
-                                        Text::default(),
-                                        MenuText::new(TextRole::Mono, MenuInk::PRIMARY),
-                                        ViewerUiText::SourceFieldValue(field_index),
-                                    ),
-                                );
-                            });
+                            ),
+                            ViewerUiText::SourceFieldValue(field_index),
+                        );
                         controls
                             .spawn((
                                 Node {
@@ -963,15 +951,9 @@ fn spawn_source_field(parent: &mut ChildSpawnerCommands, field_index: usize) {
                                 ViewerUiPanel::SourceFieldPart(field_index, FieldPart::Steps),
                             ))
                             .with_children(|steppers| {
-                                for (step, label) in
-                                    [(Step::Lower, "\u{2212}"), (Step::Higher, "+")]
-                                {
-                                    spawn_small_key(
-                                        steppers,
-                                        ViewerUiButton::SourceFieldStep(field_index, step),
-                                        label,
-                                    );
-                                }
+                                spawn_step_keys(steppers, |step| {
+                                    ViewerUiButton::SourceFieldStep(field_index, step)
+                                });
                             });
                         spawn_choice_parts(
                             controls,
@@ -1102,7 +1084,7 @@ pub fn apply_source_typing(
     }
     for entry in form.take_accepted() {
         if !start_menu.add_source(entry) {
-            form.status = "That source is already listed.".to_owned();
+            form.status = "That source is already listed.".into();
         }
     }
 }
@@ -1127,7 +1109,7 @@ pub(crate) fn source_form_text(
         ViewerUiText::SourcesSummary => {
             let count = start_menu.sources.len();
             if count == 0 {
-                "No sources selected".to_owned()
+                "No sources yet".to_owned()
             } else if count > SOURCE_ROWS {
                 format!("+{} more sources", count - SOURCE_ROWS)
             } else {
@@ -1149,7 +1131,9 @@ pub(crate) fn source_form_text(
             let visible = form.visible_fields();
             match visible.get(index) {
                 Some(field) => match field_form(field) {
-                    FieldForm::Choice(ChoiceForm::Checkbox { .. }) => choice_option_label(field, 0),
+                    FieldForm::Choice(ChoiceForm::Checkbox | ChoiceForm::Fixed) => {
+                        choice_option_label(field, 0)
+                    }
                     FieldForm::Choice(ChoiceForm::Combobox) => crate::truncate_ui_label(
                         &field_text(field, &form.effective(field)),
                         CHOICE_CHARS,
@@ -1165,7 +1149,7 @@ pub(crate) fn source_form_text(
             .map(|field| crate::truncate_ui_label(&choice_option_label(field, key), VALUE_CHARS))
             .unwrap_or_default(),
         ViewerUiText::SourceTypeDetail => form.type_detail(),
-        ViewerUiText::SourceFormStatus => form.status_line(),
+        ViewerUiText::SourceFormStatus => form.shown_status().text,
         ViewerUiText::SourceFieldLabel(index) => form
             .visible_fields()
             .get(index)
@@ -1186,16 +1170,11 @@ pub(crate) fn source_form_text(
                     }
                 }
                 Some(field) if field_form(field) == FieldForm::Choice(ChoiceForm::Unavailable) => {
-                    NO_OPTIONS.to_owned()
+                    String::new()
                 }
                 Some(field) => {
                     let text = field_text(field, &form.effective(field));
-                    if text.is_empty() && field.kind == FieldKind::Text {
-                        field
-                            .placeholder
-                            .clone()
-                            .unwrap_or_else(|| "Type or paste\u{2026}".to_owned())
-                    } else if field.kind == FieldKind::Text {
+                    if field.kind == FieldKind::Text {
                         text
                     } else {
                         truncate_path_label(&text, VALUE_CHARS)
@@ -1208,20 +1187,9 @@ pub(crate) fn source_form_text(
     })
 }
 
-/// Whether `SourceFieldValue(index)` is currently showing muted placeholder copy.
-pub(crate) fn source_field_is_placeholder(
-    index: usize,
-    form: &SourcesForm,
-    text_entry: &TextEntry,
-) -> bool {
-    if form.editing_field == Some(index)
-        && text_entry.editing() == Some(TextEntryTarget::SourceField)
-    {
-        return false;
-    }
-    form.visible_fields().get(index).is_some_and(|field| {
-        field.kind == FieldKind::Text && field_text(field, &form.effective(field)).is_empty()
-    })
+/// What the empty well of field `index` says.
+pub(crate) fn source_field_hint(index: usize, form: &SourcesForm) -> Option<String> {
+    form.visible_fields().get(index).map(field_hint)
 }
 
 /// Shows the rows with a source to list and the fields that are visible.
@@ -1261,16 +1229,9 @@ pub(crate) fn source_key_state(
         ViewerUiButton::SourceRemove(_) | ViewerUiButton::SourceMoveUp(_) => {
             KeyState::enabled(!start_menu.picking_folder)
         }
-        ViewerUiButton::SourceTypePick(index) => match form.type_form() {
-            // A single type is required: shown checked, taking no press.
-            ChoiceForm::Checkbox { .. } => KeyState {
-                enabled: false,
-                active: true,
-            },
-            _ => KeyState {
-                enabled: index < form.schemas.len() && !form.validating(),
-                active: index == form.selected,
-            },
+        ViewerUiButton::SourceTypePick(index) => KeyState {
+            enabled: index < form.schemas.len() && !form.validating(),
+            active: index == form.selected,
         },
         ViewerUiButton::SourceTypeOpen => {
             KeyState::enabled(form.type_form() == ChoiceForm::Combobox && !form.validating())
@@ -1494,14 +1455,7 @@ mod tests {
             image.image == crate::hud_style::HudIcon::ChevronLeft.handle()
                 || image.image == crate::hud_style::HudIcon::ChevronRight.handle()
         }));
-        assert_eq!(type_parts(&mut app, &form), [FieldPart::Check]);
-        assert_eq!(
-            source_key_state(&ViewerUiButton::SourceTypePick(0), &start, &form),
-            Some(KeyState {
-                enabled: false,
-                active: true
-            })
-        );
+        assert_eq!(type_parts(&mut app, &form), [FieldPart::Fixed]);
     }
 
     #[test]
@@ -1599,8 +1553,8 @@ mod tests {
             forms,
             [
                 FieldForm::Choice(ChoiceForm::Unavailable),
-                FieldForm::Choice(ChoiceForm::Checkbox { clearable: true }),
-                FieldForm::Choice(ChoiceForm::Checkbox { clearable: false }),
+                FieldForm::Choice(ChoiceForm::Checkbox),
+                FieldForm::Choice(ChoiceForm::Fixed),
                 FieldForm::Choice(ChoiceForm::Toggle),
                 FieldForm::Choice(ChoiceForm::Combobox),
             ]
@@ -1608,7 +1562,8 @@ mod tests {
         let text = |form: &SourcesForm, kind| {
             source_form_text(kind, &start, form, &TextEntry::default()).unwrap()
         };
-        assert_eq!(text(&form, ViewerUiText::SourceFieldValue(0)), "No options");
+        assert_eq!(text(&form, ViewerUiText::SourceFieldValue(0)), "");
+        assert_eq!(source_field_hint(0, &form).as_deref(), Some("No options"));
         assert_eq!(text(&form, ViewerUiText::SourceFieldChoice(1)), "Option 0");
 
         form.press_field_choice(1, 0);
@@ -1695,6 +1650,28 @@ mod tests {
     }
 
     #[test]
+    fn tab_keeps_a_typed_address_and_enter_adds_it() {
+        let mut form = ready_form();
+        let mut entry = TextEntry::default();
+        let type_address = |form: &mut SourcesForm, entry: &mut TextEntry| {
+            entry.begin(TextEntryTarget::SourceField, "example.com/a");
+            form.editing_field = Some(0);
+            // What `apply_source_typing` does as it is typed.
+            form.set_text_field(0, "example.com/a".to_owned());
+        };
+        type_address(&mut form, &mut entry);
+        entry.leave_with_tab();
+        finish_source_edit(&mut form, &mut entry);
+        assert!(form.take_requests().is_empty(), "Tab adds nothing");
+        assert_eq!(form.values()["url"].as_text(), "example.com/a");
+
+        type_address(&mut form, &mut entry);
+        entry.submit_for_test();
+        finish_source_edit(&mut form, &mut entry);
+        assert_eq!(form.take_requests().len(), 1);
+    }
+
+    #[test]
     fn paging_fields_show_only_once_the_address_has_a_star() {
         let mut form = ready_form();
         assert_eq!(visible_ids(&form), ["url", "search_depth"]);
@@ -1726,7 +1703,8 @@ mod tests {
         form.request_schemas();
         assert_eq!(form.take_requests(), [SourcesRequest::Schemas]);
         form.fail("down");
-        assert!(form.status_line().contains("down"));
+        assert!(form.shown_status().text.contains("down"));
+        assert!(form.shown_status().is_error);
         form.request_schemas();
         assert_eq!(form.take_requests(), [SourcesRequest::Schemas]);
     }
@@ -1795,7 +1773,7 @@ mod tests {
             },
         );
         assert!(form.take_accepted().is_empty());
-        assert_eq!(form.status_line(), "Enter an address.");
+        assert_eq!(form.shown_status(), StatusLine::error("Enter an address."));
         assert!(!form.validating());
     }
 

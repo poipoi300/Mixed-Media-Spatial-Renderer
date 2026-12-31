@@ -1890,11 +1890,29 @@ mod tests {
         // Only the real root itself is watched; the symlinked dir is skipped.
         assert_eq!(status.watched_dirs, 1);
 
-        // Writing inside the symlink target MUST NOT emit any event.
+        // Writing inside the symlink target MUST NOT emit any event; confirm by
+        // writing a legitimate sentinel file afterwards and waiting for it.
         fs::write(outside.path().join("secret2.png"), valid_png_bytes()).unwrap();
-        let events = drain_events_until(&mgr, Duration::from_millis(200), |evts| !evts.is_empty());
-        assert!(
-            events.is_empty(),
+        let sentinel = root.path().join("sentinel.png");
+        fs::write(&sentinel, valid_png_bytes()).unwrap();
+        let sentinel_canon = sentinel.canonicalize().unwrap();
+        let events = drain_events_until(&mgr, spatial_test_support::HANG_LIMIT, |evts| {
+            evts.iter().any(|e| match e {
+                FsWatchEvent::Upserted { paths, .. } => paths.contains(&sentinel_canon),
+                _ => false,
+            })
+        });
+        let upserted: Vec<PathBuf> = events
+            .iter()
+            .filter_map(|e| match e {
+                FsWatchEvent::Upserted { paths, .. } => Some(paths.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(
+            upserted,
+            vec![sentinel_canon.clone()],
             "symlinked outside directory must never emit events: {events:?}"
         );
 
@@ -1906,7 +1924,7 @@ mod tests {
             &BTreeSet::new(),
             LOCAL_MAX_DEPTH,
         );
-        assert!(walked.is_empty());
+        assert_eq!(walked, vec![sentinel_canon]);
     }
 
     #[test]
@@ -1940,7 +1958,7 @@ mod tests {
         fs::write(&good, valid_png_bytes()).unwrap();
         let good_canon = good.canonicalize().unwrap();
 
-        let events = drain_events_until(&mgr, Duration::from_secs(3), |evts| {
+        let events = drain_events_until(&mgr, spatial_test_support::HANG_LIMIT, |evts| {
             evts.iter().any(|e| match e {
                 FsWatchEvent::Upserted { paths, .. } => paths.contains(&good_canon),
                 _ => false,
@@ -1982,15 +2000,22 @@ mod tests {
         }
         let target_canon = target.canonicalize().unwrap();
 
-        // Must NOT be admitted while truncated.
-        let early = drain_events_until(&mgr, Duration::from_millis(250), |evts| {
+        // Must NOT be admitted while truncated; a complete sentinel written
+        // afterwards proves the watcher processed events without admitting it.
+        let sentinel = root.path().join("sentinel.png");
+        fs::write(&sentinel, &png).unwrap();
+        let sentinel_canon = sentinel.canonicalize().unwrap();
+        let early = drain_events_until(&mgr, spatial_test_support::HANG_LIMIT, |evts| {
             evts.iter().any(|e| match e {
-                FsWatchEvent::Upserted { paths, .. } => paths.contains(&target_canon),
+                FsWatchEvent::Upserted { paths, .. } => paths.contains(&sentinel_canon),
                 _ => false,
             })
         });
         assert!(
-            early.is_empty(),
+            !early.iter().any(|e| match e {
+                FsWatchEvent::Upserted { paths, .. } => paths.contains(&target_canon),
+                _ => false,
+            }),
             "truncated PNG without IEND must not be admitted: {early:?}"
         );
 
@@ -2001,7 +2026,7 @@ mod tests {
             file.flush().unwrap();
         }
 
-        let settled = drain_events_until(&mgr, Duration::from_secs(3), |evts| {
+        let settled = drain_events_until(&mgr, spatial_test_support::HANG_LIMIT, |evts| {
             evts.iter().any(|e| match e {
                 FsWatchEvent::Upserted { paths, .. } => paths.contains(&target_canon),
                 _ => false,
@@ -2032,7 +2057,7 @@ mod tests {
         assert_eq!(status.watched_dirs, 0);
 
         let root_canon = root.path().canonicalize().unwrap();
-        let degraded = drain_events_until(&mgr, Duration::from_secs(2), |evts| {
+        let degraded = drain_events_until(&mgr, spatial_test_support::HANG_LIMIT, |evts| {
             evts.iter().any(
                 |e| matches!(e, FsWatchEvent::WatcherDegraded { root, .. } if *root == root_canon),
             )
@@ -2047,7 +2072,7 @@ mod tests {
         fs::write(&nested_file, valid_png_bytes()).unwrap();
         let nested_canon = nested_file.canonicalize().unwrap();
 
-        let events = drain_events_until(&mgr, Duration::from_secs(3), |evts| {
+        let events = drain_events_until(&mgr, spatial_test_support::HANG_LIMIT, |evts| {
             evts.iter().any(|e| match e {
                 FsWatchEvent::Upserted { paths, .. } => paths.contains(&nested_canon),
                 _ => false,
@@ -2081,7 +2106,7 @@ mod tests {
         fs::write(&img, valid_png_bytes()).unwrap();
         let img_canon = img.canonicalize().unwrap();
 
-        let created = drain_events_until(&mgr, Duration::from_secs(3), |evts| {
+        let created = drain_events_until(&mgr, spatial_test_support::HANG_LIMIT, |evts| {
             evts.iter().any(|e| match e {
                 FsWatchEvent::Upserted { paths, .. } => paths.contains(&img_canon),
                 _ => false,
@@ -2110,7 +2135,7 @@ mod tests {
         // Remove the nested directory; must emit RemovedPrefix or Removed.
         let batch_canon = batch.canonicalize().unwrap();
         fs::remove_dir_all(&batch).unwrap();
-        let removed = drain_events_until(&mgr, Duration::from_secs(3), |evts| {
+        let removed = drain_events_until(&mgr, spatial_test_support::HANG_LIMIT, |evts| {
             evts.iter().any(|e| match e {
                 FsWatchEvent::RemovedPrefix { dir, .. } => *dir == batch_canon,
                 FsWatchEvent::Removed { paths, .. } => paths.contains(&img_canon),

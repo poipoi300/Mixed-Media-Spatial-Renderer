@@ -429,6 +429,12 @@ fn surface_look(surface: ChassisSurface, theme: &Theme) -> SurfaceLook {
     }
 }
 
+/// A surface's fill and the opacity it is drawn at.
+pub(super) fn surface_fill(surface: ChassisSurface, theme: &Theme) -> (Gradient, f32) {
+    let look = surface_look(surface, theme);
+    (look.fill, look.alpha)
+}
+
 /// Map a chassis spec and the theme onto shader parameters.
 pub fn chassis_uniform(chassis: &Chassis, theme: &Theme, node: NodeMetrics) -> ChassisUniform {
     let look = surface_look(chassis.surface, theme);

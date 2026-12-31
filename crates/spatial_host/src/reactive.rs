@@ -309,6 +309,20 @@ impl DwellGate {
         self
     }
 
+    pub fn set_manual_debounce(&mut self, manual_debounce: Duration) {
+        self.manual_debounce = manual_debounce;
+    }
+
+    pub fn has_plugin(&self, plugin_id: &str) -> bool {
+        self.plugins.contains_key(plugin_id)
+    }
+
+    pub fn plugin_in_flight(&self, plugin_id: &str) -> usize {
+        self.plugins
+            .get(plugin_id)
+            .map_or(0, |plugin| plugin.in_flight)
+    }
+
     pub fn coord_revision(&self) -> u64 {
         self.coord_revision
     }

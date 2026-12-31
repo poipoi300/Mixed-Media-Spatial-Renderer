@@ -21,4 +21,5 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+spatial_test_support = { path = "../spatial_test_support" }
 tempfile = "3"

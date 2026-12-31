@@ -27,7 +27,6 @@ use std::{
 };
 
 use bevy::prelude::*;
-use spatial_api::PointStatus;
 use spatial_geometry::normalized_or;
 use spatial_viewer_ui::{BillboardControls, NavigationSettings, PauseMenuState};
 
@@ -336,26 +335,13 @@ fn generate_dataset(scenario: &BenchScenario) -> (Vec<GeneratedPoint>, Vec3, Vec
         let jitter = 0.8 + 0.4 * rng.next_f32() as f64;
         let decode_secs = ((0.012 + 0.018 * megapixels) * jitter).clamp(0.008, 0.45);
 
-        let point = BillboardPoint {
-            semantic_target_eligible: false,
-            image_id,
-            point_key: None,
-            status: PointStatus::Ready,
-            path: format!("mem://{image_id}.png").into(),
-            display_face_path: Some(format!("mem://{image_id}.png").into()),
-            position,
-            metric_position: None,
-            scale: 1.0,
-            score,
-            is_query: false,
-            is_video: false,
-            duration_seconds: None,
-            source_size: (!scenario.unprobed).then_some(true_source_size),
-            coordinate_labels: [None, None, None],
-            media_rev: 0,
-            primary_rev: 0,
-            tile: None,
-        };
+        let point = crate::test_fixtures::point_with(image_id, position, |point| {
+            let path: std::sync::Arc<str> = format!("mem://{image_id}.png").into();
+            point.path = path.clone();
+            point.display_face_path = Some(path);
+            point.score = score;
+            point.source_size = (!scenario.unprobed).then_some(true_source_size);
+        });
         generated.push(GeneratedPoint {
             point,
             true_source_size,
@@ -523,7 +509,7 @@ fn run_scenario(scenario: &BenchScenario) -> BenchMetrics {
     let mut pause_menu = PauseMenuState::default();
     pause_menu.resume();
 
-    let mut app = App::new();
+    let mut app = crate::test_fixtures::bare_app();
     app.insert_resource(loading_state)
         .insert_resource(controls)
         .insert_resource(pause_menu)
@@ -589,19 +575,9 @@ fn run_scenario(scenario: &BenchScenario) -> BenchMetrics {
     }
 
     let (init_transform, init_vel) = camera_pose_at(scenario.trajectory, 0.0, min_p, max_p);
-    let camera_entity = app
-        .world_mut()
-        .spawn((
-            init_transform,
-            FlyCamera {
-                yaw: 0.0,
-                pitch: 0.0,
-                sensitivity: 0.0025,
-                velocity: init_vel,
-                velocity_response: 6.5,
-            },
-        ))
-        .id();
+    let camera_entity = crate::test_fixtures::camera_at(init_transform)
+        .with_fly(|camera| camera.velocity = init_vel)
+        .spawn(app.world_mut());
 
     let total_frames = (scenario.duration_s * SIM_FPS).round() as usize;
     let mut decode_queue: BinaryHeap<PendingSimulatedDecode> = BinaryHeap::new();
@@ -739,13 +715,8 @@ fn run_scenario(scenario: &BenchScenario) -> BenchMetrics {
             bounds_copy.radius = bounds_radius;
             let encoding_copy = *world.resource::<BillboardTextureEncoding>();
             let cam_t = *world.get::<Transform>(camera_entity).unwrap();
-            let cam_fly = FlyCamera {
-                yaw: 0.0,
-                pitch: 0.0,
-                sensitivity: 0.0025,
-                velocity: cam_velocity,
-                velocity_response: 6.5,
-            };
+            let cam_fly =
+                crate::test_fixtures::fly_camera_with(|camera| camera.velocity = cam_velocity);
             let mut queue = bevy::ecs::world::CommandQueue::default();
             world.resource_scope(|world, mut state: Mut<ImageLoadingState>| {
                 world.resource_scope(|world, mut budget: Mut<DecodeBudget>| {
@@ -943,13 +914,8 @@ fn run_scenario(scenario: &BenchScenario) -> BenchMetrics {
     // Final utility efficiency vs oracle greedy-by-utility within VRAM budget.
     let (cam_t_final, cam_v_final) =
         camera_pose_at(scenario.trajectory, scenario.duration_s, min_p, max_p);
-    let cam_fly_final = FlyCamera {
-        yaw: 0.0,
-        pitch: 0.0,
-        sensitivity: 0.0025,
-        velocity: cam_v_final,
-        velocity_response: 6.5,
-    };
+    let cam_fly_final =
+        crate::test_fixtures::fly_camera_with(|camera| camera.velocity = cam_v_final);
     let state = app.world().resource::<ImageLoadingState>();
     let nav = app.world().resource::<NavigationSettings>();
     let bounds = app.world().resource::<ViewBounds>();
@@ -1544,7 +1510,7 @@ fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
         })
         .collect();
 
-    let mut app = App::new();
+    let mut app = crate::test_fixtures::bare_app();
     let encoding = BillboardTextureEncoding {
         format: BillboardTextureFormat::Bc7,
         max_texture_side: 16_384,
@@ -1605,20 +1571,7 @@ fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
     let mut mid_loader = MidTileLoader::new();
     mid_loader.reset_for_points(&points, None, &atlas, &mut tiers);
 
-    let camera_entity = app
-        .world_mut()
-        .spawn((
-            Transform::IDENTITY,
-            FlyCamera {
-                yaw: 0.0,
-                pitch: 0.0,
-                sensitivity: 0.0025,
-                velocity: Vec3::ZERO,
-                velocity_response: 6.5,
-            },
-            Projection::Perspective(PerspectiveProjection::default()),
-        ))
-        .id();
+    let camera_entity = crate::test_fixtures::camera_at(Transform::IDENTITY).spawn(app.world_mut());
     app.insert_resource(state)
         .insert_resource(atlas)
         .insert_resource(bridge)
@@ -1725,13 +1678,7 @@ fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
             pause_copy.resume();
             let nav_copy = NavigationSettings::new(4.0, REF_DISTANCE);
             let bounds_copy = ViewBounds::default();
-            let cam_fly = FlyCamera {
-                yaw: 0.0,
-                pitch: 0.0,
-                sensitivity: 0.0025,
-                velocity: cam_v,
-                velocity_response: 6.5,
-            };
+            let cam_fly = crate::test_fixtures::fly_camera_with(|camera| camera.velocity = cam_v);
             let mut queue = bevy::ecs::world::CommandQueue::default();
             world.resource_scope(|world, mut state: Mut<ImageLoadingState>| {
                 world.resource_scope(|world, mut atlas: Mut<BaseBillboardAtlas>| {

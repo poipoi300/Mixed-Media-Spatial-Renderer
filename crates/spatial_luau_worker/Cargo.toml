@@ -15,4 +15,5 @@ url = "2"
 
 [dev-dependencies]
 serde_json.workspace = true
+spatial_test_support = { path = "../spatial_test_support" }
 tempfile = "3"

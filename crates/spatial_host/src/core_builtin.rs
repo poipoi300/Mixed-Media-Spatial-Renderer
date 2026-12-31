@@ -872,13 +872,13 @@ fn encode_bounded_poster_png(
     };
     let min_side = spatial_api::THUMBNAIL_BUCKETS[0];
     loop {
-        let has_alpha = rgba.chunks_exact(4).any(|px| px[3] < 255);
+        let has_alpha = rgba.as_chunks::<4>().0.iter().any(|px| px[3] < 255);
         let rgb_buf;
         let (pixels, color) = if has_alpha {
             (rgba.as_slice(), ExtendedColorType::Rgba8)
         } else {
             let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
-            for px in rgba.chunks_exact(4) {
+            for px in rgba.as_chunks::<4>().0 {
                 rgb.extend_from_slice(&px[..3]);
             }
             rgb_buf = rgb;
@@ -1121,8 +1121,11 @@ pub(crate) fn video_poster_sized(
                                     return None;
                                 }
                                 let dst = &mut out[sy * out_row_bytes..(sy + 1) * out_row_bytes];
-                                for (dst_px, px) in
-                                    dst.chunks_exact_mut(4).zip(raw_row.chunks_exact(3))
+                                for (dst_px, px) in dst
+                                    .as_chunks_mut::<4>()
+                                    .0
+                                    .iter_mut()
+                                    .zip(raw_row.as_chunks::<3>().0)
                                 {
                                     dst_px[0] = px[0];
                                     dst_px[1] = px[1];
@@ -1149,7 +1152,7 @@ pub(crate) fn video_poster_sized(
                                 next_row += 1;
                                 if channels == 4 {
                                     for (out_px, px) in
-                                        dst_row.iter_mut().zip(raw_row.chunks_exact(4))
+                                        dst_row.iter_mut().zip(raw_row.as_chunks::<4>().0)
                                     {
                                         let a = f32::from(px[3]) * (1.0 / 255.0);
                                         *out_px = [
@@ -1161,7 +1164,7 @@ pub(crate) fn video_poster_sized(
                                     }
                                 } else {
                                     for (out_px, px) in
-                                        dst_row.iter_mut().zip(raw_row.chunks_exact(3))
+                                        dst_row.iter_mut().zip(raw_row.as_chunks::<3>().0)
                                     {
                                         *out_px = [
                                             lut[px[0] as usize],
@@ -1318,7 +1321,7 @@ pub fn grid_section(values: &ControlValues) -> serde_json::Value {
              "maximum": 10.0, "step": 0.1, "value": number(values, SPACING, 1.2).clamp(1.0, 10.0),
              "submits": true, "persist": "view"},
             {"kind": "slider", "id": COLUMNS, "label": "Columns", "minimum": 1.0,
-             "maximum": 512.0, "step": 1.0, "value": number(values, COLUMNS, 12.0).clamp(1.0, 512.0).floor(),
+             "maximum": 512.0, "step": 1.0, "scale": "log", "editable": true, "value": number(values, COLUMNS, 12.0).clamp(1.0, 512.0).floor(),
              "submits": true, "persist": "view"}
         ]
     })

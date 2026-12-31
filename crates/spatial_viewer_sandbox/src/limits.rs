@@ -147,7 +147,7 @@ impl AggregateResourceLimiter {
         }
         let res = self
             .global_used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 let next = current.checked_add(delta)?;
                 (next <= self.global_cap_bytes).then_some(next)
             });
@@ -313,7 +313,7 @@ impl SurfaceMemoryLease {
         }
         let global_res =
             self.global_used
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                     let next = current.checked_add(delta)?;
                     (next <= self.global_cap_bytes).then_some(next)
                 });

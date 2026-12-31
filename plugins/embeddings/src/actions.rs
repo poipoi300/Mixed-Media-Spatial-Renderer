@@ -404,6 +404,7 @@ mod tests {
     fn test_runtime() -> Runtime {
         Runtime::new(
             Config::read(&ControlValues::new()).unwrap(),
+            crate::Timings::default(),
             #[cfg(unix)]
             Arc::default(),
         )

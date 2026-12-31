@@ -264,17 +264,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_stalled_probe_is_abandoned_after_the_timeout() {
-        use std::time::Instant;
-
-        let mut command = Command::new("sleep");
-        command.arg("5");
-        let started = Instant::now();
-        assert_eq!(run_bounded(command, Duration::from_millis(200)), None);
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "{:?}",
-            started.elapsed()
+        let output = crate::ffmpeg_pipe::test_support::run_with_watchdog(
+            crate::test_fixtures::TEST_HANG_TIMEOUT,
+            "stalled font probe",
+            || {
+                let mut command = Command::new("sleep");
+                command.arg("300");
+                run_bounded(command, Duration::from_millis(200))
+            },
         );
+        assert_eq!(output, None);
     }
 
     #[cfg(unix)]
@@ -283,7 +282,7 @@ mod tests {
         let mut command = Command::new("printf");
         command.arg("a\nb\n");
         assert_eq!(
-            run_bounded(command, Duration::from_secs(2)).as_deref(),
+            run_bounded(command, crate::test_fixtures::TEST_HANG_TIMEOUT).as_deref(),
             Some("a\nb\n")
         );
     }

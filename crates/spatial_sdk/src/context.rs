@@ -126,12 +126,17 @@ pub(crate) struct Connection {
     // Use a separate range from host-initiated requests for in-flight attachments.
     next_id: AtomicU64,
     budget: MemoryBudget,
+    max_frame_bytes: usize,
     outgoing: Sender<Outgoing>,
     control: Sender<RpcMessage>,
 }
 
 impl Connection {
-    pub fn new(outgoing: Sender<Outgoing>, control: Sender<RpcMessage>) -> Self {
+    pub fn with_max_frame_bytes(
+        outgoing: Sender<Outgoing>,
+        control: Sender<RpcMessage>,
+        max_frame_bytes: usize,
+    ) -> Self {
         Self {
             state: Mutex::new(ConnectionState::default()),
             changed: Condvar::new(),
@@ -139,13 +144,14 @@ impl Connection {
             yield_ack: AtomicU64::new(0),
             next_id: AtomicU64::new(1 << 63),
             budget: MemoryBudget::default_plugin(),
+            max_frame_bytes: max_frame_bytes.min(MAX_FRAME_BYTES),
             outgoing,
             control,
         }
     }
 
     fn encode(&self, message: RpcMessage) -> Result<Packet> {
-        let mut payload = BoundedPayload::default();
+        let mut payload = BoundedPayload::new(self.max_frame_bytes);
         if let Err(error) = serde_json::to_writer(&mut payload, &message) {
             if payload.overflowed {
                 // A typed code lets the host ask again for less.
@@ -1040,15 +1046,25 @@ fn wait_interval(cancel: &CancelToken, deadline: Option<Instant>) -> Result<Dura
 
 const OVERSIZED_FRAME: &str = "plugin frame exceeds maximum payload size";
 
-#[derive(Default)]
 struct BoundedPayload {
     bytes: Vec<u8>,
+    limit: usize,
     overflowed: bool,
+}
+
+impl BoundedPayload {
+    fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            limit,
+            overflowed: false,
+        }
+    }
 }
 
 impl Write for BoundedPayload {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > MAX_FRAME_BYTES - self.bytes.len() {
+        if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
             self.overflowed = true;
             return Err(io::Error::other(OVERSIZED_FRAME));
         }

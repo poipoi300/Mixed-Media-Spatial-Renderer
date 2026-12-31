@@ -419,7 +419,10 @@ pub fn toggle_uniform(
     let knob_radius = (node.size.y * 0.5 - KNOB_INSET_PX).max(1.0);
     let travel = KNOB_INSET_PX + knob_radius;
     let mut track = well(theme, node, 0.85, 4.0);
-    if toggle.on {
+    // Disabled, only the knob's side tells what it holds: nothing glows, as
+    // on a disabled slider.
+    let lit = toggle.on && !toggle.disabled;
+    if lit {
         let lit = Gradient::new(scaled(domain.cap, 0.63).bottom, domain.cap.bottom);
         track.fill_top = srgb(lit.top);
         track.fill_bottom = srgb(lit.bottom);
@@ -430,15 +433,19 @@ pub fn toggle_uniform(
             srgb(domain.cap.top),
         ];
         track.knob_line = srgb_lightened(toggle.accent.rim(theme), 0.7, 0.5);
-        track.knob = Vec4::new(node.size.x - travel, knob_radius, 1.0, 0.0);
     } else {
         let raised = theme.surface.raised;
         let top = srgb_scaled(raised.top, 1.52);
         track.knob_stops = [top, top, srgb_scaled(raised.bottom, 1.22)];
         let specular = theme.border.specular;
         track.knob_line = srgb_with_alpha(specular, 2.0);
-        track.knob = Vec4::new(travel, knob_radius, 0.0, 0.0);
     }
+    let knob_x = if toggle.on {
+        node.size.x - travel
+    } else {
+        travel
+    };
+    track.knob = Vec4::new(knob_x, knob_radius, f32::from(lit), 0.0);
     if state.engaged() && !toggle.disabled {
         for stop in &mut track.knob_stops {
             *stop = (stop.truncate() * 1.12).min(Vec3::ONE).extend(stop.w);
@@ -861,12 +868,19 @@ mod tests {
         assert_eq!(on.knob.x, 28.0);
         assert_eq!(on.knob.z, 1.0);
         assert_eq!(on.fill_bottom, srgb(theme.hardware.domain.cap.bottom));
-        let off = HudToggle {
+        let held = HudToggle {
             disabled: true,
             ..lit
         };
-        let disabled = toggle_uniform(&off, &theme, node, default());
+        let disabled = toggle_uniform(&held, &theme, node, default());
         assert_eq!(disabled.params.y, DISABLED_OPACITY);
+        assert_eq!(disabled.knob.x, on.knob.x, "it still says it is on");
+        assert_eq!(disabled.knob.z, 0.0);
+        assert_eq!(
+            (disabled.fill_top, disabled.fill_bottom, disabled.knob_stops),
+            (off.fill_top, off.fill_bottom, off.knob_stops),
+            "in the colors of a switch that is off"
+        );
     }
 
     #[test]

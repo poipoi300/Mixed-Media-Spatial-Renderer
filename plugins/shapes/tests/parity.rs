@@ -309,46 +309,18 @@ fn manifest_declares_every_legacy_control() {
 #[cfg(unix)]
 #[test]
 fn projects_over_the_sdk_streams() {
-    use std::net::Shutdown;
-    use std::os::unix::net::UnixStream;
-    use std::time::Duration;
-
-    use serde_json::{json, Value};
-    use spatial_sdk::protocol::{
-        read_frame, write_json_rpc, RpcMessage, RpcRequest, PROTOCOL_VERSION,
-    };
+    use serde_json::json;
+    use spatial_sdk::protocol::PROTOCOL_VERSION;
     use spatial_sdk::{PluginIdentity, PluginServer};
+    use spatial_test_support::plugin::PluginSession;
 
-    let (mut client, stream) = UnixStream::pair().unwrap();
-    client
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let reader = stream.try_clone().unwrap();
-    let server = std::thread::spawn(move || {
+    let mut session = PluginSession::spawn(|reader, stream| {
         PluginServer::new(Shapes::default())
             .with_identity(PluginIdentity::default())
             .with_layout(Shapes::default())
             .run_over_streams(reader, stream)
     });
-    let mut request = |id: u64, method, params| {
-        write_json_rpc(
-            &mut client,
-            &RpcMessage::Request(RpcRequest::new(id, method, params)),
-        )
-        .unwrap();
-        let RpcMessage::Response(response) = read_frame(&mut client, None)
-            .unwrap()
-            .unwrap()
-            .decode_json_rpc()
-            .unwrap()
-        else {
-            panic!("expected a response");
-        };
-        assert_eq!(response.id, spatial_sdk::protocol::RpcId::Number(id));
-        assert!(response.error.is_none(), "{:?}", response.error);
-        response.result.unwrap_or(Value::Null)
-    };
-    let hello = request(
+    session.request(
         1,
         "plugin.hello",
         json!({
@@ -359,17 +331,17 @@ fn projects_over_the_sdk_streams() {
             "data_dir": ""
         }),
     );
+    let hello = session.ok(1);
     assert_eq!(hello["capabilities"], json!(["layout"]));
     let expected = params(9);
-    let projected = request(
+    session.request(
         2,
         "layout.project",
         serde_json::to_value(&expected).unwrap(),
     );
-    let projected: LayoutProjectResult = serde_json::from_value(projected).unwrap();
+    let projected: LayoutProjectResult = session.result(2);
     assert_eq!(projected, run(&Shapes::default(), &expected));
-    client.shutdown(Shutdown::Write).unwrap();
-    server.join().unwrap().unwrap();
+    session.close_and_join();
 }
 
 #[test]

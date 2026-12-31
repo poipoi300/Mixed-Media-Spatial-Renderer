@@ -1,0 +1,153 @@
+title = "Clicks go to what is in front: picture, folder, gizmo, strip, live window"
+
+[fixture]
+pictures = 3
+videos = 1
+seconds = 20
+folders = { trip = 4 }
+window = "Notes"
+
+[[steps]]
+settle = true
+
+[[steps]]
+click = "folder:trip"
+at = [0.85, 0.25]
+
+[[steps]]
+wait = "panels.open_folders == ['catalog / trip']"
+frames = 60
+
+[[steps]]
+settle = true
+
+[[steps]]
+capture = "folder-open"
+
+[[steps]]
+click = "picture:tundra.png"
+at = [0.08, 0.4]
+
+[[steps]]
+check = "selection.pictures == ['tundra.png']"
+why = "Tundra is in front of orchard there"
+
+[[steps]]
+click = "picture:orchard.png"
+at = [0.3, 0.3]
+
+[[steps]]
+check = "selection.pictures == ['orchard.png'] and panels.open_folders == ['catalog / trip']"
+why = "A picture takes the click and its open folder does not"
+
+[[steps]]
+settle = true
+
+[[steps]]
+capture = "gizmo"
+
+[[steps]]
+remember = "before"
+
+[[steps]]
+drag = "gizmo:y"
+by = [0, -40]
+hold = true
+
+[[steps]]
+capture = "gizmo-dragged"
+
+[[steps]]
+check = "thing('picture:orchard.png').at[1] - thing('picture:orchard.png', before).at[1] > 0.3"
+why = "The arrow takes the drag, not the picture behind it"
+
+[[steps]]
+check = "distance(thing('picture:tundra.png').at, thing('picture:tundra.png', before).at) < 0.01"
+why = "Only what is selected moves"
+
+[[steps]]
+release = true
+
+[[steps]]
+settle = true
+
+[[steps]]
+click = "picture:clip-1.mp4"
+
+[[steps]]
+key = "f"
+
+[[steps]]
+settle = true
+
+[[steps]]
+capture = "strip"
+
+[[steps]]
+click = "strip:clip-1.mp4/TimelineTrack"
+at = [0.25, 0.5]
+
+[[steps]]
+wait = "abs(videos['clip-1.mp4'].seconds - 5) < 0.5"
+frames = 30
+why = "The strip takes the click"
+
+[[steps]]
+check = "selection.pictures == ['clip-1.mp4']"
+why = "The clip and lantern, both behind the strip, do not"
+
+[[steps]]
+fly = "s"
+until = "thing('picture:clip-1.mp4').distance > 12"
+why = "Back, so that the window opens in front of everything"
+
+[[steps]]
+settle = true
+
+[[steps]]
+click = "PauseMenu"
+
+[[steps]]
+click = "Windows"
+
+[[steps]]
+click = "SessionCommandEdit"
+
+[[steps]]
+type = "fixture-window"
+
+[[steps]]
+click = "Launch ahead"
+
+[[steps]]
+wait = "shown('window:Notes')"
+
+[[steps]]
+settle = true
+
+[[steps]]
+capture = "window"
+
+[[steps]]
+reachable = "gizmo:y"
+why = "The gizmo is drawn over the window, so it also takes the press there"
+
+[[steps]]
+check = "'window:Notes' in pointer.under"
+why = "The window is there, behind the gizmo"
+
+[[steps]]
+click = "window:Notes"
+at = [0.4, 0.6]
+
+[[steps]]
+wait = "len(app.clicks) == 1"
+why = "The window takes the click"
+
+[[steps]]
+check = "len(pointer.under) > 1 and panels.open_folders == ['catalog / trip']"
+why = "The folder and pictures behind it do not"
+
+[[steps]]
+check = "panels.window_keyboard == 'Notes' and selection.count == 0"
+why = "It takes the keyboard, so nothing stays selected"

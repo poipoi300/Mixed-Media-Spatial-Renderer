@@ -15,7 +15,7 @@ use bevy::{
     ecs::system::SystemParam,
     prelude::*,
     window::PrimaryWindow,
-    winit::{EventLoopProxy, EventLoopProxyWrapper, UpdateMode, WinitSettings, WinitUserEvent},
+    winit::{EventLoopProxy, EventLoopProxyWrapper, WinitUserEvent},
 };
 use crossbeam_channel::{bounded, Receiver, Sender, TryRecvError};
 use spatial_api::{
@@ -34,8 +34,8 @@ use spatial_api::{
 use spatial_viewer_ui::{
     Action, BillboardControls, BillboardStats, ContextMenu, ContextMenuItem, ContextMenuModel,
     ContextMenuSection, ControlInput, ControlPanelState, NavigationSettings, NavigationTargets,
-    PauseMenuState, PendingSubmit, ScoreHudState, SessionHudState, SourcesForm, ViewSettings,
-    ViewerNotices,
+    PauseMenuState, PendingSubmit, ScoreHudState, SessionHudState, SourcesForm, StatusLine,
+    ViewSettings, ViewerNotices,
 };
 
 use crate::{
@@ -44,6 +44,7 @@ use crate::{
     background_work::CancelToken,
     base_atlas::{BaseAtlasRenderBridge, BaseBillboardAtlas},
     base_tile_loader::BaseTileLoader,
+    camera_look::angle_between,
     catalog_load::{
         apply_projection_to_scene, delta_preserves_layout, place_player,
         report_unknown_initial_controls, stabilize_streamed_projection_positions, CatalogLoadTask,
@@ -54,8 +55,9 @@ use crate::{
     discovery_previews::DiscoveryPreviewLoader,
     download_folder::probed_media,
     drop_in_background,
-    fit_view::{manual_camera_input, CameraFlight},
+    fit_view::CameraByHand,
     folders::{FolderLayoutInput, FolderViewState, PointKeys},
+    frame_pacing::wake,
     image_loading::ImageLoadingState,
     indexed_projection::{DeltaReport, ProjectionIndex},
     item_actions::ItemActions,
@@ -65,7 +67,6 @@ use crate::{
     plugins_client::PluginsClient,
     point_cloud::{PointCloud, ViewBounds},
     sources_store::{legacy_url_catalogs, local_roots, save_last_sources},
-    trajectories::TrajectoryPaths,
     ExplorerScene, FlyCamera,
 };
 
@@ -143,12 +144,6 @@ fn mib_bytes(mib: u32) -> usize {
 
 fn advertise_capabilities() -> Vec<String> {
     CAPABILITIES.into_iter().map(str::to_owned).collect()
-}
-
-fn wake(proxy: &Option<EventLoopProxy<WinitUserEvent>>) {
-    if let Some(proxy) = proxy {
-        let _ = proxy.send_event(WinitUserEvent::WakeUp);
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -639,32 +634,28 @@ impl SessionStreamTask {
         self.capabilities.contains(CAPABILITY_ROOTLESS)
     }
 
-    pub(crate) fn gpu_policy(&self, slider_budget: usize) -> (usize, bool) {
-        let normal = self
+    /// Keep the host ceiling independent of in-progress slider edits.
+    pub(crate) fn gpu_policy(&self) -> (Option<usize>, bool) {
+        let yielding = self.yielding();
+        let ceiling = self
             .safe_ceiling
-            .map_or(slider_budget, |ceiling| slider_budget.min(ceiling));
-        let budget = if self.yielding() {
-            self.server_budget
-                .map_or(normal, |target| target.min(normal))
-        } else {
-            normal
-        };
-        (budget, self.yielding())
-    }
-
-    /// True ONLY when the session actively constrains the GPU budget beyond
-    /// the user's UI slider (active GPU yield or a server ceiling below the
-    /// slider). False when echoing the slider unchanged so UI slider debounce
-    /// and Mid growth reservations are preserved during connected sessions.
-    pub(crate) fn gpu_policy_is_constrained(&self, slider_budget: usize) -> bool {
-        self.yielding()
-            || self
-                .safe_ceiling
-                .is_some_and(|ceiling| ceiling < slider_budget)
+            .into_iter()
+            .chain(self.server_budget.filter(|_| yielding))
+            .min();
+        (ceiling, yielding)
     }
 
     fn server_yield(&self) -> bool {
         self.server_wants_yield && self.lend_gpu_to_plugins
+    }
+
+    /// Lending the GPU only allows faster updates for camera navigation.
+    pub(crate) fn yield_interval(&self) -> Option<Duration> {
+        self.yielding().then_some(if self.cadence.moving {
+            YIELD_FRAME_INTERVAL
+        } else {
+            YIELD_IDLE_FRAME_INTERVAL
+        })
     }
 
     fn yielding(&self) -> bool {
@@ -1217,6 +1208,7 @@ impl SessionStreamTask {
                 Err(crossbeam_channel::TryRecvError::Empty) => break,
                 Err(crossbeam_channel::TryRecvError::Disconnected) => StreamUpdate::Closed,
             };
+            changes.received = true;
             let StreamUpdate::Event(event) = update else {
                 self.disconnect_and_retry(&scene.client);
                 break;
@@ -1731,6 +1723,8 @@ struct OpenedView {
 
 #[derive(Default)]
 struct SessionChanges {
+    /// A message actually drained this frame, including progress-only updates.
+    received: bool,
     /// What turns the page on show into the next one, until it is laid out.
     steps: Vec<PageStep>,
     /// The next page, laid out.
@@ -1792,8 +1786,6 @@ pub(crate) struct SessionSceneState<'w> {
     catalog: ResMut<'w, CatalogLoadTask>,
     arrangements: ResMut<'w, ArrangementStore>,
     folder_view: ResMut<'w, FolderViewState>,
-    trajectories: ResMut<'w, TrajectoryPaths>,
-    flight: ResMut<'w, CameraFlight>,
     view_settings: Res<'w, ViewSettings>,
     notices: ResMut<'w, ViewerNotices>,
     sources_form: Option<Res<'w, SourcesForm>>,
@@ -1833,6 +1825,12 @@ pub(crate) fn poll_session_stream(
         queries.metadata_slots.as_deref(),
         now,
     );
+    if next
+        .as_ref()
+        .is_none_or(|changes| changes.received || changes.page.is_some())
+    {
+        commands.trigger(crate::frame_pacing::Draw);
+    }
     // These do not wait for the page they came with: the user can load again
     // before it is laid out, which drops it.
     if let Some(update) = session.sources_updated.take() {
@@ -1899,8 +1897,8 @@ pub(crate) fn poll_session_stream(
         controls.reset_session();
         changes.panel.get_or_insert_with(ControlPanel::default);
         changes.trajectories.get_or_insert_with(Vec::new);
-        state.trajectories.reset();
-        state.flight.cancel();
+        queries.autopilot.paths.reset();
+        queries.autopilot.flight.cancel();
     }
     let panel_or_load_changed = changes.panel.is_some() || changes.flush_projection;
     if let Some(notice) = session.take_notice() {
@@ -1961,18 +1959,13 @@ pub(crate) fn poll_session_stream(
         }
     }
     let live_camera_untouched = reset_placement
-        || queries
-            .camera
-            .single()
-            .ok()
-            .is_none_or(|(transform, camera)| {
-                menu.initial_player_placement.untouched(
-                    transform.translation,
-                    camera.yaw,
-                    camera.pitch,
-                    navigation.base_speed,
-                )
-            });
+        || queries.camera.single().ok().is_none_or(|(transform, _)| {
+            menu.initial_player_placement.untouched(
+                transform.translation,
+                transform.rotation,
+                navigation.base_speed,
+            )
+        });
     let camera_unchanged = !state.view_settings.remember_camera || live_camera_untouched;
     let mut migrated_live = false;
     let reload_origin = if reset_placement {
@@ -2019,7 +2012,7 @@ pub(crate) fn poll_session_stream(
     }
 
     if let Some(trajectories) = changes.trajectories {
-        state.trajectories.set_paths(trajectories);
+        queries.autopilot.paths.set_paths(trajectories);
     }
     if let Some(page) = changes.page {
         // A relayout in flight holds the old projection. This layout already
@@ -2069,7 +2062,7 @@ pub(crate) fn poll_session_stream(
         if let Some(placed) = placed {
             menu.initial_player_placement.placed = Some(placed);
         }
-    } else if let Some(placement) = menu.initial_player_placement.for_projection(
+    } else if let Some(placement) = menu.initial_player_placement.for_shown_projection(
         !scene.projection.points.is_empty(),
         session.load_complete,
         queries.camera.single().ok(),
@@ -2122,9 +2115,12 @@ pub(crate) fn poll_session_stream(
             changes.snapshot.then_some("Loading catalog...")
         }
     });
-    if let Some(status) = status {
-        if menu.start_menu.status != status {
-            menu.start_menu.set_status(status);
+    if let Some(text) = status {
+        let is_error = session.load_error.is_some();
+        let shown = &menu.start_menu.status;
+        if shown.text != text || shown.is_error != is_error {
+            let text = text.to_owned();
+            menu.start_menu.set_status(StatusLine { text, is_error });
         }
     }
 }
@@ -2153,10 +2149,9 @@ pub(crate) fn apply_session_gpu_policy(
     }
     session.lend_gpu_to_plugins = hud.as_deref().is_some_and(|hud| hud.lend_gpu_to_plugins);
     let slider_budget = controls.texture_budget_bytes();
-    let (budget, yielding) = session.gpu_policy(slider_budget);
-    let constrained = session.gpu_policy_is_constrained(slider_budget);
+    let (ceiling, yielding) = session.gpu_policy();
     let was_paused = loading.uploads_paused();
-    loading.set_session_gpu_policy_constrained(budget, yielding, constrained);
+    loading.apply_session_limit(ceiling, yielding, slider_budget);
     let is_paused = loading.uploads_paused();
     if is_paused {
         if let Some(bridge) = base_bridge.as_deref_mut() {
@@ -2397,6 +2392,7 @@ pub(crate) fn drive_source_approvals(
 
 #[derive(Default)]
 struct ViewportCadence {
+    moving: bool,
     pose: Option<Transform>,
     still_since: Option<Duration>,
     dwell_reported: bool,
@@ -2417,6 +2413,9 @@ struct ReportedState {
     lend_gpu: bool,
 }
 
+/// The least turn from one frame to the next that counts as moving.
+const MOVING_RADIANS: f32 = 1e-3;
+
 impl ViewportCadence {
     fn update_motion(
         &mut self,
@@ -2429,8 +2428,9 @@ impl ViewportCadence {
             && (camera_input
                 || self.pose.is_some_and(|previous| {
                     previous.translation.distance_squared(pose.translation) > 0.000001
-                        || previous.rotation.dot(pose.rotation).abs() < 1.0 - f32::EPSILON
+                        || angle_between(previous.rotation, pose.rotation) > MOVING_RADIANS
                 }));
+        self.moving = moving;
         self.pose = Some(*pose);
         if moving || !active {
             self.still_since = None;
@@ -2576,6 +2576,22 @@ pub(crate) struct SessionAtlasTelemetry<'w> {
     discover: Option<Res<'w, DiscoveryPreviewLoader>>,
 }
 
+fn pace_yielded_frames_with(
+    yielding: bool,
+    last_frame: &mut Option<Instant>,
+    mut now: impl FnMut() -> Instant,
+    mut sleep: impl FnMut(Duration),
+) {
+    if !yielding {
+        *last_frame = None;
+        return;
+    }
+    if let Some(previous) = *last_frame {
+        sleep(YIELD_FRAME_INTERVAL.saturating_sub(now().saturating_duration_since(previous)));
+    }
+    *last_frame = Some(now());
+}
+
 /// Holds frames to [`YIELD_FRAME_INTERVAL`] while the GPU is yielded. The
 /// reactive update mode alone draws a frame for every input event, so moving
 /// the mouse brought back the full frame rate. The first frame after an idle
@@ -2584,14 +2600,12 @@ pub(crate) fn pace_yielded_frames(
     session: Option<Res<SessionStreamTask>>,
     mut last_frame: Local<Option<Instant>>,
 ) {
-    if !session.is_some_and(|session| session.yielding()) {
-        *last_frame = None;
-        return;
-    }
-    if let Some(last_frame) = *last_frame {
-        std::thread::sleep(YIELD_FRAME_INTERVAL.saturating_sub(last_frame.elapsed()));
-    }
-    *last_frame = Some(Instant::now());
+    pace_yielded_frames_with(
+        session.is_some_and(|session| session.yielding()),
+        &mut last_frame,
+        Instant::now,
+        std::thread::sleep,
+    );
 }
 
 pub(crate) fn report_session_viewport(
@@ -2601,9 +2615,8 @@ pub(crate) fn report_session_viewport(
     loading: Res<ImageLoadingState>,
     atlas_telemetry: SessionAtlasTelemetry,
     camera: Query<(&Transform, &FlyCamera)>,
-    input: ControlInput,
+    by_hand: CameraByHand,
     pause: Res<PauseMenuState>,
-    mut winit: Option<ResMut<WinitSettings>>,
     mut hud: ResMut<SessionHudState>,
 ) {
     let Some(mut session) = session else {
@@ -2619,7 +2632,7 @@ pub(crate) fn report_session_viewport(
     let active = !pause.paused;
     let moving = session
         .cadence
-        .update_motion(now, camera, active, manual_camera_input(&input));
+        .update_motion(now, camera, active, by_hand.moves());
     let budget = loading.total_texture_budget_bytes();
     let committed_vram_bytes = loading
         .committed_vram_bytes()
@@ -2673,26 +2686,6 @@ pub(crate) fn report_session_viewport(
         atlas_telemetry.discover.as_deref(),
     );
 
-    if let Some(settings) = winit.as_mut() {
-        let next = if yielding {
-            let mode = UpdateMode::reactive(if moving {
-                YIELD_FRAME_INTERVAL
-            } else {
-                YIELD_IDLE_FRAME_INTERVAL
-            });
-            WinitSettings {
-                focused_mode: mode,
-                unfocused_mode: mode,
-            }
-        } else {
-            WinitSettings::game()
-        };
-        if settings.focused_mode != next.focused_mode
-            || settings.unfocused_mode != next.unfocused_mode
-        {
-            **settings = next;
-        }
-    }
     let status = session.load_status().or_else(|| {
         if yielding {
             Some(if session.manual_yield {
@@ -2720,7 +2713,8 @@ pub(crate) fn report_session_viewport(
     }
     let camera_reports = session.supports_viewport();
     let reactive = session.supports_reactive_sessions();
-    let manual = camera_reports && active && input.just_pressed(Action::SessionGenerateHere);
+    let manual =
+        camera_reports && active && by_hand.input.just_pressed(Action::SessionGenerateHere);
     let dwell = camera_reports && session.cadence.dwell_due(now);
     let reactive_dwell =
         camera_reports && reactive && active && !moving && session.cadence.reactive_dwell_due(now);

@@ -868,7 +868,9 @@ mod tests {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
                 if let Some(started) = self.started.take() {
                     started.send(()).unwrap();
-                    self.resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                    self.resume
+                        .recv_timeout(spatial_test_support::HANG_LIMIT)
+                        .unwrap();
                 }
                 self.bytes.read(buf)
             }
@@ -892,7 +894,9 @@ mod tests {
                     &CancelToken::default(),
                 )
             });
-            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            ready
+                .recv_timeout(spatial_test_support::HANG_LIMIT)
+                .unwrap();
             let too_large = stream_to_immutable_file(
                 &mut Cursor::new(b"video-too-long"),
                 dir.path(),

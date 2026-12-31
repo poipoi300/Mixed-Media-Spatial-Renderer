@@ -294,10 +294,10 @@ def build_cargo_env(
     `SPATIAL_VIEWER_SDK_DIR` or sibling Git worktrees when `workspace_root` lacks a local
     `.sdks/` directory.
 
-    On Linux, `spatial_viewer` links prebuilt `intel_tex_2` static C++ archives that
-    reference `__gxx_personality_v0`, requiring `-C link-arg=-lstdc++`. When setting
-    `RUSTFLAGS` from scratch, preserve the machine's `mold` + unpacked split-debuginfo
-    flags so incremental release builds reuse existing artifacts cleanly.
+    Normal builds leave `RUSTFLAGS` untouched so Cargo uses the user's own config
+    (and `spatial_viewer/build.rs` already emits `cargo:rustc-link-lib=stdc++` on
+    Linux), allowing `make build`, `cargo build`, and `cargo nextest` to share
+    compiled artifacts and `sccache` entries.
 
     Under `cargo recast`, `spatial_viewer` is linked as a Rust `dylib`, which exports
     unreferenced `dlss_wgpu` D3D11 symbols on Linux; `-C relro-level=partial` keeps lazy
@@ -306,12 +306,10 @@ def build_cargo_env(
     env = dict(os.environ if base_env is None else base_env)
     if workspace_root is not None:
         env = resolve_sdk_env(workspace_root, env, platform=platform, which_fn=which_fn)
-    if not platform.startswith("linux"):
+    if not platform.startswith("linux") or not recast:
         return env
 
-    extra_flags: list[tuple[str, str]] = [("-C", "link-arg=-lstdc++")]
-    if recast:
-        extra_flags.append(("-C", "relro-level=partial"))
+    extra_flags: list[tuple[str, str]] = [("-C", "relro-level=partial")]
 
     encoded = env.get("CARGO_ENCODED_RUSTFLAGS", "")
     if encoded:

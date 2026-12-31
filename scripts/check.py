@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Run the Rust and script checks CI runs, stopping at the first failure.
+"""Run the Rust and script checks CI runs, stopping at the first failure
+unless told to go on.
 
 CI calls this script for each step, so both run the same commands, with two
 exceptions. Here, `test` uses nextest when it is installed; CI passes
@@ -9,6 +10,7 @@ does not need, as it runs `clippy` on Windows.
 Usage:
   python3 scripts/check.py              every check, in the order below
   python3 scripts/check.py clippy test  only these
+  python3 scripts/check.py --keep-going all of them, also after one fails
   python3 scripts/check.py --no-run test
                                         build the tests without running them
   python3 scripts/check.py --cargo-test test
@@ -88,6 +90,7 @@ def main() -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("checks", nargs="*", metavar="CHECK", help="checks to run (default: all)")
+    parser.add_argument("--keep-going", action="store_true", help="run the other checks after one fails")
     parser.add_argument("--no-run", action="store_true", help="build the tests without running them")
     parser.add_argument(
         "--cargo-test", action="store_true", help="run the tests as CI does, sharing a process, even with nextest here"
@@ -98,32 +101,33 @@ def main() -> int:
     names = [name for name in CHECKS if not args.checks or name in args.checks]
 
     summary = {name: "not run" for name in names}
-    failed = None
+    failed: list[str] = []
     for name in names:
+        if failed and not args.keep_going:
+            break
         if name == "windows-clippy" and sys.platform == "win32":
             summary[name] = "skipped: `clippy` already checks Windows here"
             continue
         if name == "windows-clippy" and not shutil.which("cargo-xwin"):
             # Not a skip: Windows would go unchecked while the exit code says it passed.
             summary[name] = "FAILED: cargo-xwin is missing (cargo install --locked cargo-xwin)"
-            failed = name
-            break
+            failed.append(name)
+            continue
         started = time.monotonic()
         for command in CHECKS[name][1](args):
             print(f"[check] {name}: {shlex.join(command)}", flush=True)
             if subprocess.run(command, cwd=ROOT).returncode:
-                failed = name
+                failed.append(name)
                 break
-        summary[name] = f"{'FAILED' if failed else 'passed'} in {time.monotonic() - started:.0f} s"
-        if failed:
-            break
+        outcome = "FAILED" if name in failed else "passed"
+        summary[name] = f"{outcome} in {time.monotonic() - started:.0f} s"
 
     print("\n[check] summary")
     for name, result in summary.items():
         print(f"  {name:<15} {result}")
     if failed:
-        print(f"[check] {failed} failed; run it alone with: python3 scripts/check.py {failed}")
-        if failed == "test" and use_nextest(args):
+        print(f"[check] failed: {', '.join(failed)}; run again with: python3 scripts/check.py {' '.join(failed)}")
+        if "test" in failed and use_nextest(args):
             print("[check] CI runs these with --cargo-test, which can fail differently")
     return 1 if failed else 0
 

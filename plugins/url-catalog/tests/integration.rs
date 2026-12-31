@@ -496,9 +496,7 @@ fn item_key_stays_stable_even_when_thumbnail_is_replaced_by_downloaded_video() {
 mod rpc_tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
-    use std::net::Shutdown;
     use std::net::TcpListener;
-    use std::os::unix::net::UnixStream;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
@@ -515,9 +513,192 @@ mod rpc_tests {
         CAP_ORIGIN, CAP_STREAMABLE, LABEL_SAVING, LABEL_SHOW_IN_FILE_BROWSER, LABEL_TRY_AGAIN,
     };
     use spatial_sdk::{PluginIdentity, PluginServer};
+    use spatial_test_support::plugin::PluginSession;
+    use spatial_test_support::HANG_LIMIT;
     use url_catalog::{FetchError, FetchEvent, FetchOptions, FetchedCatalog};
 
-    const WAIT: Duration = Duration::from_secs(5);
+    const WAIT: Duration = HANG_LIMIT;
+
+    #[test]
+    fn crawler_normal_entry_refuses_loopback_regardless_of_features() {
+        // Cargo.toml must define no feature capable of enabling loopback in the plugin.
+        let manifest = include_str!("../Cargo.toml");
+        assert!(
+            !manifest.contains("[features]") && !manifest.contains("test-loopback"),
+            "plugin manifest must not expose a loopback feature"
+        );
+
+        let v4_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let v4_port = v4_listener.local_addr().unwrap().port();
+        v4_listener.set_nonblocking(true).unwrap();
+
+        let v6_listener = std::net::TcpListener::bind("[::1]:0").ok();
+        let v6_port = v6_listener
+            .as_ref()
+            .map(|l| {
+                l.set_nonblocking(true).unwrap();
+                l.local_addr().unwrap().port()
+            })
+            .unwrap_or(v4_port);
+
+        let data = tempfile::tempdir().unwrap();
+        fs::create_dir_all(
+            data.path()
+                .join(spatial_api::DISCOVERY_TRANSFER)
+                .join("fetch-1"),
+        )
+        .unwrap();
+        let mut session = Session::spawn(UrlCatalogPlugin::new(), data.path().to_path_buf());
+        session.request(
+            1,
+            PLUGIN_CONFIGURE,
+            json!({"config_rev": 1, "settings": {}}),
+        );
+        session.ok(1);
+
+        let targets = [
+            format!("http://127.0.0.1:{v4_port}/gallery"),
+            format!("http://localhost:{v4_port}/gallery"),
+            format!("http://localhost:{v4_port}/a.png"),
+            format!("http://[::1]:{v6_port}/gallery"),
+        ];
+
+        let mut next_id = 10u64;
+        for url in &targets {
+            // Direct crawler validate/enumerate/fetch public entry points.
+            let cfg = spatial_api::ControlValues::from([
+                ("url".into(), spatial_api::ControlValue::Text(url.clone())),
+                (
+                    "crawler".into(),
+                    spatial_api::ControlValue::Text("html".into()),
+                ),
+            ]);
+            let validated = spatial_plugin_url_catalog::crawler::validate(cfg.clone());
+            assert!(
+                !validated.valid,
+                "validate must refuse {url}: {validated:?}"
+            );
+
+            let cancel = spatial_sdk::CancelToken::default();
+            let enum_err = spatial_plugin_url_catalog::crawler::enumerate(
+                spatial_api::CrawlerEnumerateParams {
+                    pool: spatial_api::SourceEntry {
+                        plugin_id: PLUGIN_ID.into(),
+                        entry_id: "loop".into(),
+                        config: cfg.clone(),
+                    },
+                    query: String::new(),
+                    cursor: None,
+                    limit: 10,
+                    budget: Default::default(),
+                    preview_only: false,
+                },
+                &cancel,
+            )
+            .unwrap_err();
+            assert!(
+                enum_err.to_string().contains("Non-public"),
+                "enumerate must refuse {url}: {enum_err}"
+            );
+
+            let fetched = spatial_plugin_url_catalog::crawler::fetch(
+                data.path(),
+                spatial_api::CrawlerFetchParams {
+                    transfer_id: "fetch-1".into(),
+                    pool: spatial_api::SourceEntry {
+                        plugin_id: PLUGIN_ID.into(),
+                        entry_id: "loop".into(),
+                        config: cfg.clone(),
+                    },
+                    candidate: spatial_api::CrawlCandidate {
+                        url: url.clone(),
+                        preview_url: None,
+                        provider_data: Default::default(),
+                    },
+                    variant: spatial_api::FetchVariant::Original,
+                    budget: Default::default(),
+                },
+                &cancel,
+            )
+            .unwrap();
+            let spatial_api::CrawlerFetchResult::Skipped { reason, .. } = fetched else {
+                panic!("fetch must refuse {url}, got {fetched:?}");
+            };
+            assert!(
+                reason.contains("Non-public"),
+                "fetch must refuse {url} as non-public, got {reason:?}"
+            );
+
+            // End-to-end RPC through the exact PluginServer wiring used by main.rs.
+            let id = next_id;
+            next_id += 1;
+            session.request(
+                id,
+                CRAWLER_ENUMERATE,
+                json!({
+                    "pool": {
+                        "plugin_id": PLUGIN_ID,
+                        "entry_id": "loop",
+                        "config": {"url": url, "crawler": "html"},
+                    },
+                    "query": "",
+                    "cursor": null,
+                    "limit": 10,
+                    "budget": spatial_api::CrawlBudget::default(),
+                    "preview_only": false,
+                }),
+            );
+            let resp = session.response(id);
+            let err = resp
+                .error
+                .as_ref()
+                .unwrap_or_else(|| panic!("RPC crawler.enumerate must refuse {url}: {resp:?}"));
+            assert!(
+                err.message.contains("Non-public"),
+                "RPC enumerate must refuse {url} as non-public, got {}",
+                err.message
+            );
+
+            let fid = next_id;
+            next_id += 1;
+            session.request(
+                fid,
+                CRAWLER_FETCH,
+                json!({
+                    "transfer_id": "fetch-1",
+                    "pool": {
+                        "plugin_id": PLUGIN_ID,
+                        "entry_id": "loop",
+                        "config": {"url": url, "crawler": "html"},
+                    },
+                    "candidate": {"url": url, "preview_url": null, "provider_data": {}},
+                    "variant": "original",
+                    "budget": spatial_api::CrawlBudget::default(),
+                }),
+            );
+            let reply: spatial_api::CrawlerFetchResult =
+                serde_json::from_value(session.ok(fid)).unwrap();
+            let spatial_api::CrawlerFetchResult::Skipped { reason, .. } = reply else {
+                panic!("RPC crawler.fetch must refuse {url}, got {reply:?}");
+            };
+            assert!(
+                reason.contains("Non-public"),
+                "RPC fetch must refuse {url} as non-public, got {reason:?}"
+            );
+        }
+
+        assert!(
+            matches!(v4_listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "loopback IPv4 listener must receive zero connections"
+        );
+        if let Some(v6) = v6_listener {
+            assert!(
+                matches!(v6.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+                "loopback IPv6 listener must receive zero connections"
+            );
+        }
+        session.finish();
+    }
 
     #[test]
     fn configuring_listing_and_validating_the_demo_never_start_it() {
@@ -583,15 +764,11 @@ mod rpc_tests {
 
     struct Session {
         updates: std::collections::VecDeque<spatial_plugin_protocol::content::ActionUpdate>,
-        stream: UnixStream,
-        server: thread::JoinHandle<spatial_sdk::Result<()>>,
+        rpc: PluginSession,
     }
 
     impl Session {
         fn spawn(plugin: UrlCatalogPlugin, data_dir: PathBuf) -> Self {
-            let (stream, peer) = UnixStream::pair().unwrap();
-            stream.set_read_timeout(Some(WAIT)).unwrap();
-            let reader = peer.try_clone().unwrap();
             let server = PluginServer::new(plugin.clone())
                 .with_identity(PluginIdentity {
                     plugin_id: PLUGIN_ID.to_owned(),
@@ -601,54 +778,42 @@ mod rpc_tests {
                     host_capabilities: Vec::new(),
                 })
                 .with_source(plugin.clone())
+                .with_crawler(spatial_plugin_url_catalog::crawler::Crawler::with_plugin(
+                    plugin.clone(),
+                ))
                 .with_action(plugin);
-            let handle = thread::spawn(move || server.run_over_streams(reader, peer));
             Self {
                 updates: Default::default(),
-                stream,
-                server: handle,
+                rpc: PluginSession::spawn(move |reader, peer| {
+                    server.run_over_streams(reader, peer)
+                }),
             }
-        }
-
-        fn send(&mut self, message: RpcMessage) {
-            write_json_rpc(&mut self.stream, &message).unwrap();
         }
 
         fn request(&mut self, id: u64, method: &str, params: Value) {
-            self.send(RpcMessage::Request(RpcRequest::new(id, method, params)));
+            self.rpc.request(id, method, params);
         }
 
         fn notify(&mut self, method: &str, params: Value) {
-            self.send(RpcMessage::Notification(RpcNotification::new(
-                method, params,
-            )));
+            self.rpc.notify(method, params);
         }
 
         fn next(&mut self) -> RpcMessage {
-            read_frame(&mut self.stream, None)
-                .unwrap()
-                .unwrap()
-                .decode_json_rpc()
-                .unwrap()
+            self.rpc.next_message()
         }
 
         fn response(&mut self, id: u64) -> RpcResponse {
-            loop {
-                match self.next() {
-                    RpcMessage::Response(response) => {
-                        assert_eq!(response.id, RpcId::Number(id));
-                        return response;
-                    }
-                    RpcMessage::Notification(note) if note.method == "plugin.log" => continue,
-                    RpcMessage::Notification(note) if note.method == ACTION_UPDATE => {
-                        self.updates
-                            .push_back(serde_json::from_value(note.params).unwrap());
-                    }
-                    other => {
-                        panic!("unexpected message while waiting for response {id}: {other:?}")
-                    }
+            let updates = &mut self.updates;
+            self.rpc.response_with(id, |note| {
+                if note.method == "plugin.log" {
+                    return;
                 }
-            }
+                if note.method == ACTION_UPDATE {
+                    updates.push_back(serde_json::from_value(note.params).unwrap());
+                } else {
+                    panic!("unexpected notification while waiting for response {id}: {note:?}");
+                }
+            })
         }
 
         fn next_action_update(&mut self, job_id: &str) -> spatial_api::ActionJobState {
@@ -718,11 +883,8 @@ mod rpc_tests {
             items
         }
 
-        fn finish(mut self) {
-            self.request(999, PLUGIN_SHUTDOWN, Value::Null);
-            self.ok(999);
-            let _ = self.stream.shutdown(Shutdown::Both);
-            self.server.join().unwrap().unwrap();
+        fn finish(self) {
+            self.rpc.finish();
         }
     }
 

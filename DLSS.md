@@ -40,9 +40,9 @@ driven directly instead.
 ## Done (committed, tested)
 
 **Bevy 0.15.3 → 0.18.1.** Needed because `dlss_wgpu`'s oldest release requires
-wgpu 26 and 0.15.3 is on wgpu 23. 0.18.1 is the newest version reachable
-without also moving the Rust toolchain — Bevy 0.19 needs rustc 1.95 against the
-pinned 1.89. Every splat file compiled unchanged across wgpu 23 → 27; the churn
+wgpu 26 and 0.15.3 is on wgpu 23. 0.18.1 was the newest version that built with
+the Rust 1.89 pinned at the time; Bevy 0.19 needs rustc 1.95, which the 1.100
+pinned now allows. Every splat file compiled unchanged across wgpu 23 → 27; the churn
 was all in the UI crate.
 
 **Motion vectors.** A `Rg32Float` texture, `SplatTextures::motion`, written by

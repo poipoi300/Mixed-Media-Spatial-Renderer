@@ -6,15 +6,16 @@
 use std::collections::HashSet;
 
 use bevy::prelude::*;
-use bevy::ui::RelativeCursorPosition;
 
 use crate::menu_style::{
-    menu_chassis, spawn_menu_body, spawn_menu_head, spawn_menu_key, spawn_toggle_row, spawn_tray,
+    spawn_menu_body, spawn_toggle_row, spawn_tray, ActiveMenuSlider, MenuScrollBody,
 };
+use crate::pause_window::spawn_page;
 use crate::{
-    set_button_color, set_disabled_button_color, set_disabled_switch, set_field, set_text_if_neq,
-    spawn_settings_slider, ButtonInteractionQuery, PauseMenuState, PauseScreen, UiButtonColorQuery,
-    UiTextQuery, ViewerUiButton, ViewerUiPanel, ViewerUiText,
+    dragged_sliders, set_button_color, set_disabled_button_color, set_disabled_switch, set_field,
+    set_text_if_neq, spawn_settings_slider, ButtonInteractionQuery, MenuSliderQuery,
+    PauseMenuState, PauseScreen, UiButtonColorQuery, UiPointerInput, UiTextQuery, ViewerUiButton,
+    ViewerUiPanel, ViewerUiText,
 };
 
 const MIN_DURATION_SCALE: f32 = 0.25;
@@ -197,14 +198,14 @@ type DimmableTextQuery<'w, 's> = Query<
     Or<(With<ViewerUiText>, With<DimmedWhileAnimationsDisabled>)>,
 >;
 
-pub(crate) fn spawn_animations_screen(overlay: &mut ChildSpawnerCommands) {
-    overlay
-        .spawn(menu_chassis(ViewerUiPanel::PauseAnimations, 380.0))
-        .with_children(|screen| {
-            spawn_menu_head(screen, "Animations", &[]);
-            spawn_menu_body(screen, PauseScreen::Animations, spawn_animation_trays);
-            spawn_menu_key(screen, ViewerUiButton::PauseBack, "Back");
-        });
+pub(crate) fn spawn_animations_page(pages: &mut ChildSpawnerCommands) {
+    spawn_page(pages, PauseScreen::Animations, |page| {
+        spawn_menu_body(
+            page,
+            MenuScrollBody::Page(PauseScreen::Animations),
+            spawn_animation_trays,
+        );
+    });
 }
 
 /// The animations screen's switches and scale.
@@ -241,9 +242,10 @@ fn spawn_animation_trays(screen: &mut ChildSpawnerCommands) {
 /// "Disable animations" overrides take no input while it is on.
 pub fn handle_animation_buttons(
     mut settings: ResMut<AnimationSettings>,
-    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    pointer: UiPointerInput,
+    active_slider: Option<Res<ActiveMenuSlider>>,
+    sliders: MenuSliderQuery,
     interaction_query: ButtonInteractionQuery,
-    slider_query: Query<(&Interaction, &ViewerUiButton, &RelativeCursorPosition), With<Button>>,
 ) {
     for (interaction, button) in &interaction_query {
         if *interaction != Interaction::Pressed {
@@ -259,17 +261,16 @@ pub fn handle_animation_buttons(
             _ => {}
         }
     }
-    if settings.all_disabled || !mouse_buttons.pressed(MouseButton::Left) {
+    if settings.all_disabled {
         return;
     }
-    for (interaction, button, cursor_position) in &slider_query {
-        if *interaction != Interaction::Pressed
-            || !matches!(button, ViewerUiButton::SetAnimationScaleFromSlider)
-        {
-            continue;
-        }
-        if let Some(position) = crate::cursor_fraction(cursor_position) {
-            settings.set_duration_scale_from_slider(position.x);
+    for (button, fraction) in dragged_sliders(
+        &sliders,
+        pointer.primary_pressed(),
+        active_slider.as_deref(),
+    ) {
+        if matches!(button, ViewerUiButton::SetAnimationScaleFromSlider) {
+            settings.set_duration_scale_from_slider(fraction);
         }
     }
 }
@@ -284,7 +285,7 @@ pub fn update_animation_text(
 ) {
     let open = pause_menu
         .as_deref()
-        .is_none_or(|menu| menu.paused && menu.screen == PauseScreen::Animations);
+        .is_none_or(|menu| menu.shows(PauseScreen::Animations));
     if !open {
         *was_open = false;
         return;
@@ -329,7 +330,7 @@ pub fn update_animation_panels(
 ) {
     let open = pause_menu
         .as_deref()
-        .is_none_or(|menu| menu.paused && menu.screen == PauseScreen::Animations);
+        .is_none_or(|menu| menu.shows(PauseScreen::Animations));
     if !open {
         *was_open = false;
         return;
@@ -410,6 +411,7 @@ pub fn update_animation_button_colors(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::ui::RelativeCursorPosition;
 
     /// The animation scale slider reaches both ends of its range at its
     /// edges; Bevy's cursor position is centered on the slider.
@@ -427,6 +429,7 @@ mod tests {
                 Button,
                 Interaction::Pressed,
                 ViewerUiButton::SetAnimationScaleFromSlider,
+                crate::menu_style::MenuSlider::default(),
                 RelativeCursorPosition {
                     cursor_over: true,
                     normalized: Some(Vec2::new(x, 0.0)),

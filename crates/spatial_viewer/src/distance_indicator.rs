@@ -1018,26 +1018,10 @@ mod tests {
     use bevy::mesh::VertexAttributeValues;
 
     fn point(position: Vec3) -> BillboardPoint {
-        BillboardPoint {
-            semantic_target_eligible: false,
-            image_id: 0,
-            point_key: None,
-            status: spatial_api::PointStatus::Ready,
-            path: "image".into(),
-            display_face_path: None,
-            position,
-            metric_position: None,
-            scale: 1.0,
-            score: None,
-            is_query: false,
-            is_video: false,
-            duration_seconds: None,
-            source_size: None,
-            coordinate_labels: [None, None, None],
-            media_rev: 0,
-            primary_rev: 0,
-            tile: None,
-        }
+        crate::test_fixtures::point_with(0, position, |point| {
+            point.path = "image".into();
+            point.display_face_path = None;
+        })
     }
 
     fn positions(mesh: &Mesh) -> &[[f32; 3]] {
@@ -1540,12 +1524,12 @@ mod tests {
     }
 
     fn overlay_app() -> App {
-        let mut scene = crate::tests::test_scene();
-        scene.image_points = vec![point(Vec3::ZERO), point(Vec3::Y)];
+        let mut scene =
+            crate::test_fixtures::scene_with_points(vec![point(Vec3::ZERO), point(Vec3::Y)]);
         for p in &mut scene.image_points {
             p.metric_position = Some(p.position);
         }
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.insert_resource(scene)
             .init_resource::<DebugSettings>()
             .init_resource::<Assets<Mesh>>()

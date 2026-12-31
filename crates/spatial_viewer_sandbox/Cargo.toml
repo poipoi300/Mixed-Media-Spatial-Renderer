@@ -22,6 +22,7 @@ wasmparser = "=0.236.1"
 wasmtime = { version = "=36.0.25", default-features = false, features = ["runtime", "cranelift", "component-model", "std"] }
 
 [dev-dependencies]
+spatial_test_support = { path = "../spatial_test_support" }
 wasm-encoder = "=0.236.1"
 wasmtime = { version = "=36.0.25", default-features = false, features = ["wat"] }
 wit-component = "=0.236.1"

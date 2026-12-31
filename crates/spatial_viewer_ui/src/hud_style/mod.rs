@@ -11,6 +11,7 @@
 //! code that owns each widget. [`EngravedLabel`] lays out the design's
 //! tracked uppercase labels.
 
+mod backing;
 mod cap_button;
 mod chassis;
 mod color;
@@ -32,6 +33,8 @@ use bevy::shader::load_shader_library;
 use bevy::ui::UiSystems;
 use bevy::ui_render::prelude::UiMaterialPlugin;
 
+use backing::back_text;
+pub use backing::{BackedMark, TextBacking};
 pub use cap_button::{
     cap_button_uniform, CapButton, CapButtonMaterial, CapButtonUniform, CapLed, HudAccent,
     CAP_TO_SEAT,
@@ -167,6 +170,7 @@ fn add_style_systems(app: &mut App) {
                 layout_engraved_labels,
                 (sync_segments, sync_key_pips).chain(),
                 style_key_labels,
+                back_text,
             )
                 .in_set(HudLayoutSystems),
         )

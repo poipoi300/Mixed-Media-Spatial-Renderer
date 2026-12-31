@@ -342,12 +342,44 @@ mod tests {
 
     #[test]
     fn parallel_work_comes_back_in_input_order() {
+        use std::sync::{Condvar, Mutex};
+
         let numbers: Vec<u64> = (0..50).collect();
-        let doubled = parallel_map(&numbers, 4, |number| {
-            // Later items finish first.
-            thread::sleep(std::time::Duration::from_millis(50 - number));
+        // Hold item 0 until every later item has finished so completion order
+        // is guaranteed to differ from input order with no sleeps.
+        let gate = (Mutex::new(numbers.len() - 1), Condvar::new());
+        let completion_order = Mutex::new(Vec::with_capacity(numbers.len()));
+        let doubled = parallel_map(&numbers, 4, |&number| {
+            if number == 0 {
+                let (remaining, ready) = &gate;
+                let (guard, timed_out) = ready
+                    .wait_timeout_while(
+                        remaining.lock().unwrap(),
+                        spatial_test_support::HANG_LIMIT,
+                        |left| *left > 0,
+                    )
+                    .unwrap();
+                assert!(
+                    !timed_out.timed_out() && *guard == 0,
+                    "later workers did not finish before hang limit"
+                );
+            }
+            completion_order.lock().unwrap().push(number);
+            if number != 0 {
+                let (remaining, ready) = &gate;
+                let mut left = remaining.lock().unwrap();
+                *left -= 1;
+                if *left == 0 {
+                    ready.notify_all();
+                }
+            }
             number * 2
         });
+        assert_eq!(
+            completion_order.into_inner().unwrap().last(),
+            Some(&0),
+            "item 0 must finish last so reordering is genuinely exercised"
+        );
         assert_eq!(
             doubled,
             numbers.iter().map(|number| number * 2).collect::<Vec<_>>()

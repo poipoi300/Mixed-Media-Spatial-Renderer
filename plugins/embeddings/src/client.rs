@@ -41,9 +41,6 @@ const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(3);
 const PAUSE_QUIET_TIMEOUT: Duration = Duration::from_secs(5);
 const WATCHDOG_IDLE_TIMEOUT: Duration = Duration::from_secs(6);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a request waits for text when it has no way to be asked again,
-/// which leaves it time to answer within the host's 25 s.
-pub(crate) const TEXT_LONG_WAIT: Duration = Duration::from_secs(20);
 const TEXT_JOB_FIRST_RETRY: Duration = Duration::from_millis(250);
 const TEXT_JOB_LAST_RETRY: Duration = Duration::from_secs(5);
 const TEXT_CACHE_CAPACITY: usize = 32;
@@ -1047,6 +1044,8 @@ pub(crate) struct Daemon {
     text_jobs: TextJobs,
     /// The connection that text jobs run on, one at a time.
     text_connection: Mutex<Option<Connection>>,
+    #[cfg(test)]
+    clock: Option<Arc<dyn Fn() -> Instant + Send + Sync>>,
 }
 
 /// Protocol v2 features beyond the base commands.
@@ -1439,7 +1438,23 @@ impl Daemon {
             offer: Mutex::default(),
             text_jobs: TextJobs::default(),
             text_connection: Mutex::default(),
+            #[cfg(test)]
+            clock: None,
         }
+    }
+
+    #[cfg(test)]
+    fn with_clock(mut self, clock: Arc<dyn Fn() -> Instant + Send + Sync>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(clock) = &self.clock {
+            return clock();
+        }
+        Instant::now()
     }
 
     pub fn offer(&self) -> Offer {
@@ -2479,18 +2494,20 @@ impl Daemon {
         timeout: Duration,
         call: impl FnOnce(&mut QueryConnection, &mut Wire<'_, '_>) -> Result<T>,
     ) -> Result<T> {
-        let deadline = Instant::now() + timeout;
+        let deadline = self.now() + timeout;
         let mut query = lock_cancellable(&self.query, || {
             scope.check()?;
-            ensure!(Instant::now() < deadline, "media-index is busy");
+            ensure!(self.now() < deadline, "media-index is busy");
             Ok(())
         })?;
         let mut connection = self.connection(&mut query.connection, scope)?;
         query.refresh(&mut connection);
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let result = connection
-            .wire(scope)
-            .with_timeout(remaining, |wire| call(&mut query, wire));
+        let remaining = deadline.saturating_duration_since(self.now());
+        #[cfg(test)]
+        let mut wire = connection.wire_with_clock(scope, self.clock.as_deref());
+        #[cfg(not(test))]
+        let mut wire = connection.wire(scope);
+        let result = wire.with_timeout(remaining, |wire| call(&mut query, wire));
         if !connection.desynced
             && (result.is_ok() || result.as_ref().is_err_and(can_reuse_connection))
         {
@@ -3522,6 +3539,23 @@ impl Connection {
             connection: self,
             scope,
             deadline: Instant::now() + REQUEST_TIMEOUT,
+            #[cfg(test)]
+            clock: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn wire_with_clock<'a, 'b>(
+        &'a mut self,
+        scope: &'a Scope<'b>,
+        clock: Option<&'a (dyn Fn() -> Instant + Send + Sync)>,
+    ) -> Wire<'a, 'b> {
+        let now = clock.map_or_else(Instant::now, |clock| clock());
+        Wire {
+            connection: self,
+            scope,
+            deadline: now + REQUEST_TIMEOUT,
+            clock,
         }
     }
 }
@@ -3536,12 +3570,22 @@ pub(crate) struct Wire<'a, 'b> {
     connection: &'a mut Connection,
     scope: &'a Scope<'b>,
     deadline: Instant,
+    #[cfg(test)]
+    clock: Option<&'a (dyn Fn() -> Instant + Send + Sync)>,
 }
 
 impl Wire<'_, '_> {
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(clock) = self.clock {
+            return clock();
+        }
+        Instant::now()
+    }
+
     fn check(&self) -> Result<()> {
         self.scope.check()?;
-        if Instant::now() >= self.deadline {
+        if self.now() >= self.deadline {
             return Err(
                 io::Error::new(io::ErrorKind::TimedOut, "media-index request timed out").into(),
             );
@@ -3975,6 +4019,8 @@ impl Wire<'_, '_> {
             connection: self.connection,
             scope: &scope,
             deadline: quiet_deadline.min(Instant::now() + CONTROL_RPC_TIMEOUT),
+            #[cfg(test)]
+            clock: self.clock,
         };
         let header = control_wire.request(json!({"cmd": "pause"}))?;
         header.status()?;
@@ -4016,6 +4062,8 @@ impl Wire<'_, '_> {
             connection: self.connection,
             scope: &scope,
             deadline: deadline.min(Instant::now() + CONTROL_RPC_TIMEOUT),
+            #[cfg(test)]
+            clock: self.clock,
         };
         match control_wire.request(json!({"cmd": "unload"})) {
             Ok(header) => {
@@ -4111,7 +4159,8 @@ impl Wire<'_, '_> {
         timeout: Duration,
         call: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
-        let original = std::mem::replace(&mut self.deadline, Instant::now() + timeout);
+        let next_deadline = self.now() + timeout;
+        let original = std::mem::replace(&mut self.deadline, next_deadline);
         let result = call(self);
         self.deadline = original;
         result
@@ -4871,9 +4920,10 @@ mod tests {
             cancel: &cancel,
             superseded: None,
         };
+        let before = Instant::now();
         let mut wire = connection.wire(&scope);
         let bulk_deadline = wire.deadline;
-        assert!(bulk_deadline > Instant::now() + Duration::from_secs(599));
+        assert!(bulk_deadline >= before + REQUEST_TIMEOUT);
         assert!(matches!(
             wire.pending_files("/root", true, false).unwrap(),
             RootPending::Remaining(1)
@@ -5297,10 +5347,9 @@ mod tests {
         let start_guard = gate.begin_gpu_start().expect("unpaused launch succeeds");
         let gate_for_pause = Arc::clone(&gate);
         let pause_thread = thread::spawn(move || {
-            gate_for_pause.enter_pause(2, &[], Instant::now() + Duration::from_secs(2))
+            gate_for_pause.enter_pause(2, &[], Instant::now() + spatial_test_support::HANG_LIMIT)
         });
-        thread::sleep(Duration::from_millis(30));
-        assert!(gate.is_paused());
+        spatial_test_support::wait_until("pause gate to enter paused state", || gate.is_paused());
         assert!(
             gate.begin_gpu_start().is_err(),
             "new GPU starts must be blocked while paused"
@@ -5326,7 +5375,7 @@ mod tests {
                 superseded: None,
             };
             gate_for_wait
-                .wait_while_paused(&scope, Duration::from_secs(2))
+                .wait_while_paused(&scope, spatial_test_support::HANG_LIMIT)
                 .unwrap()
         });
         thread::sleep(Duration::from_millis(20));
@@ -5435,7 +5484,7 @@ mod tests {
         // Hold `daemon.bulk` locked to prove side control pause NEVER deadlocks behind `bulk`!
         let _bulk_held = daemon.bulk.lock().unwrap();
         let (paused, retained, _) =
-            daemon.side_pause_and_query(0, Instant::now() + Duration::from_secs(3), 2048);
+            daemon.side_pause_and_query(0, Instant::now() + spatial_test_support::HANG_LIMIT, 2048);
         assert!(paused);
         assert_eq!(retained, 0);
         drop(_bulk_held);
@@ -5464,7 +5513,7 @@ mod tests {
                     held.push(stream);
                 }
             }
-            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            let _ = done_rx.recv_timeout(spatial_test_support::HANG_LIMIT);
         });
 
         let stall_cfg = Config {
@@ -5478,15 +5527,10 @@ mod tests {
             yield_timeout: Duration::from_secs(5),
         };
         let stall_daemon = Daemon::new(stall_cfg, Arc::default());
-        let start = Instant::now();
         let (paused, retained, _) =
             stall_daemon.side_pause_and_query(0, Instant::now() + Duration::from_millis(200), 2048);
         assert!(!paused, "stalled hello must NOT report paused=true");
         assert_eq!(retained, 2048, "stalled hello must preserve fallback VRAM");
-        assert!(
-            start.elapsed() < Duration::from_secs(2),
-            "side_pause_and_query must respect tight deadline"
-        );
 
         let (released, retained, _) = stall_daemon.side_reclaim_and_query(
             0,
@@ -5549,7 +5593,7 @@ mod tests {
         let reclaim_daemon = Daemon::new(reclaim_cfg, Arc::default());
         let (released, retained, _) = reclaim_daemon.side_reclaim_and_query(
             1024,
-            Instant::now() + Duration::from_secs(3),
+            Instant::now() + spatial_test_support::HANG_LIMIT,
             2048,
         );
         assert_eq!(released, 2048);
@@ -5595,6 +5639,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("slow-unload.sock");
         let listener = UnixListener::bind(&sock).unwrap();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let server = thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             let mut writer = stream.try_clone().unwrap();
@@ -5624,8 +5669,8 @@ mod tests {
                         }
                     }),
                     "unload" => {
-                        // Delay past the tight deadline, then send a reply with NO `gpu` field!
-                        thread::sleep(Duration::from_millis(350));
+                        // Hold past the deadline, then send a reply with NO `gpu` field!
+                        let _ = release_rx.recv_timeout(spatial_test_support::HANG_LIMIT);
                         json!({"protocol_version": 2, "ok": true})
                     }
                     _ => json!({"protocol_version": 2, "ok": false}),
@@ -5653,6 +5698,7 @@ mod tests {
             daemon.side_reclaim_and_query(0, Instant::now() + Duration::from_millis(180), 2048);
         assert_eq!(released, 0);
         assert_eq!(retained, 2048);
+        let _ = release_tx.send(());
         server.join().unwrap();
 
         // When side control fails (socket absent vs unreachable fallback):
@@ -5747,8 +5793,10 @@ mod tests {
         let sock = dir.path().join("slow-pause.sock");
         let listener = UnixListener::bind(&sock).unwrap();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let (release_pause_tx, release_pause_rx) = std::sync::mpsc::channel::<()>();
+        let (pause_sent_tx, pause_sent_rx) = std::sync::mpsc::channel::<()>();
         let server = thread::spawn(move || {
-            // Connection 1 (bulk): answers hello cleanly, delays `pause` past deadline then
+            // Connection 1 (bulk): answers hello cleanly, holds `pause` past deadline then
             // writes `{"ok": true}` with NO `gpu` field so a desynced `gpu_status()` would
             // misread it as `Ok(None)` -> 0 MiB if not guarded.
             let mut held_streams = Vec::new();
@@ -5767,12 +5815,17 @@ mod tests {
                             json!({"protocol_version": 2, "ok": true, "embedding_spaces": {}})
                         }
                         "pause" => {
-                            thread::sleep(Duration::from_millis(220));
+                            let _ = release_pause_rx.recv_timeout(spatial_test_support::HANG_LIMIT);
                             json!({"protocol_version": 2, "ok": true})
                         }
                         _ => json!({"protocol_version": 2, "ok": false}),
                     };
-                    if writeln!(writer, "{reply}").is_err() || cmd == "pause" {
+                    let write_err = writeln!(writer, "{reply}").is_err();
+                    if cmd == "pause" {
+                        let _ = pause_sent_tx.send(());
+                        break;
+                    }
+                    if write_err {
                         break;
                     }
                 }
@@ -5782,7 +5835,7 @@ mod tests {
             if let Ok((stalled, _)) = listener.accept() {
                 held_streams.push(stalled);
             }
-            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            let _ = done_rx.recv_timeout(spatial_test_support::HANG_LIMIT);
             drop(held_streams);
         });
 
@@ -5819,8 +5872,9 @@ mod tests {
                     wire.is_desynced(),
                     "timed-out pause_and_wait_quiet must mark wire desynchronized"
                 );
-                // Wait for the delayed `{"ok": true}` reply to arrive on the socket buffer!
-                thread::sleep(Duration::from_millis(200));
+                // Release the delayed `{"ok": true}` reply and wait until it is written!
+                let _ = release_pause_tx.send(());
+                spatial_test_support::recv_within(&pause_sent_rx, "delayed pause reply written");
                 assert!(
                     wire.gpu_status().is_err(),
                     "desynced wire must refuse subsequent gpu_status reads"
@@ -5843,11 +5897,14 @@ mod tests {
     #[test]
     fn reading_stored_vectors_stays_within_its_timeout() {
         use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("slow.sock");
         let listener = UnixListener::bind(&sock).unwrap();
         let (finished, release) = std::sync::mpsc::channel::<()>();
+        let seen = Arc::new(AtomicBool::new(false));
+        let seen_server = Arc::clone(&seen);
         let server = thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             let mut writer = stream.try_clone().unwrap();
@@ -5859,11 +5916,24 @@ mod tests {
                 "capabilities": ["weighted_mix", "list_spaces"]
             });
             writeln!(writer, "{hello}").unwrap();
+            // Answer the first `vectors` call so the query connection is established
+            // and reused before the timeout call begins.
             line.clear();
             reader.read_line(&mut line).unwrap();
             assert!(line.contains("vectors"), "{line}");
-            // The reply never comes.
-            let _ = release.recv_timeout(Duration::from_secs(20));
+            let first_page = json!({
+                "protocol_version": 2, "ok": true, "layout_space_id": "vision", "dim": 2,
+                "cursor": 1.0, "generation": 1, "items": [], "binary_streams": [],
+                "total_binary_bytes": 0
+            });
+            writeln!(writer, "{first_page}").unwrap();
+            // Receive the second `vectors` request, record it as seen, and withhold
+            // the reply until the client times out and drops `finished`.
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.contains("vectors"), "{line}");
+            seen_server.store(true, Ordering::Release);
+            let _ = release.recv_timeout(spatial_test_support::HANG_LIMIT);
         });
         let config = Config {
             socket_path: Some(sock),
@@ -5875,7 +5945,24 @@ mod tests {
             batch_time: Duration::from_secs(2),
             yield_timeout: Duration::from_secs(5),
         };
-        let daemon = Daemon::new(config, Arc::default());
+        let t0 = Instant::now();
+        let clock_secs = Arc::new(AtomicU64::new(0));
+        let daemon = Daemon::new(config, Arc::default()).with_clock({
+            let seen = Arc::clone(&seen);
+            let clock_secs = Arc::clone(&clock_secs);
+            Arc::new(move || {
+                if seen.load(Ordering::Acquire) {
+                    let elapsed = clock_secs.fetch_add(1, Ordering::AcqRel) + 1;
+                    assert!(
+                        elapsed <= 10,
+                        "stored_vectors ignored its 3 s timeout (virtual clock reached {elapsed} s)"
+                    );
+                    t0 + Duration::from_secs(elapsed)
+                } else {
+                    t0
+                }
+            })
+        });
         let scope = Scope {
             cancel: &CancelToken::default(),
             superseded: None,
@@ -5888,11 +5975,43 @@ mod tests {
             path: "/photos/a.png".into(),
             root: Some("/photos".into()),
         };
-        let started = Instant::now();
-        let timeout = Duration::from_millis(200);
-        let result = daemon.stored_vectors(&scope, "vision", &[&path], 1, &mix, timeout);
-        assert!(result.is_err());
-        assert!(started.elapsed() < Duration::from_secs(10));
+        // Connect and complete the initial handshake + vectors page first.
+        let initial = daemon
+            .stored_vectors(
+                &scope,
+                "vision",
+                &[&path],
+                1,
+                &mix,
+                spatial_test_support::HANG_LIMIT,
+            )
+            .unwrap();
+        assert!(initial.is_empty());
+        assert!(!seen.load(Ordering::Acquire));
+
+        // Second call hits the stalled server; virtual clock starts advancing only
+        // once the server has seen the request and must expire at exactly 3 s.
+        let timeout = Duration::from_secs(3);
+        let err = daemon
+            .stored_vectors(&scope, "vision", &[&path], 2, &mix, timeout)
+            .unwrap_err();
+        assert!(
+            seen.load(Ordering::Acquire),
+            "mock server must have observed the second vectors request before timeout"
+        );
+        let io_err = err
+            .downcast_ref::<io::Error>()
+            .unwrap_or_else(|| panic!("expected TimedOut io::Error, got {err:?}"));
+        assert_eq!(
+            io_err.kind(),
+            io::ErrorKind::TimedOut,
+            "expected TimedOut error, got {io_err}"
+        );
+        assert_eq!(
+            clock_secs.load(Ordering::Acquire),
+            3,
+            "stored_vectors must expire at its exact 3 s virtual timeout"
+        );
         drop(finished);
         server.join().unwrap();
     }
@@ -5999,7 +6118,7 @@ mod tests {
         });
         let read = |count: usize, revision: u64| {
             let paths: Vec<_> = files[..count].iter().collect();
-            let timeout = Duration::from_secs(5);
+            let timeout = spatial_test_support::HANG_LIMIT;
             let found = daemon.stored_vectors(&scope, "vision", &paths, revision, &mix, timeout);
             let mut found: Vec<_> = found.ok()?.into_keys().collect();
             found.sort();

@@ -1658,7 +1658,7 @@ mod tests {
             wasm_bytes: Arc::from([]),
         };
 
-        // The end-to-end deferral test in tests/lifecycle.rs verifies tick
+        // The end-to-end deferral test in tests/integration/lifecycle.rs verifies tick
         // carry-over with live modules.
         let mut rec = ModuleRecord::new_loading(make_spec("a"), 1);
         rec.status = ModuleStatus::Running;

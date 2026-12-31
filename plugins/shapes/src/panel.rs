@@ -152,6 +152,7 @@ impl Controls {
                 minimum: MIN_RADIUS,
                 maximum: MAX_RADIUS,
                 step: 0.5,
+                scale: Default::default(),
                 disabled: self.shape == Shape::Folders,
                 submits: true,
                 unit: Some("u".into()),

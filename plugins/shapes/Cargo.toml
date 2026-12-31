@@ -15,4 +15,5 @@ spatial_sdk = { path = "../../crates/spatial_sdk" }
 
 [dev-dependencies]
 serde.workspace = true
+spatial_test_support = { path = "../../crates/spatial_test_support" }
 tempfile = "3"

@@ -87,16 +87,12 @@ fn start_app() {
     // and writes none of the user's settings.
     let gallery = ["--ui-gallery", "unused"].map(str::to_owned);
     let args = ViewerArgs::parse_args(gallery.into_iter()).unwrap();
-    let mut app = crate::build_app(
-        args,
-        noop_render_device,
-        |decode_budget, render_creation| {
-            crate::viewer_default_plugins(decode_budget, render_creation)
-                .disable::<WinitPlugin>()
-                .disable::<PipelinedRenderingPlugin>()
-                .set(LogPlugin::default())
-        },
-    )
+    let mut app = crate::build_app(args, noop_render_device, |decode_budget, render_plugin| {
+        crate::viewer_default_plugins(decode_budget, render_plugin)
+            .disable::<WinitPlugin>()
+            .disable::<PipelinedRenderingPlugin>()
+            .set(LogPlugin::default())
+    })
     .unwrap();
     // The gallery leaves Solari out as the plugins finish; the viewer does not.
     let gallery = app.world_mut().remove_resource::<UiGalleryRun>().unwrap();

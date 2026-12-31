@@ -274,6 +274,7 @@ fn slider(id: &str, label: &str, value: f64, maximum: f64, step: f64) -> Control
         minimum: 1.0,
         maximum,
         step,
+        scale: Default::default(),
         disabled: false,
         submits: false,
         unit: None,

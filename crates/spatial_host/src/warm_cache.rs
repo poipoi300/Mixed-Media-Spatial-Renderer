@@ -261,7 +261,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let mut cache = WarmCache::new(folder.path(), &[]);
         cache.save_async((2, 5), empty_envelope(0));
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
         while cache.saved != Some((2, 5)) && Instant::now() < deadline {
             cache.poll_saved();
             std::thread::sleep(Duration::from_millis(5));

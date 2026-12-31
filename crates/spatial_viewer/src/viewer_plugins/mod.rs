@@ -7,9 +7,7 @@ pub(crate) mod scene_3d;
 pub mod surface_texture;
 
 use bevy::prelude::*;
-use spatial_viewer_ui::{
-    handle_plugin_ui_interactions, update_plugin_surface_pointer_capture, PluginSurfacesPlugin,
-};
+use spatial_viewer_ui::{handle_plugin_ui_interactions, PluginSurfacesPlugin};
 
 use self::backend_bridge::{drive_plugin_backend_bridge, PluginBackendBridge};
 use self::bridge::{
@@ -17,10 +15,11 @@ use self::bridge::{
     ViewerPluginsRuntime,
 };
 use self::scene_3d::{
-    handle_plugin_3d_interactions, orient_plugin_3d_billboards, sync_plugin_scene_3d,
-    track_plugin_3d_pointer, PluginScene3dState,
+    handle_plugin_3d_interactions, offer_plugin_primitives, orient_plugin_3d_billboards,
+    report_plugin_primitive_pointer, sync_plugin_scene_3d, PluginScene3dState,
 };
 use self::surface_texture::PluginSurfaceTexturePlugin;
+use crate::scene_pointer::ScenePointerSystems;
 
 /// Registers the full sandboxed viewer-plugin pipeline into Bevy:
 /// - `PluginSurfacesPlugin` (Surface A retained HUD panels)
@@ -74,7 +73,10 @@ impl Plugin for ViewerPluginsPlugin {
             .init_resource::<PluginBackendBridge>()
             .add_systems(
                 PreUpdate,
-                track_plugin_3d_pointer.after(update_plugin_surface_pointer_capture),
+                (
+                    offer_plugin_primitives.in_set(ScenePointerSystems::Offer),
+                    report_plugin_primitive_pointer.in_set(ScenePointerSystems::Deliver),
+                ),
             )
             .add_systems(
                 Update,

@@ -342,7 +342,7 @@ mod tests {
         let server = thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
+                .set_read_timeout(Some(spatial_test_support::HANG_LIMIT))
                 .unwrap();
             let mut reader = BufReader::new(stream);
             let mut line = String::new();
@@ -366,7 +366,7 @@ mod tests {
         let result = network.follow(Url::parse(url).unwrap(), get(url), |url, request| {
             calls += 1;
             assert_eq!(url.host_str(), Some("8.8.8.8"));
-            send_to_address(url, request, addr, Duration::from_secs(2))
+            send_to_address(url, request, addr, spatial_test_support::HANG_LIMIT)
         });
         server.join().unwrap();
         assert!(result

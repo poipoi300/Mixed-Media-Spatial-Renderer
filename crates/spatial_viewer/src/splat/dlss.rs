@@ -130,6 +130,11 @@ impl DlssRuntimeError {
     }
 }
 
+// Vulkan's default allocator rounds pictures just over 16 MiB up to
+// 32 MiB. The memory-oriented allocator gives large textures dedicated
+// blocks on both paths without dropping mip levels or changing pixels.
+const TEXTURE_MEMORY_HINT: wgpu_types::MemoryHints = wgpu_types::MemoryHints::MemoryUsage;
+
 /// The device Bevy would have created on its own, and no DLSS.
 fn without_dlss(
     backends: Backends,
@@ -139,6 +144,7 @@ fn without_dlss(
     (
         WgpuSettings {
             backends: Some(backends),
+            memory_hints: TEXTURE_MEMORY_HINT,
             ..default()
         }
         .into(),
@@ -276,6 +282,7 @@ fn try_create_dlss_device() -> Result<(RenderCreation, DlssCapability), String> 
     // disable a feature.
     let descriptor = DeviceDescriptor {
         label: Some("dlss device"),
+        memory_hints: TEXTURE_MEMORY_HINT,
         required_features: adapter.features(),
         required_limits: adapter.limits(),
         ..default()
@@ -1643,6 +1650,19 @@ mod frame_test;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_device_keeps_the_texture_allocator_policy() {
+        let (RenderCreation::Automatic(settings), _) =
+            without_dlss(Backends::VULKAN, false, "test")
+        else {
+            panic!("automatic device expected");
+        };
+        assert!(matches!(
+            settings.memory_hints,
+            wgpu_types::MemoryHints::MemoryUsage
+        ));
+    }
 
     #[cfg(feature = "dlss")]
     #[test]

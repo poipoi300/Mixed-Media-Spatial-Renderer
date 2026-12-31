@@ -1,6 +1,6 @@
 //! Modal frames are immutable. Only compact descriptions leave this process.
 use super::*;
-use crate::client::{Capabilities, Row, Scope, TextPending, TEXT_LONG_WAIT};
+use crate::client::{Capabilities, Row, Scope, TextPending};
 use crate::manifold::TARGET_COHORT_LIMIT;
 use crate::panel::Sampler;
 use anyhow::{ensure, Context};
@@ -912,7 +912,11 @@ impl SemanticTargetHandler for Embeddings {
             cancel,
             superseded: None,
         };
-        let text = |prompts: &[String]| runtime.daemon.text(ctx, &scope, prompts, TEXT_LONG_WAIT);
+        let text = |prompts: &[String]| {
+            runtime
+                .daemon
+                .text(ctx, &scope, prompts, runtime.timings.text_long_wait)
+        };
         let path = snapshot::path(ctx.data_dir(), &p.target_id);
         let replay = p.replay.is_some();
         let mut target = if let Some(recipe) = p.replay {
@@ -1064,7 +1068,7 @@ impl SemanticTargetHandler for Embeddings {
                         superseded: None,
                     },
                     prompts,
-                    TEXT_WAIT,
+                    runtime.timings.text_wait,
                 )
             },
         );

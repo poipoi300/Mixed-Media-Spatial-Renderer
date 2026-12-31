@@ -35,7 +35,7 @@ use spatial_viewer_ui::PauseMenuState;
 use crate::billboard_menu;
 use crate::image_loading::ImageLoadingState;
 use crate::media_decode::{
-    billboard_surface_to_bevy_image, hero_mip_level_count, BillboardSurface,
+    billboard_surface_to_bevy_image, gif_first_frame, hero_mip_level_count, BillboardSurface,
     BillboardTextureEncoding, BillboardTextureFormat,
 };
 use crate::session_stream::{apply_session_gpu_policy, report_session_viewport};
@@ -1222,6 +1222,12 @@ fn codec_decode_phase_bytes(
             }
             base.max(decoded_bytes.saturating_add(input.saturating_mul(2)))
         }
+        // The first frame, which may be larger than the canvas, is decoded
+        // apart, in color indices and then in RGBA, and laid on it.
+        Some(image::ImageFormat::Gif) => {
+            let frame = gif_first_frame(bytes).map_or(UVec2::ZERO, |frame| frame.size());
+            base.saturating_add(u64::from(frame.x) * u64::from(frame.y) * 5)
+        }
         _ => base,
     }
 }
@@ -1261,6 +1267,9 @@ fn check_decode_budget_header(
     drop(decoder);
     if w == 0 || h == 0 {
         return Err(OriginalReadError::Other("Image has zero dimensions".into()));
+    }
+    if format == Some(image::ImageFormat::Gif) {
+        gif_first_frame(bytes).map_err(|e| OriginalReadError::Other(e.to_string()))?;
     }
     let max_dim = if max_texture_dim == 0 {
         DEFAULT_MAX_TEXTURE_DIMENSION
@@ -1601,7 +1610,12 @@ fn dynamic_image_into_rgba8_surface(dyn_img: image::DynamicImage, total_bytes: u
         }
         image::DynamicImage::ImageRgba16(buf) => {
             let mut out = vec![0u8; total_bytes];
-            for (dst, px) in out.chunks_exact_mut(4).zip(buf.as_raw().chunks_exact(4)) {
+            for (dst, px) in out
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(buf.as_raw().as_chunks::<4>().0)
+            {
                 dst[0] = u16_to_u8_rounded(px[0]);
                 dst[1] = u16_to_u8_rounded(px[1]);
                 dst[2] = u16_to_u8_rounded(px[2]);
@@ -1611,7 +1625,12 @@ fn dynamic_image_into_rgba8_surface(dyn_img: image::DynamicImage, total_bytes: u
         }
         image::DynamicImage::ImageRgb16(buf) => {
             let mut out = vec![0u8; total_bytes];
-            for (dst, px) in out.chunks_exact_mut(4).zip(buf.as_raw().chunks_exact(3)) {
+            for (dst, px) in out
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(buf.as_raw().as_chunks::<3>().0)
+            {
                 dst[0] = u16_to_u8_rounded(px[0]);
                 dst[1] = u16_to_u8_rounded(px[1]);
                 dst[2] = u16_to_u8_rounded(px[2]);
@@ -1621,7 +1640,12 @@ fn dynamic_image_into_rgba8_surface(dyn_img: image::DynamicImage, total_bytes: u
         }
         image::DynamicImage::ImageLuma16(buf) => {
             let mut out = vec![0u8; total_bytes];
-            for (dst, &y) in out.chunks_exact_mut(4).zip(buf.as_raw().iter()) {
+            for (dst, &y) in out
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(buf.as_raw().iter())
+            {
                 let y8 = u16_to_u8_rounded(y);
                 dst[0] = y8;
                 dst[1] = y8;
@@ -1632,7 +1656,12 @@ fn dynamic_image_into_rgba8_surface(dyn_img: image::DynamicImage, total_bytes: u
         }
         image::DynamicImage::ImageLumaA16(buf) => {
             let mut out = vec![0u8; total_bytes];
-            for (dst, px) in out.chunks_exact_mut(4).zip(buf.as_raw().chunks_exact(2)) {
+            for (dst, px) in out
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(buf.as_raw().as_chunks::<2>().0)
+            {
                 let y8 = u16_to_u8_rounded(px[0]);
                 dst[0] = y8;
                 dst[1] = y8;
@@ -1643,7 +1672,12 @@ fn dynamic_image_into_rgba8_surface(dyn_img: image::DynamicImage, total_bytes: u
         }
         image::DynamicImage::ImageRgb32F(buf) => {
             let mut out = vec![0u8; total_bytes];
-            for (dst, px) in out.chunks_exact_mut(4).zip(buf.as_raw().chunks_exact(3)) {
+            for (dst, px) in out
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(buf.as_raw().as_chunks::<3>().0)
+            {
                 dst[0] = (px[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                 dst[1] = (px[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                 dst[2] = (px[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
@@ -1653,7 +1687,12 @@ fn dynamic_image_into_rgba8_surface(dyn_img: image::DynamicImage, total_bytes: u
         }
         image::DynamicImage::ImageRgba32F(buf) => {
             let mut out = vec![0u8; total_bytes];
-            for (dst, px) in out.chunks_exact_mut(4).zip(buf.as_raw().chunks_exact(4)) {
+            for (dst, px) in out
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(buf.as_raw().as_chunks::<4>().0)
+            {
                 dst[0] = (px[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                 dst[1] = (px[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                 dst[2] = (px[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
@@ -1696,7 +1735,7 @@ fn downsample_dynamic_image_into(
             image::DynamicImage::ImageRgba8(rgba) => {
                 let stride = src_w as usize * 4;
                 let row = &rgba.as_raw()[sy as usize * stride..(sy as usize + 1) * stride];
-                for (dst_px, px) in buf.iter_mut().zip(row.chunks_exact(4)) {
+                for (dst_px, px) in buf.iter_mut().zip(row.as_chunks::<4>().0) {
                     let a = f32::from(px[3]) * (1.0 / 255.0);
                     *dst_px = [
                         lut[px[0] as usize] * a,
@@ -1709,7 +1748,7 @@ fn downsample_dynamic_image_into(
             image::DynamicImage::ImageRgb8(rgb) => {
                 let stride = src_w as usize * 3;
                 let row = &rgb.as_raw()[sy as usize * stride..(sy as usize + 1) * stride];
-                for (dst_px, px) in buf.iter_mut().zip(row.chunks_exact(3)) {
+                for (dst_px, px) in buf.iter_mut().zip(row.as_chunks::<3>().0) {
                     *dst_px = [
                         lut[px[0] as usize],
                         lut[px[1] as usize],
@@ -1729,7 +1768,7 @@ fn downsample_dynamic_image_into(
             image::DynamicImage::ImageLumaA8(luma_a) => {
                 let stride = src_w as usize * 2;
                 let row = &luma_a.as_raw()[sy as usize * stride..(sy as usize + 1) * stride];
-                for (dst_px, px) in buf.iter_mut().zip(row.chunks_exact(2)) {
+                for (dst_px, px) in buf.iter_mut().zip(row.as_chunks::<2>().0) {
                     let a = f32::from(px[1]) * (1.0 / 255.0);
                     let l = lut[px[0] as usize] * a;
                     *dst_px = [l, l, l, a];
@@ -1738,7 +1777,7 @@ fn downsample_dynamic_image_into(
             image::DynamicImage::ImageRgba16(rgba16) => {
                 let stride = src_w as usize * 4;
                 let row = &rgba16.as_raw()[sy as usize * stride..(sy as usize + 1) * stride];
-                for (dst_px, px) in buf.iter_mut().zip(row.chunks_exact(4)) {
+                for (dst_px, px) in buf.iter_mut().zip(row.as_chunks::<4>().0) {
                     let a = f32::from(px[3]) * (1.0 / 65535.0);
                     *dst_px = [
                         spatial_api::resample::srgb_f32_to_linear(
@@ -1757,7 +1796,7 @@ fn downsample_dynamic_image_into(
             image::DynamicImage::ImageRgb16(rgb16) => {
                 let stride = src_w as usize * 3;
                 let row = &rgb16.as_raw()[sy as usize * stride..(sy as usize + 1) * stride];
-                for (dst_px, px) in buf.iter_mut().zip(row.chunks_exact(3)) {
+                for (dst_px, px) in buf.iter_mut().zip(row.as_chunks::<3>().0) {
                     *dst_px = [
                         spatial_api::resample::srgb_f32_to_linear(
                             f32::from(px[0]) * (1.0 / 65535.0),
@@ -1784,7 +1823,7 @@ fn downsample_dynamic_image_into(
             image::DynamicImage::ImageLumaA16(luma_a16) => {
                 let stride = src_w as usize * 2;
                 let row = &luma_a16.as_raw()[sy as usize * stride..(sy as usize + 1) * stride];
-                for (dst_px, px) in buf.iter_mut().zip(row.chunks_exact(2)) {
+                for (dst_px, px) in buf.iter_mut().zip(row.as_chunks::<2>().0) {
                     let a = f32::from(px[1]) * (1.0 / 65535.0);
                     let l = spatial_api::resample::srgb_f32_to_linear(
                         f32::from(px[0]) * (1.0 / 65535.0),
@@ -1795,7 +1834,7 @@ fn downsample_dynamic_image_into(
             image::DynamicImage::ImageRgb32F(rgb32) => {
                 let stride = src_w as usize * 3;
                 let row = &rgb32.as_raw()[sy as usize * stride..(sy as usize + 1) * stride];
-                for (dst_px, px) in buf.iter_mut().zip(row.chunks_exact(3)) {
+                for (dst_px, px) in buf.iter_mut().zip(row.as_chunks::<3>().0) {
                     *dst_px = [
                         spatial_api::resample::srgb_f32_to_linear(px[0]),
                         spatial_api::resample::srgb_f32_to_linear(px[1]),
@@ -1807,7 +1846,7 @@ fn downsample_dynamic_image_into(
             image::DynamicImage::ImageRgba32F(rgba32) => {
                 let stride = src_w as usize * 4;
                 let row = &rgba32.as_raw()[sy as usize * stride..(sy as usize + 1) * stride];
-                for (dst_px, px) in buf.iter_mut().zip(row.chunks_exact(4)) {
+                for (dst_px, px) in buf.iter_mut().zip(row.as_chunks::<4>().0) {
                     let a = px[3].clamp(0.0, 1.0);
                     *dst_px = [
                         spatial_api::resample::srgb_f32_to_linear(px[0]) * a,
@@ -1939,7 +1978,7 @@ impl MipHelper {
     /// Counts one more helper in `helpers`, unless it holds `limit` already.
     fn take(helpers: &'static AtomicUsize, limit: usize) -> Option<Self> {
         helpers
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |helpers| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |helpers| {
                 (helpers < limit).then_some(helpers + 1)
             })
             .ok()
@@ -2205,6 +2244,7 @@ fn commit_ready_original(
 }
 
 fn poll_preview_loader(
+    mut commands: Commands,
     mut loader: ResMut<DiscoveryPreviewLoader>,
     mut bank: ResMut<PreviewTextureBank>,
     mut images: ResMut<Assets<Image>>,
@@ -2545,6 +2585,15 @@ fn poll_preview_loader(
             loader.pump_original_queue(&scene.client, &sid, &mut bank, panel.as_deref(), wake);
         }
     }
+    if pumped_thumbs
+        || pumped_originals
+        || !loader.in_flight_thumbs.is_empty()
+        || !loader.in_flight_originals.is_empty()
+        || !loader.staging_thumbs.is_empty()
+        || !loader.staging_originals.is_empty()
+    {
+        commands.trigger(crate::frame_pacing::Draw);
+    }
 }
 
 /// The digests Discover shows, or is about to scroll to.
@@ -2876,7 +2925,12 @@ mod tests {
             let mip0 = (width as usize) * (height as usize) * 4;
             // Noise in every channel, with clear and opaque stretches.
             let mut state = 0x9e37_79b9u32 ^ width.rotate_left(16) ^ height;
-            for (i, pixel) in parallel[..mip0].chunks_exact_mut(4).enumerate() {
+            for (i, pixel) in parallel[..mip0]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
                 state ^= state << 13;
                 state ^= state >> 17;
                 state ^= state << 5;
@@ -3039,7 +3093,7 @@ mod tests {
 
     #[test]
     fn multiple_originals_stay_resident_and_world_cards_are_pinned_against_eviction() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins(MinimalPlugins)
             .init_resource::<Assets<Image>>()
             .init_resource::<DiscoveryPreviewLoader>()
@@ -3111,7 +3165,7 @@ mod tests {
 
     #[test]
     fn original_cache_enforces_byte_budget_and_caps_new_cards_when_pinned_fill_budget() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins(MinimalPlugins)
             .init_resource::<Assets<Image>>()
             .init_resource::<DiscoveryPreviewLoader>()
@@ -3247,7 +3301,7 @@ mod tests {
 
     #[test]
     fn thumbnail_cache_enforces_byte_budget_and_pauses_staging_when_full() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins(MinimalPlugins)
             .init_resource::<Assets<Image>>()
             .init_resource::<DiscoveryPreviewLoader>()
@@ -3402,7 +3456,7 @@ mod tests {
 
     #[test]
     fn pinned_review_slot_thumbnails_survive_byte_budget_eviction() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins(MinimalPlugins)
             .init_resource::<Assets<Image>>()
             .init_resource::<DiscoveryPreviewLoader>()
@@ -3516,7 +3570,7 @@ mod tests {
 
     #[test]
     fn gpu_readiness_holds_replacement_textures_until_render_world_confirms_upload() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins(MinimalPlugins)
             .init_resource::<Assets<Image>>()
             .init_resource::<DiscoveryPreviewLoader>()
@@ -3594,8 +3648,51 @@ mod tests {
     }
 
     #[test]
+    fn frame_pacing_tracks_in_flight_and_staged_previews() {
+        use crate::test_fixtures::advance_frames;
+        use bevy::winit::{UpdateMode, WinitSettings};
+
+        let mut app = crate::test_fixtures::scene_app();
+        app.add_plugins(crate::frame_pacing::schedule_frames)
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+                25,
+            )))
+            .init_resource::<DiscoveryPreviewLoader>()
+            .init_resource::<PreviewTextureBank>()
+            .add_systems(Update, poll_preview_loader);
+        let mode = |app: &App| app.world().resource::<WinitSettings>().focused_mode;
+        advance_frames(&mut app, 18);
+        let resting = mode(&app);
+        assert!(matches!(resting, UpdateMode::Reactive { .. }));
+        app.world_mut()
+            .resource_mut::<DiscoveryPreviewLoader>()
+            .in_flight_thumbs
+            .insert(("tile".into(), 64));
+        app.update();
+        assert_eq!(mode(&app), UpdateMode::Continuous);
+        {
+            let mut loader = app.world_mut().resource_mut::<DiscoveryPreviewLoader>();
+            loader.in_flight_thumbs.clear();
+            loader.staging_originals.push(StagedOriginalUpload {
+                digest: "tile".into(),
+                handle: Handle::default(),
+                size: UVec2::ONE,
+                surface_bytes: 4,
+            });
+        }
+        advance_frames(&mut app, 18);
+        assert_eq!(mode(&app), UpdateMode::Continuous);
+        app.world_mut()
+            .resource_mut::<DiscoveryPreviewLoader>()
+            .staging_originals
+            .clear();
+        advance_frames(&mut app, 18);
+        assert_eq!(mode(&app), resting);
+    }
+
+    #[test]
     fn stale_session_replies_never_clear_active_in_flight_entries_and_release_worker_slots() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins(MinimalPlugins)
             .init_resource::<Assets<Image>>()
             .init_resource::<DiscoveryPreviewLoader>()
@@ -3652,6 +3749,38 @@ mod tests {
         );
         assert_eq!(loader.active_thumb_workers, 1);
         assert_eq!(loader.active_original_workers, 1);
+    }
+
+    /// The GIF of `canvas` pixels a side up to its first frame's pixels, for
+    /// a frame of `frame` pixels a side starting at `left`.
+    fn gif_header(canvas: u16, left: u16, frame: u16) -> Vec<u8> {
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend([canvas, canvas].map(u16::to_le_bytes).concat());
+        gif.extend([0x80, 0, 0, 0, 0, 0, 255, 255, 255, b',']);
+        gif.extend([left, 0, frame, frame].map(u16::to_le_bytes).concat());
+        gif.extend([0, 2, 0, b';']);
+        gif
+    }
+
+    #[test]
+    fn a_gif_is_budgeted_by_its_first_frame_s_own_size() {
+        let budget = |canvas, left, frame| {
+            check_decode_budget_header(&gif_header(canvas, left, frame), 8192)
+        };
+        // Canvas, frame in RGBA, and the frame's color indices.
+        let fits = budget(64, 0, 640).expect("a small picture");
+        assert_eq!(
+            fits.decode_phase_bytes - DECODER_WORK_OVERHEAD_BYTES,
+            64 * 64 * 4 + 640 * 640 * 5
+        );
+        assert!(matches!(
+            budget(64, 0, 8000),
+            Err(OriginalReadError::TooLarge(_))
+        ));
+        assert!(matches!(
+            budget(64, 64, 8),
+            Err(OriginalReadError::Other(_))
+        ));
     }
 
     #[test]
@@ -4030,19 +4159,23 @@ mod tests {
             let _p3 = gate_bg.acquire(60);
             tx.send(gate_bg.in_use_bytes()).unwrap();
         });
+        spatial_test_support::wait_until("third decode waiter queued", || {
+            gate.state.lock().unwrap().waiters.len() == 1
+        });
         assert!(
-            rx.recv_timeout(Duration::from_millis(25)).is_err(),
+            rx.try_recv().is_err(),
             "third decode exceeding 100-byte ceiling must wait while 80 bytes are in use"
         );
         // Downgrading p1 from 40 to 10 leaves 50 in use -> 50 + 60 = 110 > 100, still waits.
         p1.downgrade(10);
         assert_eq!(gate.in_use_bytes(), 50);
-        assert!(rx.recv_timeout(Duration::from_millis(20)).is_err());
+        assert_eq!(gate.state.lock().unwrap().waiters.len(), 1);
+        assert!(rx.try_recv().is_err());
 
         // Dropping p1 frees the last 10 bytes (40 in use -> 40 + 60 = 100 <= 100), waking p3.
         drop(p1);
         let observed = rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
             .expect("dropping p1 must immediately wake the waiting 60-byte decode");
         assert!(observed <= 100);
         handle.join().unwrap();
@@ -4064,11 +4197,9 @@ mod tests {
             tx_large.send(()).unwrap();
         });
         // Wait until large waiter has entered the FIFO queue.
-        let deadline = std::time::Instant::now() + Duration::from_secs(1);
-        while gate.state.lock().unwrap().waiters.is_empty() && std::time::Instant::now() < deadline
-        {
-            thread::sleep(Duration::from_millis(2));
-        }
+        spatial_test_support::wait_until("large waiter queued", || {
+            !gate.state.lock().unwrap().waiters.is_empty()
+        });
 
         let (tx_small, rx_small) = crossbeam_channel::bounded(1);
         let gate_s = Arc::clone(&gate);
@@ -4076,16 +4207,19 @@ mod tests {
             let _p = gate_s.acquire(20);
             tx_small.send(()).unwrap();
         });
+        spatial_test_support::wait_until("small waiter queued behind large waiter", || {
+            gate.state.lock().unwrap().waiters.len() == 2
+        });
         assert!(
-            rx_small.recv_timeout(Duration::from_millis(25)).is_err(),
+            rx_small.try_recv().is_err(),
             "small waiter must respect FIFO behind queued large waiter"
         );
         drop(p1);
         rx_large
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
             .expect("large waiter must run first");
         rx_small
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
             .expect("small waiter must run after large waiter finishes");
         h_large.join().unwrap();
         h_small.join().unwrap();
@@ -4094,7 +4228,7 @@ mod tests {
 
     #[test]
     fn budget_full_retries_automatically_when_pinned_bytes_drop() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins(MinimalPlugins)
             .init_resource::<Assets<Image>>()
             .init_resource::<DiscoveryPreviewLoader>()
@@ -4166,7 +4300,7 @@ mod tests {
 
     #[test]
     fn budget_full_retries_when_unpinned_staged_upload_drains_without_same_frame_churn() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins(MinimalPlugins)
             .init_resource::<Assets<Image>>()
             .init_resource::<DiscoveryPreviewLoader>()
@@ -4255,7 +4389,7 @@ mod tests {
 
     #[test]
     fn in_flight_budget_full_reply_does_not_latch_after_reserved_bytes_drop() {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins(MinimalPlugins)
             .init_resource::<Assets<Image>>()
             .init_resource::<DiscoveryPreviewLoader>()
@@ -4338,7 +4472,7 @@ mod tests {
     /// Discover open on the tile "tile" with a card popped out of "card", all
     /// loaded, and one second between frames.
     fn release_app() -> App {
-        let mut app = App::new();
+        let mut app = crate::test_fixtures::bare_app();
         app.add_plugins((MinimalPlugins, AssetPlugin::default()))
             .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs(1)))
             .init_asset::<Image>()
