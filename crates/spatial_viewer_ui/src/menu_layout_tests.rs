@@ -4792,10 +4792,122 @@ mod discover_layout_tests {
         assert!(!saved[0].entry.config.contains_key("min_megapixels"));
         assert_eq!(saved[0].entry.config["crawler"].as_text(), "gallery-dl");
         assert_eq!(
+            app.world()
+                .resource::<SourcesForm>()
+                .field_choices(1)
+                .unwrap()
+                .selected,
+            "all"
+        );
+        assert_eq!(
             status_text(&mut app).as_deref(),
             Some("Pool validated."),
             "a saved pool reports validation success"
         );
+    }
+
+    #[test]
+    fn discover_edits_a_saved_pool_in_place() {
+        use crate::discovery_panel::pools::{
+            PoolRowEditButton, PoolRowRemoveButton, PoolRowToggle, PoolSubmitLabel,
+        };
+        let mut app = rv_app(UVec2::new(1440, 900));
+        app.init_resource::<crate::StartMenuState>()
+            .add_systems(Update, (update_start_panels, update_start_text));
+        let mut row = saved_pool_row("saved", 0, 0);
+        row.pool.enabled = false;
+        row.pool
+            .entry
+            .config
+            .insert("crawler".into(), ControlValue::Text("gallery-dl".into()));
+        {
+            let mut panel = app.world_mut().resource_mut::<Panel>();
+            panel.offer = sample_offer(false);
+            panel.workspace = DiscoveryWorkspace::Pools;
+            panel.pools.pools = vec![row];
+        }
+        {
+            let mut form = app.world_mut().resource_mut::<SourcesForm>();
+            form.set_connected(true);
+            form.switch(crate::FormPurpose::Discovery);
+            form.show_schemas(vec![crawler_schema()]);
+            form.set_text_field(0, "unfinished".into());
+        }
+        settle(&mut app);
+        let edit = rv_one::<PoolRowEditButton>(&mut app);
+        let remove = rv_one::<PoolRowRemoveButton>(&mut app);
+        assert!(logical_rect(app.world(), edit).max.x <= logical_rect(app.world(), remove).min.x);
+        rv_click(&mut app, edit, 2);
+        let label = rv_one::<PoolSubmitLabel>(&mut app);
+        assert_eq!(app.world().get::<Text>(label).unwrap().0, "Save pool");
+        app.world_mut()
+            .resource_mut::<SourcesForm>()
+            .set_text_field(0, "discard me".into());
+        let close = rv_one::<PoolsAddToggleButton>(&mut app);
+        rv_click(&mut app, close, 2);
+        assert!(!app.world().resource::<Panel>().pools.drawer_visible());
+        assert_eq!(app.world().get::<Text>(label).unwrap().0, "Add pool");
+        rv_click(&mut app, edit, 2);
+        {
+            let mut form = app.world_mut().resource_mut::<SourcesForm>();
+            assert_eq!(
+                form.typing_preview(0).as_deref(),
+                Some("https://example.org/gallery")
+            );
+            assert_eq!(form.field_choices(1).unwrap().selected, "gallery-dl");
+            form.pick_field_value(1, "all".into());
+            form.begin_add();
+            let crate::SourcesRequest::Validate { ticket, config, .. } =
+                form.take_requests().pop().unwrap()
+            else {
+                panic!()
+            };
+            form.validated(
+                &ticket,
+                config,
+                spatial_api::SourceValidateResponse {
+                    valid: true,
+                    normalized: None,
+                    error: None,
+                },
+            );
+        }
+        settle(&mut app);
+        let panel = app.world().resource::<Panel>();
+        let saved = panel
+            .actions
+            .iter()
+            .find_map(|action| match action {
+                DiscoveryUiAction::SavePools {
+                    pools: Some(pools),
+                    filters: None,
+                    remove_id: None,
+                } => Some(pools),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].entry.entry_id, "saved");
+        assert!(!saved[0].enabled);
+        assert_eq!(saved[0].entry.config["crawler"].as_text(), "all");
+        assert!(!panel.pools.drawer_visible());
+        assert_eq!(
+            app.world()
+                .resource::<SourcesForm>()
+                .typing_preview(0)
+                .as_deref(),
+            Some("unfinished")
+        );
+
+        // A second save before the host acknowledges the edit must include it.
+        app.world_mut().resource_mut::<Panel>().actions.clear();
+        let toggle = rv_one::<PoolRowToggle>(&mut app);
+        rv_click(&mut app, toggle, 2);
+        let panel = app.world().resource::<Panel>();
+        assert!(panel.actions.iter().any(|action| matches!(
+            action, DiscoveryUiAction::SavePools { pools: Some(pools), .. }
+            if pools[0].enabled && pools[0].entry.config["crawler"].as_text() == "all"
+        )));
     }
 
     #[test]
