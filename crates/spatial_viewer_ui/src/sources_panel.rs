@@ -136,6 +136,8 @@ pub struct SourcesForm {
     /// Edits not added yet, by plugin: only the values that differ.
     drafts: BTreeMap<FormKey, ControlValues>,
     pool_drafts: BTreeMap<String, String>,
+    // A saved pool has its own draft, separate from the next Add pool.
+    editing_pool: Option<FormKey>,
     purpose: FormPurpose,
     generation: u64,
     request_id: u64,
@@ -172,6 +174,7 @@ impl SourcesForm {
         self.purpose = purpose;
     }
     pub fn reset_schema(&mut self) {
+        self.cancel_pool_edit();
         if let Some(id) = self.selected_plugin().map(str::to_owned) {
             self.remembered_plugin.insert(self.purpose, id);
         }
@@ -185,7 +188,49 @@ impl SourcesForm {
         self.editing_field = None;
         self.status = StatusLine::default();
     }
+    pub(crate) fn editing_pool_id(&self) -> Option<&str> {
+        self.editing_pool.as_ref().map(|key| key.entry_id.as_str())
+    }
+
+    pub(crate) fn edit_pool(&mut self, entry: &SourceEntry) -> bool {
+        if self.purpose != FormPurpose::Discovery || self.validating() {
+            return false;
+        }
+        let Some(index) = self
+            .schemas
+            .iter()
+            .position(|s| s.plugin_id == entry.plugin_id)
+        else {
+            return false;
+        };
+        self.cancel_pool_edit();
+        self.pick_type(index);
+        self.editing_field = None;
+        self.status = StatusLine::default();
+        let key = FormKey {
+            purpose: self.purpose,
+            plugin_id: entry.plugin_id.clone(),
+            entry_id: entry.entry_id.clone(),
+        };
+        self.drafts.insert(key.clone(), entry.config.clone());
+        self.editing_pool = Some(key);
+        true
+    }
+
+    pub(crate) fn cancel_pool_edit(&mut self) {
+        if let Some(key) = self.editing_pool.take() {
+            self.drafts.remove(&key);
+            self.accepted.retain(|(ticket, _)| ticket.key != key);
+            self.editing_field = None;
+            self.status = StatusLine::default();
+            self.cancel_validation();
+        }
+    }
+
     fn key(&self, plugin: &str) -> FormKey {
+        if let Some(key) = &self.editing_pool {
+            return key.clone();
+        }
         FormKey {
             purpose: self.purpose,
             plugin_id: plugin.into(),
@@ -330,7 +375,11 @@ impl SourcesForm {
 
     /// Picks schema `index`, unless a check is out or it is already picked.
     pub fn pick_type(&mut self, index: usize) {
-        if index >= self.schemas.len() || self.validating.is_some() || index == self.selected {
+        if self.editing_pool.is_some()
+            || index >= self.schemas.len()
+            || self.validating.is_some()
+            || index == self.selected
+        {
             return;
         }
         self.selected = index;
@@ -488,15 +537,19 @@ impl SourcesForm {
             .unwrap_or_else(|| field.saved.clone())
     }
 
-    fn set_draft(&mut self, field: &ConfigField, value: ControlValue) {
-        let Some(plugin) = self.selected_plugin().map(str::to_owned) else {
-            return;
-        };
+    fn cancel_validation(&mut self) {
         if self.validating.take().is_some() {
             self.generation += 1;
             self.requests
                 .retain(|r| matches!(r, SourcesRequest::Schemas));
         }
+    }
+
+    fn set_draft(&mut self, field: &ConfigField, value: ControlValue) {
+        let Some(plugin) = self.selected_plugin().map(str::to_owned) else {
+            return;
+        };
+        self.cancel_validation();
         let plugin = self.key(&plugin);
         let edits = self.drafts.entry(plugin.clone()).or_default();
         if value == field.saved {
@@ -625,7 +678,15 @@ impl SourcesForm {
             "Source added."
         }
         .into();
+        if self.editing_pool.is_some() {
+            // Keep the target until the Pools panel consumes the validated entry.
+            return;
+        }
         if let Some(edits) = self.drafts.get_mut(&ticket.key) {
+            if self.purpose == FormPurpose::Discovery {
+                // A new pool starts with the crawler supplied by its schema.
+                edits.remove("crawler");
+            }
             let text_ids: Vec<String> = self
                 .fields
                 .iter()
@@ -810,9 +871,14 @@ fn spawn_source_row(parent: &mut ChildSpawnerCommands, row_index: usize) {
 
 /// The form tray: the type picker, the schema's fields and the Add key.
 pub(crate) fn spawn_source_form(parent: &mut ChildSpawnerCommands) {
-    spawn_form(parent, "Add source")
+    spawn_form(parent);
+    spawn_key_row(
+        parent,
+        &[(ViewerUiButton::SourceAdd, "Add source")],
+        KeyRow::Raised,
+    );
 }
-pub(crate) fn spawn_form(parent: &mut ChildSpawnerCommands, add_label: &str) {
+pub(crate) fn spawn_form(parent: &mut ChildSpawnerCommands) {
     parent
         .spawn(Node {
             width: Val::Percent(100.0),
@@ -877,11 +943,6 @@ pub(crate) fn spawn_form(parent: &mut ChildSpawnerCommands, add_label: &str) {
         spawn_source_field(parent, field_index);
     }
     spawn_menu_text(parent, ViewerUiText::SourceFormStatus, MenuInk::SECONDARY);
-    spawn_key_row(
-        parent,
-        &[(ViewerUiButton::SourceAdd, add_label)],
-        KeyRow::Raised,
-    );
 }
 
 /// Narrowest a field of the source form gets, beside its label.
@@ -996,7 +1057,10 @@ pub(crate) fn handle_source_press(
         ViewerUiButton::SourceMoveUp(index) => start_menu.move_source_up(index),
         ViewerUiButton::SourceTypePick(index) => form.pick_type(index),
         ViewerUiButton::SourceTypeOpen => {
-            if form.type_form() == ChoiceForm::Combobox && !form.validating() {
+            if form.type_form() == ChoiceForm::Combobox
+                && !form.validating()
+                && form.editing_pool.is_none()
+            {
                 text_entry.cancel();
                 combo.toggle(ComboOwner::SourceType, form.type_choices());
             }
@@ -1230,12 +1294,16 @@ pub(crate) fn source_key_state(
             KeyState::enabled(!start_menu.picking_folder)
         }
         ViewerUiButton::SourceTypePick(index) => KeyState {
-            enabled: index < form.schemas.len() && !form.validating(),
+            enabled: index < form.schemas.len()
+                && !form.validating()
+                && form.editing_pool.is_none(),
             active: index == form.selected,
         },
-        ViewerUiButton::SourceTypeOpen => {
-            KeyState::enabled(form.type_form() == ChoiceForm::Combobox && !form.validating())
-        }
+        ViewerUiButton::SourceTypeOpen => KeyState::enabled(
+            form.type_form() == ChoiceForm::Combobox
+                && !form.validating()
+                && form.editing_pool.is_none(),
+        ),
         ViewerUiButton::SourceFieldStep(index, _) => KeyState::enabled(
             field(index)
                 .is_some_and(|field| field_form(&field) == FieldForm::Number && !field.disabled),

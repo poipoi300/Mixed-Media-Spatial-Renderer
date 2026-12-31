@@ -271,10 +271,12 @@ the scene while you review, switch to **2D overlay** in
    Use `{query}` for search terms and `*` for page numbers, as in
    `https://example.org/search?q={query}&page=*`. You can also enable
    an existing source under **From this catalog**.
-2. Choose a **Crawler** and click **Add pool**. **All** tries gallery-dl,
+2. Choose a **Crawler** and click **Add pool**. The default, **All**, tries gallery-dl,
    yt-dlp and then **Direct HTML**. Pick one explicitly or choose **Custom**
    to run the command configured in **URL Catalog → Settings**. Discover's
    built-in crawlers run without browser cookies.
+   To change a saved pool, click **Edit** beside **×**, update the fields
+   and click **Save pool**. **Close** discards the changes.
 3. For pools with `{query}`, enter terms in **Search for**. The minimums
    default to 1,024 px for **Image short side**, 1.5 MP for **Image
    megapixels** and 480p for **Video resolution**. They apply to all

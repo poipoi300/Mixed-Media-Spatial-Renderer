@@ -136,6 +136,12 @@ pub struct PoolRowLiveLamp {
 #[derive(Component)]
 pub struct PoolRowRemoveButton(pub usize);
 
+#[derive(Component)]
+pub struct PoolRowEditButton(pub usize);
+
+#[derive(Component)]
+pub struct PoolSubmitLabel;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PoolsSharedFilterKind {
     ImageShortSide,
@@ -408,7 +414,8 @@ fn spawn_pools_tray(parent: &mut ChildSpawnerCommands) {
                 PoolsAddDrawer,
             ))
             .with_children(|drawer| {
-                sources_panel::spawn_form(drawer, "Add pool");
+                sources_panel::spawn_form(drawer);
+                spawn_key(drawer, HudKey::raised(), Node { width: Val::Percent(100.0), ..key_node() }, crate::ViewerUiButton::SourceAdd, (Text::new("Add pool"), PoolSubmitLabel));
             });
 
             // Saved pools list (lazily populated pool rows).
@@ -632,8 +639,19 @@ fn spawn_pool_row(parent: &mut ChildSpawnerCommands, from_catalog: bool, index: 
                 },
             ));
 
-            // Remove `×` for user-saved pools only (catalog-derived rows have no `×`, §7.1).
+            // Catalog-derived pools are managed in Sources.
             if !from_catalog {
+                spawn_key(
+                    row,
+                    HudKey::raised(),
+                    Node {
+                        height: Val::Px(SMALL_KEY_HEIGHT),
+                        padding: UiRect::horizontal(Val::Px(8.0)),
+                        ..key_node()
+                    },
+                    (PoolRowEditButton(index), HoverTip::new("Edit pool")),
+                    Text::new("Edit"),
+                );
                 spawn_key(
                     row,
                     HudKey::raised(),
@@ -1026,6 +1044,45 @@ pub(crate) fn spawn_footer(foot: &mut ChildSpawnerCommands) {
 // Input
 // ---------------------------------------------------------------------------
 
+fn save_validated_pools(panel: &mut Panel, form: &mut SourcesForm, now: f64) {
+    let mut added = form.take_for(FormPurpose::Discovery);
+    if added.is_empty() {
+        return;
+    }
+    // Update the local row first so another save before the host
+    // replies (e.g. a toggle) also carries the edited configuration.
+    if let Some(id) = form.editing_pool_id() {
+        if let Some(index) = added.iter().position(|entry| entry.entry_id == id) {
+            let entry = added.remove(index);
+            form.cancel_pool_edit();
+            let Some(row) = panel
+                .pools
+                .pools
+                .iter_mut()
+                .find(|r| !r.from_catalog && r.pool.entry.entry_id == entry.entry_id)
+            else {
+                panel.pools.add_drawer_open = false;
+                return;
+            };
+            row.pool.entry = entry;
+        }
+    }
+    let saved = panel
+        .pools
+        .pools
+        .iter()
+        .filter(|r| !r.from_catalog)
+        .map(|r| r.pool.clone())
+        .chain(added.into_iter().map(|entry| CrawlPool {
+            entry,
+            enabled: true,
+        }))
+        .collect();
+    panel.pools.add_drawer_open = false;
+    panel.pools.preview_dirty_since = Some(now);
+    panel.save_pools_list(saved, None);
+}
+
 #[allow(clippy::type_complexity)]
 pub(crate) fn handle_input(
     mut panel: ResMut<Panel>,
@@ -1036,6 +1093,8 @@ pub(crate) fn handle_input(
     time: Option<Res<Time<Real>>>,
     mut text_entry: ResMut<TextEntry>,
     mut sources_form: Option<ResMut<SourcesForm>>,
+    columns: Query<&PoolsColumns>,
+    mut scrolls: Query<(&Children, &mut ScrollPosition), With<MenuScrollBody>>,
     filter_sliders: Query<(
         Entity,
         &Interaction,
@@ -1046,6 +1105,7 @@ pub(crate) fn handle_input(
     buttons: (
         Query<&Interaction, (Changed<Interaction>, With<PoolsAddToggleButton>)>,
         Query<(&Interaction, &PoolRowToggle), Changed<Interaction>>,
+        Query<(&Interaction, &PoolRowEditButton), Changed<Interaction>>,
         Query<(&Interaction, &PoolRowRemoveButton), Changed<Interaction>>,
         Query<&Interaction, (Changed<Interaction>, With<SearchQueryWell>)>,
         Query<&Interaction, (Changed<Interaction>, With<RunLatestSection>)>,
@@ -1060,25 +1120,7 @@ pub(crate) fn handle_input(
     // Always harvest validated pools from `SourcesForm` when Discover is open (§7.1).
     if pause.discovering() {
         if let Some(form) = sources_form.as_deref_mut() {
-            let added = form.take_for(FormPurpose::Discovery);
-            if !added.is_empty() {
-                let mut saved: Vec<CrawlPool> = panel
-                    .pools
-                    .pools
-                    .iter()
-                    .filter(|r| !r.from_catalog)
-                    .map(|r| r.pool.clone())
-                    .collect();
-                for entry in added {
-                    saved.push(CrawlPool {
-                        entry,
-                        enabled: true,
-                    });
-                }
-                panel.pools.add_drawer_open = false;
-                panel.pools.preview_dirty_since = Some(now);
-                panel.save_pools_list(saved, None);
-            }
+            save_validated_pools(&mut panel, form, now);
         }
     }
 
@@ -1090,6 +1132,7 @@ pub(crate) fn handle_input(
     let (
         add_toggle,
         pool_toggles,
+        pool_edits,
         pool_removes,
         query_wells,
         latest_btns,
@@ -1104,6 +1147,9 @@ pub(crate) fn handle_input(
     // 1. Add pool drawer toggle.
     if !panel.pools.pools.is_empty() && add_toggle.iter().any(|i| *i == Interaction::Pressed) {
         panel.pools.add_drawer_open = !panel.pools.add_drawer_open;
+        if let Some(form) = sources_form.as_deref_mut() {
+            form.cancel_pool_edit();
+        }
     }
 
     // 2. Pool row enable/disable toggle and remove button (disabled while running, §7.1).
@@ -1143,6 +1189,39 @@ pub(crate) fn handle_input(
             }
         }
 
+        if let Some(form) = sources_form.as_deref_mut() {
+            for (interaction, edit) in &pool_edits {
+                if *interaction != Interaction::Pressed {
+                    continue;
+                }
+                let Some(row) = panel
+                    .pools
+                    .pools
+                    .iter()
+                    .filter(|r| !r.from_catalog)
+                    .nth(edit.0)
+                else {
+                    continue;
+                };
+                if !row.provider_available || !form.edit_pool(&row.pool.entry) {
+                    continue;
+                }
+                if text_entry.text(TextEntryTarget::SourceField).is_some() {
+                    text_entry.cancel();
+                }
+                panel.pools.add_drawer_open = true;
+                // The drawer sits above the list, possibly off screen.
+                if let Ok(columns) = columns.single() {
+                    if let Some((_, mut scroll)) = scrolls
+                        .iter_mut()
+                        .find(|(children, _)| children.contains(&columns.left))
+                    {
+                        scroll.y = 0.0;
+                    }
+                }
+            }
+        }
+
         let mut remove_id: Option<String> = None;
         for (interaction, rm) in &pool_removes {
             if *interaction == Interaction::Pressed {
@@ -1154,6 +1233,12 @@ pub(crate) fn handle_input(
             }
         }
         if let Some(rm_id) = remove_id {
+            if let Some(mut form) = sources_form {
+                if form.editing_pool_id() == Some(&rm_id) {
+                    form.cancel_pool_edit();
+                    panel.pools.add_drawer_open = false;
+                }
+            }
             panel.pools.pools.retain(|r| r.pool.entry.entry_id != rm_id);
             panel.pools.preview_dirty_since = Some(now);
             panel.save_current_pools(Some(rm_id));
@@ -1464,6 +1549,7 @@ pub(crate) fn sync_layout_b(
     mut commands: Commands,
     panel: Res<Panel>,
     pause: Res<PauseMenuState>,
+    form: Option<Res<SourcesForm>>,
     saved_list_q: Query<(Entity, Option<&Children>), With<PoolsSavedList>>,
     cat_list_q: Query<(Entity, Option<&Children>), With<PoolsCatalogList>>,
     mut layout_b: ParamSet<(
@@ -1472,6 +1558,7 @@ pub(crate) fn sync_layout_b(
         Query<(&mut Node, &mut Text), With<PoolsSavedEmptyHint>>,
         Query<&mut Node, With<PoolsCatalogHeading>>,
         Query<&mut Node, With<PoolsCatalogFootnote>>,
+        Query<&mut Text, With<PoolSubmitLabel>>,
     )>,
 ) {
     if !pause.discovering() || panel.workspace != DiscoveryWorkspace::Pools {
@@ -1479,6 +1566,16 @@ pub(crate) fn sync_layout_b(
     }
     let total_pools = panel.pools.pools.len();
     let drawer_open = panel.pools.drawer_visible();
+    let editing = form
+        .as_deref()
+        .and_then(SourcesForm::editing_pool_id)
+        .is_some();
+    for mut label in &mut layout_b.p5() {
+        let action = if editing { "Save pool" } else { "Add pool" };
+        if label.0 != action {
+            label.0 = action.into();
+        }
+    }
     let toggle_lbl = if panel.pools.add_drawer_open {
         "Close"
     } else {
@@ -1542,6 +1639,7 @@ pub(crate) fn sync_pool_rows(
     pause: Res<PauseMenuState>,
     theme: Res<HudTheme>,
     fonts: Option<Res<HudFonts>>,
+    mut edit_keys: Query<(&PoolRowEditButton, &mut HudKey), Without<PoolRowRemoveButton>>,
     mut pool_rows_q: ParamSet<(
         Query<(&PoolRowNode, &mut Node)>,
         Query<(&PoolRowToggle, &mut HudToggle)>,
@@ -1680,6 +1778,12 @@ pub(crate) fn sync_pool_rows(
                 .any(|p| p.entry_id == row.pool.entry.entry_id && p.terminal.is_none())
         });
         set!(node.display = display_if(live));
+    }
+    for (edit, mut key) in &mut edit_keys {
+        set!(
+            key.disabled =
+                running || !row_for(false, edit.0).is_some_and(|row| row.provider_available)
+        );
     }
     for (_, mut key) in &mut pool_rows_q.p7() {
         set!(key.disabled = running);
